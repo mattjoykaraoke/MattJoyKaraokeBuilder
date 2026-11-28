@@ -25,7 +25,7 @@
 ## Key Features
 
 ### 1. Tap Sync (`Tap Sync` Tab)
-- **KBS-Style Tap-to-Sync:** Hold & release `Space` (or tap `Ctrl` / `↓` / Right-Click) to sync syllables in real time with configurable **Latency Nudge** and **Pre-roll**.
+- **KBS-Style Tap-to-Sync:** Preview the song first with `Space` (Play/Pause), press `Shift+Space` (or the red **Start Sync** record button) to begin syncing once Main Audio is loaded, and hold & release `Space` (or tap `Ctrl` / `↓` / Right-Click) to sync syllables in real time with configurable **Latency Nudge** and **Pre-roll**.
 - **Rolling Cross-Page Teleprompter:** Always shows upcoming lines across page breaks so you're never blindsided by a sudden page flip.
 - **Live Lookahead Waveform:** 60 fps scrolling waveform with overlaid **Main Audio** + **Vocal Stem** tracks and live syllable blocks.
 - **Single-Line Punch-In & Back Line:** Press `R` to re-tap just the selected line, or `←` to step back and re-sync continuously.

@@ -310,6 +310,25 @@ class TapSyncDraft:
     def synced_syllables(self) -> int:
         return sum(1 for p in self.pages for ln in p.lines for s in ln.syllables if s.is_synced)
 
+    @property
+    def has_any_sync(self) -> bool:
+        """True if any syllable has a recorded start or end timestamp."""
+        return any(
+            s.start_cs is not None or s.end_cs is not None
+            for p in self.pages
+            for ln in p.lines
+            for s in ln.syllables
+        )
+
+    def can_save_as_unsynced_kbp(self) -> bool:
+        """
+        True when this draft can be saved losslessly as an unsynced LYRICSV2 .kbp file
+        (no synced timestamps and no Duet Mode / non-default per-line styles).
+        """
+        if not self.pages or self.has_any_sync or self.duet_mode:
+            return False
+        return all((ln.style or "A").upper() == "A" for p in self.pages for ln in p.lines)
+
     def is_line_in_pass(self, line: TapLine, duet_pass: Optional[int] = None) -> bool:
         """True if `line` is active during `duet_pass` (always True when duet_mode is False)."""
         if not self.duet_mode:
@@ -515,6 +534,32 @@ class TapSyncDraft:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        return target
+
+    def save_unsynced_kbp(self, path: str | Path) -> Path:
+        """Write this unsynced draft as a LYRICSV2 .kbp file, preserving HEADERV2 styles and metadata."""
+        header = self.resolve_header()
+        if self.title:
+            header.set_title(self.title)
+        if self.artist:
+            header.set_artist(self.artist)
+        if self.audio_path:
+            header.set_audio_path(self.audio_path)
+        header.ensure_default_comments()
+        self.raw_header_lines = list(header.raw_lines)
+
+        out: List[str] = list(header.raw_lines)
+        out.append(SEPARATOR)
+        out.append("LYRICSV2")
+        lyrics_text = self.to_lyrics_text()
+        if lyrics_text:
+            out.extend(lyrics_text.splitlines())
+        out.append(SEPARATOR)
+        out.append("")
+
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes("\r\n".join(out).encode("utf-8"))
         return target
 
     @classmethod

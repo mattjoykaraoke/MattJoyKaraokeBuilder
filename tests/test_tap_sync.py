@@ -192,6 +192,18 @@ def _write_synced_kbp(path: Path, title: str = "Synced Song") -> Path:
     return path
 
 
+def _write_test_wav(path: Path, duration_sec: float = 12.0, sr: int = 8000) -> Path:
+    import wave
+
+    n_frames = max(1, int(round(duration_sec * sr)))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(b"\x10\x00" * n_frames)
+    return path
+
+
 def _write_unsynced_kbp(path: Path, title: str = "Unsynced Song") -> Path:
     path.write_bytes(
         "\r\n".join([
@@ -288,14 +300,19 @@ def test_synced_kbp_locks_tap_sync_and_blocks_unsynced_import(tmp_path, monkeypa
         assert launched == [unsynced_path]
         assert win.project.header.title == "Synced Song"
 
-        # Unfreezing allows re-tapping the synced project; Project Organizer stays accessible
+        # Unfreezing without Main Audio loaded still keeps syncing/re-tap disabled until Main Audio is loaded
         win.tap_sync_view.set_locked(False)
         assert win.tap_sync_view.is_locked is False
-        assert win.tap_sync_view._sync_btn.isEnabled() is True
-        assert win.tap_sync_view._btn_retap.isEnabled() is True
+        assert win.tap_sync_view._sync_btn.isEnabled() is False
+        assert win.tap_sync_view._btn_retap.isEnabled() is False
         assert win.tap_sync_view._build_btn.isEnabled() is True
         assert win.tap_sync_view._btn_load_lyr.isEnabled() is False
         assert win.tap_sync_view._resume_btn.isEnabled() is True
+
+        # Loading Main Audio immediately enables Start Sync and Re-tap Line
+        assert win.audio.load_main(_write_test_wav(tmp_path / "synced_main.wav")) is True
+        assert win.tap_sync_view._sync_btn.isEnabled() is True
+        assert win.tap_sync_view._btn_retap.isEnabled() is True
 
         # Saving re-locks Tap Sync
         win.save_kbp()
@@ -512,6 +529,7 @@ def test_unified_save_works_for_unsynced_tap_sync_project(tmp_path, monkeypatch)
         assert win._act_save.isEnabled() is True
         assert win._act_save_as.isEnabled() is True
 
+        # Before any syncing, saving an imported unsynced .kbp writes directly back to .kbp
         captured_default = []
 
         def _fake_save(parent, caption, directory, filter_str):
@@ -520,7 +538,14 @@ def test_unified_save_works_for_unsynced_tap_sync_project(tmp_path, monkeypatch)
 
         monkeypatch.setattr(QFileDialog, "getSaveFileName", _fake_save)
         assert win.save_kbp() is True
-        assert captured_default == ["Unsynced Band - Unsynced Song.mjkp"]
+        assert captured_default == []
+        assert win.tap_sync_view.is_dirty is False
+
+        # Once partially synced, unified save prompts to save a .mjkp draft
+        win.tap_sync_view.draft.pages[0].lines[0].syllables[0].start_cs = 100
+        win.tap_sync_view.draft.pages[0].lines[0].syllables[0].end_cs = 150
+        assert win.save_kbp() is True
+        assert captured_default == [str(unsynced_path.with_suffix(".mjkp"))]
         assert saved_draft.exists()
         assert win.tap_sync_view.is_dirty is False
     finally:
@@ -529,7 +554,7 @@ def test_unified_save_works_for_unsynced_tap_sync_project(tmp_path, monkeypatch)
         app.processEvents()
 
 
-def test_teleprompter_wheel_scrolls_lines_and_resets_on_start_sync():
+def test_teleprompter_wheel_scrolls_lines_and_resets_on_start_sync(tmp_path):
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPoint, QPointF, Qt
@@ -539,7 +564,8 @@ def test_teleprompter_wheel_scrolls_lines_and_resets_on_start_sync():
     from kbp_editor.ui.tap_sync_view import TapSyncView
 
     app = QApplication.instance() or QApplication([])
-    view = TapSyncView(AudioEngine())
+    audio = AudioEngine()
+    view = TapSyncView(audio)
     try:
         draft = TapSyncDraft.from_lyrics_text(
             "Line one syl/la/bles\nLine two here\n\nLine three page two\nLine four end"
@@ -578,8 +604,15 @@ def test_teleprompter_wheel_scrolls_lines_and_resets_on_start_sync():
         # Cursor itself was never displaced
         assert view._cursor == (0, 0, 0)
 
-        # Starting sync resets preview scroll back to the beginning/cursor
+        # Before Main Audio is loaded, start_syncing is blocked and preview scroll remains intact
         view.start_syncing()
+        assert view.is_syncing is False
+        assert tp.preview_flat_idx == 2
+
+        # Once Main Audio is loaded, starting sync resets preview scroll back to the beginning/cursor
+        assert audio.load_main(_write_test_wav(tmp_path / "wheel_main.wav")) is True
+        view.start_syncing()
+        assert view.is_syncing is True
         assert tp.preview_flat_idx is None
         assert view._cursor == (0, 0, 0)
         view.stop_syncing()
@@ -736,6 +769,7 @@ def test_duet_mode_setup_two_pass_sync_and_overlapping_kbp_build(tmp_path, monke
 
     app = QApplication.instance() or QApplication([])
     audio = AudioEngine()
+    assert audio.load_main(_write_test_wav(tmp_path / "duet_main.wav", duration_sec=15.0)) is True
     view = TapSyncView(audio)
     view.resize(1000, 620)
     try:
@@ -944,6 +978,7 @@ def test_teleprompter_border_guide_and_double_click_page_editor(tmp_path, monkey
 
     app = QApplication.instance() or QApplication([])
     audio = AudioEngine()
+    assert audio.load_main(_write_test_wav(tmp_path / "duet_main.wav", duration_sec=15.0)) is True
     view = TapSyncView(audio)
     try:
         draft = TapSyncDraft.from_lyrics_text(
@@ -1087,6 +1122,242 @@ def test_main_window_undo_redo_routes_to_tap_sync_lyric_edits(monkeypatch):
         win.tap_sync_view.mark_clean()
         win.close()
         app.processEvents()
+
+
+def test_tap_sync_requires_main_audio_and_space_vs_shift_space_controls(tmp_path):
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+    from kbp_editor.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        win._tabs.setCurrentWidget(win.tap_sync_view)
+        tsv = win.tap_sync_view
+        draft = TapSyncDraft.from_lyrics_text("Hel/lo world\nSec/ond line")
+        draft.latency_enabled = False
+        tsv._apply_draft(draft, load_audio=False)
+
+        # 1) Start Sync button uses recording-red styling and advertises Shift+Space
+        assert "Shift+Space" in tsv._sync_btn.text()
+        assert "#dc2626" in tsv._sync_btn.styleSheet()
+
+        # 2) Before Main Audio is loaded (even if Vocal Stem alone is loaded), syncing is blocked
+        vocal_only = _write_test_wav(tmp_path / "vocals_only.wav", duration_sec=6.0)
+        assert win.audio.load_vocal_stem(vocal_only) is True
+        assert win.audio.has_main_audio is False
+        assert tsv._sync_btn.isEnabled() is False
+        assert tsv._btn_retap.isEnabled() is False
+        assert tsv._btn_back_line.isEnabled() is False
+
+        statuses = []
+        tsv.status_message.connect(lambda msg, _ms: statuses.append(msg))
+
+        def _press_space(shift: bool = False, target=tsv) -> None:
+            mods = Qt.KeyboardModifier.ShiftModifier if shift else Qt.KeyboardModifier.NoModifier
+            ev_p = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, mods, " ")
+            ev_r = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Space, mods, " ")
+            QApplication.sendEvent(target, ev_p)
+            QApplication.sendEvent(target, ev_r)
+
+        # Shift+Space, start_syncing, Re-tap, and Back Line all refuse to sync without Main Audio
+        _press_space(shift=True)
+        assert tsv.is_syncing is False
+        assert any("Main Audio" in s for s in statuses)
+
+        tsv.draft.pages[0].lines[0].syllables[0].start_cs = 50
+        tsv.draft.pages[0].lines[0].syllables[0].end_cs = 90
+        tsv.start_retap_selected_line()
+        tsv.restart_or_back_line()
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs == 50  # not erased!
+        tsv.draft.pages[0].lines[0].clear_timing()
+        tsv._cursor = (0, 0, 0)
+
+        # 3) Load Main Audio -> Start Sync, Re-tap Line, and Back Line immediately enable
+        main_wav = _write_test_wav(tmp_path / "main_song.wav", duration_sec=10.0)
+        assert win.audio.load_main(main_wav) is True
+        assert tsv.has_main_audio is True
+        assert tsv._sync_btn.isEnabled() is True
+        assert tsv._btn_retap.isEnabled() is True
+        assert tsv._btn_back_line.isEnabled() is True
+
+        # 4) Spacebar (without Shift) plays/pauses audio so the user can listen & read lyrics without syncing
+        _press_space(shift=False)
+        assert win.audio.is_playing is True
+        assert tsv.is_syncing is False
+        assert tsv.draft.synced_syllables() == 0
+
+        _press_space(shift=False)
+        assert win.audio.is_playing is False
+        assert tsv.is_syncing is False
+
+        # Even if the sidebar tree holds focus, Space still plays/pauses and does not get eaten by QTreeWidget
+        tsv._line_tree.setFocus()
+        _press_space(shift=False, target=tsv._line_tree)
+        assert win.audio.is_playing is True
+        assert tsv.is_syncing is False
+        _press_space(shift=False, target=tsv._line_tree)
+        assert win.audio.is_playing is False
+
+        # 5) Shift+Space starts syncing (and releasing Space from Shift+Space does NOT tap syllable 0)
+        win.audio.set_position_cs(100.0, scrub_audio=False)
+        _press_space(shift=True)
+        assert tsv.is_syncing is True
+        assert win.audio.is_playing is True
+        assert tsv._cursor == (0, 0, 0)
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs is None
+
+        # 6) While syncing, Space taps syllables; Shift+Space pauses/exits syncing
+        win.audio.set_position_cs(150.0, scrub_audio=False)
+        ev_tap = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ")
+        tsv.keyPressEvent(ev_tap)
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs == 150
+        assert tsv._cursor == (0, 0, 1)
+
+        win.audio.set_position_cs(210.0, scrub_audio=False)
+        _press_space(shift=True)
+        assert tsv.is_syncing is False
+        assert win.audio.is_playing is False
+        assert tsv.draft.pages[0].lines[0].syllables[0].end_cs == 210
+
+        # Back out of syncing, Space returns to Play/Pause
+        _press_space(shift=False)
+        assert win.audio.is_playing is True
+        assert tsv.is_syncing is False
+        win.audio.pause()
+
+        # 7) Clicking the Start Sync button (which emits Qt's clicked(bool)) must NOT set punch_line=False
+        from PySide6.QtGui import QImage
+
+        tsv._sync_btn.click()
+        assert tsv.is_syncing is True
+        assert tsv._punch_line is None
+        img = QImage(640, 260, QImage.Format.Format_ARGB32)
+        tsv._teleprompter.resize(640, 260)
+        tsv._teleprompter.render(img)
+
+        # Pressing & releasing Space after clicking Start Sync taps normally and stays in syncing mode
+        win.audio.set_position_cs(260.0, scrub_audio=False)
+        _press_space(shift=False)
+        assert tsv.is_syncing is True
+        assert tsv.draft.pages[0].lines[0].syllables[1].start_cs == 260
+        tsv.stop_syncing()
+    finally:
+        win.tap_sync_view.mark_clean()
+        win.close()
+        app.processEvents()
+
+
+def test_imported_unsynced_kbp_saves_back_to_kbp_until_synced(tmp_path, monkeypatch):
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QFileDialog
+    from kbp_editor.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    kbp_path = tmp_path / "custom_unsynced.kbp"
+    kbp_path.write_bytes(
+        "\r\n".join([
+            "-----------------------------",
+            "KARAOKE BUILDER STUDIO",
+            "HEADERV2",
+            "'Palette Colours (0-15)",
+            "  055,FFF,000,E70,940",
+            "  Style00,CustomFont,1,2,3,4",
+            "    Verdana,15,B,0",
+            "    2,2,2,2,0,0,0,L",
+            "  StyleEnd",
+            "Title     Original Title",
+            "Artist    Original Artist",
+            "Audio     ",
+            "-----------------------------",
+            "LYRICSV2",
+            "Hel/lo world",
+            "sec/ond line",
+            "-----------------------------",
+            "",
+        ]).encode("utf-8")
+    )
+
+    win = MainWindow()
+    try:
+        # 1) Open imported unsynced .kbp -> remembers source_kbp_path & shows filename in title
+        win.open_kbp(kbp_path)
+        tsv = win.tap_sync_view
+        assert win.project is None
+        assert tsv.source_kbp_path == kbp_path
+        assert tsv.will_save_to_unsynced_kbp is True
+        assert kbp_path.name in win.windowTitle()
+
+        # Edit lyrics before starting any sync
+        tsv.draft.replace_page_from_text(0, "Up/da/ted line\n\nNew page two")
+        tsv._set_dirty(True)
+        assert win.windowTitle().startswith(f"*{kbp_path.name}")
+
+        # Ctrl+S / save_kbp() writes directly back to the .kbp (LYRICSV2) without opening a Save dialog
+        dialog_calls = []
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda *a, **kw: (dialog_calls.append(a), ("", ""))[1],
+        )
+        assert win.save_kbp() is True
+        assert dialog_calls == []
+        assert tsv.is_dirty is False
+
+        # Re-parsing the saved .kbp preserves custom HEADERV2 style and updated lyrics
+        reloaded = TapSyncDraft.from_kbp_file(kbp_path)
+        assert reloaded.to_lyrics_text() == "Up/da/ted line\n\nNew page two"
+        assert reloaded.resolve_header().styles["A"].font_name == "Verdana"
+        assert reloaded.resolve_header().styles["A"].font_size == 15
+        assert "LYRICSV2" in kbp_path.read_text(encoding="utf-8")
+
+        # 2) Once partially synced, save_kbp() must NOT overwrite .kbp — it prompts for .mjkp instead
+        tsv.draft.pages[0].lines[0].syllables[0].start_cs = 120
+        tsv.draft.pages[0].lines[0].syllables[0].end_cs = 180
+        tsv._set_dirty(True)
+        assert tsv.will_save_to_unsynced_kbp is False
+
+        mjkp_out = tmp_path / "custom_unsynced.mjkp"
+        captured_defaults = []
+
+        def _fake_save_mjkp(_parent, _title, default_target, _filter):
+            captured_defaults.append((default_target, _filter))
+            return (str(mjkp_out), _filter)
+
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", _fake_save_mjkp)
+        assert win.save_kbp() is True
+        assert mjkp_out.exists()
+        assert len(captured_defaults) == 1
+        assert captured_defaults[0][0].endswith(".mjkp")
+        assert "*.mjkp" in captured_defaults[0][1]
+
+        # 3) Fresh draft (not imported from .kbp) still defaults to .mjkp even when unsynced
+        tsv.reset_fresh()
+        assert tsv.source_kbp_path is None
+        fresh = TapSyncDraft.from_lyrics_text("Brand new/ lyrics")
+        tsv._apply_draft(fresh, load_audio=False)
+        assert tsv.will_save_to_unsynced_kbp is False
+
+        captured_defaults.clear()
+        fresh_mjkp = tmp_path / "fresh.mjkp"
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, _t, default_target, flt: (captured_defaults.append((default_target, flt)), (str(fresh_mjkp), flt))[1],
+        )
+        assert win.save_kbp() is True
+        assert fresh_mjkp.exists()
+        assert len(captured_defaults) == 1
+        assert "*.mjkp" in captured_defaults[0][1]
+    finally:
+        win.tap_sync_view.mark_clean()
+        win.close()
+        app.processEvents()
+
 
 
 

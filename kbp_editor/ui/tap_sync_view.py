@@ -4,7 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSettings, QThread, Qt, QLineF, QRectF, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, QThread, Qt, QLineF, QRectF, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -64,6 +64,21 @@ _VIDEO_LOGICAL_W = 1920.0
 _VIDEO_CDG_SCALE_X = _VIDEO_LOGICAL_W / 300.0
 _BORDER_NEAR_RATIO = 0.90
 _BORDER_OVERFLOW_RATIO = 1.00
+
+_SYNC_BTN_IDLE_STYLE = (
+    "QPushButton { background-color: #dc2626; color: #ffffff; font-weight: bold; }"
+    "QPushButton:hover { background-color: #ef4444; }"
+    "QPushButton:pressed { background-color: #b91c1c; }"
+    "QPushButton:disabled { background-color: #333842; color: #6e7785; }"
+)
+_SYNC_BTN_ACTIVE_STYLE = (
+    "QPushButton { background-color: #7f1d1d; color: #fecaca; font-weight: bold; }"
+    "QPushButton:disabled { background-color: #7f1d1d; color: #fecaca; font-weight: bold; }"
+)
+_PAUSE_BTN_ACTIVE_STYLE = (
+    "QPushButton { background-color: #b45309; color: #ffffff; font-weight: bold; }"
+    "QPushButton:hover { background-color: #d97706; }"
+)
 
 
 def _video_usable_width(header: KbpHeader) -> float:
@@ -506,6 +521,7 @@ class _RollingTeleprompterWidget(QWidget):
         self.open_coord: Optional[Tuple[int, int, int]] = None  # currently sustaining syllable
         self.is_syncing: bool = False
         self.is_locked: bool = False
+        self.has_main_audio: bool = False
         self.duet_mode: bool = False
         self.duet_pass: int = 1
         self.duet_setup_mode: bool = False
@@ -621,7 +637,7 @@ class _RollingTeleprompterWidget(QWidget):
         else:
             active_flat_idx = cursor_flat_idx
 
-        # Top status pill (Locked / Duet Setup / Syncing / Paused phrase / Punch-in / Previewing / Ready)
+        # Top status pill (Locked / Duet Setup / No Audio / Syncing / Paused phrase / Punch-in / Previewing / Ready)
         if self.is_locked:
             badge_txt = f"🔒 LOCKED ({synced}/{total} syllables synced) — Click 'Unfreeze Tap Sync' above to re-tap or modify"
             badge_bg = QColor(71, 56, 30, 225)
@@ -631,6 +647,19 @@ class _RollingTeleprompterWidget(QWidget):
                 "then click '✓ Ready to Sync'"
             )
             badge_bg = QColor(88, 28, 135, 220)
+        elif not self.has_main_audio:
+            if is_preview_scrolled:
+                pv_p, pv_l, _ = flat_lines[active_flat_idx]
+                badge_txt = (
+                    f"PREVIEWING LINE {active_flat_idx + 1}/{len(flat_lines)} (P{pv_p + 1} L{pv_l + 1}) — "
+                    "Double-click to edit · Load Main Audio below before syncing"
+                )
+            else:
+                badge_txt = (
+                    f"⚠ LOAD MAIN AUDIO ({synced}/{total} syllables) — "
+                    "Click 'Load Main Audio…' below before syncing · Double-click any line to edit"
+                )
+            badge_bg = QColor(110, 62, 18, 220)
         elif self.punch_line is not None and self.is_syncing:
             badge_txt = f"● RE-TAPPING P{self.punch_line[0] + 1} L{self.punch_line[1] + 1}  (stops automatically at end of line)"
             badge_bg = QColor(180, 83, 9, 210)
@@ -647,11 +676,14 @@ class _RollingTeleprompterWidget(QWidget):
                 pv_p, pv_l, _ = flat_lines[active_flat_idx]
                 badge_txt = (
                     f"PREVIEWING LINE {active_flat_idx + 1}/{len(flat_lines)} (P{pv_p + 1} L{pv_l + 1}) · "
-                    f"{round_lbl} ({p_synced}/{p_total}) — Press Space to sync"
+                    f"{round_lbl} ({p_synced}/{p_total}) — Space: Play/Pause · Shift+Space: Sync"
                 )
                 badge_bg = QColor(30, 58, 95, 220)
             else:
-                badge_txt = f"🎭 {round_lbl} READY ({p_synced}/{p_total} syllables synced) — Click 'Start Sync' or press Space"
+                badge_txt = (
+                    f"🎭 {round_lbl} READY ({p_synced}/{p_total} synced) — "
+                    "Space: Play/Pause · Click 'Start Sync' or Shift+Space to sync"
+                )
                 badge_bg = QColor(45, 38, 72, 220) if self.duet_pass == 1 else QColor(28, 52, 92, 220)
         elif self.is_syncing and self.open_coord is None and self.cursor is not None:
             badge_txt = "⏸ WAITING FOR NEXT WORD — Tap Space on the orange syllable"
@@ -663,13 +695,13 @@ class _RollingTeleprompterWidget(QWidget):
             pv_p, pv_l, _ = flat_lines[active_flat_idx]
             badge_txt = (
                 f"PREVIEWING LINE {active_flat_idx + 1}/{len(flat_lines)} (P{pv_p + 1} L{pv_l + 1}) — "
-                "Scroll to inspect · Double-click a line to edit its page · Space to sync"
+                "Space: Play/Pause · Double-click to edit · Shift+Space: Sync"
             )
             badge_bg = QColor(30, 58, 95, 220)
         else:
             badge_txt = (
                 f"READY ({synced}/{total} syllables synced) — "
-                "Double-click any line to edit its page · Click 'Start Sync' or press Space"
+                "Space: Play/Pause · Double-click line to edit · Click 'Start Sync' or Shift+Space"
             )
             badge_bg = QColor(38, 46, 60, 210)
 
@@ -1119,14 +1151,18 @@ class TapSyncView(QWidget):
         self._pending_punch_line: Optional[Tuple[int, int]] = None
         self._pending_seek_cs: Optional[float] = None
         self._draft_file_path: Optional[Path] = None
+        self._source_kbp_path: Optional[Path] = None
         self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._build_ui()
+        self.audio.waveform_loaded.connect(self.on_waveform_loaded)
         # Open fresh on startup (apply saved timing preferences & default style template, but do NOT auto-load last draft)
         self._apply_saved_defaults_to_draft(self.draft)
         self._sync_timing_widgets_from_draft()
         self._refresh_template_btn()
+        self._update_lock_ui()
+        self._sync_visuals()
 
     def _apply_saved_defaults_to_draft(self, draft: TapSyncDraft) -> None:
         draft.latency_enabled = self._settings.value("tap_latency_enabled", True, type=bool)
@@ -1218,15 +1254,15 @@ class TapSyncView(QWidget):
 
         # Section 2: Tap Controls
         sec_tap, tap_r1, tap_r2 = _make_section("Tap Controls")
-        self._sync_btn = QPushButton("● Start Sync", ribbon)
-        self._sync_btn.setStyleSheet("background-color: #15803d; color: white; font-weight: bold;")
-        self._sync_btn.setToolTip("Start or resume tap-syncing from the current cursor (with pre-roll)")
-        self._sync_btn.clicked.connect(self.start_syncing)
+        self._sync_btn = QPushButton("● Start Sync (Shift+Space)", ribbon)
+        self._sync_btn.setStyleSheet(_SYNC_BTN_IDLE_STYLE)
+        self._sync_btn.setToolTip("Load Main Audio first before starting Tap Sync")
+        self._sync_btn.clicked.connect(lambda _checked=False: self.start_syncing())
         tap_r1.addWidget(self._sync_btn)
 
         self._pause_btn = QPushButton("⏸ Pause (Esc)", ribbon)
         self._pause_btn.setEnabled(False)
-        self._pause_btn.setToolTip("Pause syncing and keep all partial sync progress (Esc)")
+        self._pause_btn.setToolTip("Pause syncing and keep all partial sync progress (Esc or Shift+Space)")
         self._pause_btn.clicked.connect(self.stop_syncing)
         tap_r1.addWidget(self._pause_btn)
 
@@ -1268,12 +1304,14 @@ class TapSyncView(QWidget):
         # Section 3: Timing
         sec_time, time_r1, time_r2 = _make_section("Timing")
         self._latency_cb = QCheckBox("Latency Nudge:", ribbon)
+        self._latency_cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._latency_cb.setChecked(True)
         self._latency_cb.setToolTip("Subtract human reaction latency from every tap")
         self._latency_cb.toggled.connect(self._on_settings_changed)
         time_r1.addWidget(self._latency_cb)
 
         self._latency_spin = QSpinBox(ribbon)
+        self._latency_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._latency_spin.setRange(0, 15)
         self._latency_spin.setValue(4)
         self._latency_spin.setSuffix(" cs")
@@ -1283,6 +1321,7 @@ class TapSyncView(QWidget):
 
         time_r1.addWidget(QLabel("Pre-roll:", ribbon))
         self._preroll_spin = QDoubleSpinBox(ribbon)
+        self._preroll_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._preroll_spin.setRange(0.0, 5.0)
         self._preroll_spin.setSingleStep(0.5)
         self._preroll_spin.setValue(1.5)
@@ -1292,11 +1331,12 @@ class TapSyncView(QWidget):
         time_r1.addWidget(self._preroll_spin)
 
         self._play_on_retap_cb = QCheckBox("Play immediately on re-tap", ribbon)
+        self._play_on_retap_cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         saved_play_retap = self._settings.value("tap_play_on_retap", True, type=bool)
         self._play_on_retap_cb.setChecked(saved_play_retap)
         self._play_on_retap_cb.setToolTip(
             "When checked: Back Line (←) and Re-tap Line (R) start playback immediately.\n"
-            "When unchecked: cues the playhead and pauses so you can catch your breath and press Space when ready."
+            "When unchecked: cues the playhead and pauses so you can catch your breath and press Shift+Space when ready."
         )
         self._play_on_retap_cb.toggled.connect(self._on_play_on_retap_toggled)
         time_r2.addWidget(self._play_on_retap_cb)
@@ -1348,11 +1388,18 @@ class TapSyncView(QWidget):
         right_layout.setSpacing(4)
 
         self._teleprompter = _RollingTeleprompterWidget(right_box)
+        self._teleprompter.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._teleprompter.setFocusProxy(self)
         self._teleprompter.end_phrase_requested.connect(self._end_current_phrase)
         self._teleprompter.line_style_cycle_requested.connect(self._cycle_line_duet_style)
         self._teleprompter.page_edit_requested.connect(self._open_page_lyrics_editor)
         self._waveform = _TapWaveformStrip(self.audio, right_box)
+        self._waveform.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._waveform.setFocusProxy(self)
         self._waveform.playhead_scrubbed.connect(self.playhead_scrubbed.emit)
+
+        for child_w in (self._line_tree, self._latency_spin, self._preroll_spin):
+            child_w.installEventFilter(self)
 
         right_layout.addWidget(self._teleprompter, 1)
         right_layout.addWidget(self._waveform)
@@ -1453,6 +1500,10 @@ class TapSyncView(QWidget):
         return self._is_syncing
 
     @property
+    def has_main_audio(self) -> bool:
+        return self.audio.has_main_audio
+
+    @property
     def is_dirty(self) -> bool:
         return self._dirty
 
@@ -1472,6 +1523,15 @@ class TapSyncView(QWidget):
     @property
     def has_synced_project(self) -> bool:
         return self._has_synced_project
+
+    @property
+    def source_kbp_path(self) -> Optional[Path]:
+        return self._source_kbp_path
+
+    @property
+    def will_save_to_unsynced_kbp(self) -> bool:
+        """True when Save Project will write directly to the imported unsynced .kbp file."""
+        return self._source_kbp_path is not None and self.draft.can_save_as_unsynced_kbp()
 
     @property
     def can_undo(self) -> bool:
@@ -1599,23 +1659,33 @@ class TapSyncView(QWidget):
             "Open Project Organizer — browse Saved Projects, Autosaves, or export/import .zip bundles"
         )
 
-        # Editing / tapping / building controls are enabled whenever unfrozen
+        # Editing / tapping / building controls are enabled whenever unfrozen (syncing requires Main Audio + lyrics)
         can_edit = not locked
         in_setup = self.draft.duet_mode and self._duet_setup_mode
+        has_audio = self.has_main_audio
+        has_lyrics = bool(self.draft.pages)
+        can_sync = can_edit and has_audio and has_lyrics and not in_setup
+
         self._duet_btn.setEnabled(can_edit)
         self._btn_paste.setEnabled(can_edit)
         self._btn_save_draft.setEnabled(can_edit)
-        self._sync_btn.setEnabled(can_edit and not self._is_syncing and not in_setup)
-        self._sync_btn.setToolTip(
-            "Click '✓ Ready to Sync' in the Duet bar first"
-            if in_setup
-            else "Start or resume tap-syncing from the current cursor (with pre-roll)"
-        )
+        self._sync_btn.setEnabled(can_sync and not self._is_syncing)
+        self._sync_btn.setText("● Syncing…" if self._is_syncing else "● Start Sync (Shift+Space)")
+        self._sync_btn.setStyleSheet(_SYNC_BTN_ACTIVE_STYLE if self._is_syncing else _SYNC_BTN_IDLE_STYLE)
+        if in_setup:
+            self._sync_btn.setToolTip("Click '✓ Ready to Sync' in the Duet bar first")
+        elif not has_audio:
+            self._sync_btn.setToolTip("Load Main Audio first before starting Tap Sync")
+        elif not has_lyrics:
+            self._sync_btn.setToolTip("Obtain, paste, or load lyrics before starting Tap Sync")
+        else:
+            self._sync_btn.setToolTip("Start or resume tap-syncing from the current cursor (Shift+Space)")
         self._pause_btn.setEnabled(can_edit and self._is_syncing)
-        self._btn_back_line.setEnabled(can_edit and not in_setup)
-        self._btn_retap.setEnabled(can_edit and not in_setup)
-        self._btn_end_phrase.setEnabled(can_edit and not in_setup)
-        self._btn_undo_tap.setEnabled(can_edit and not in_setup)
+        self._pause_btn.setStyleSheet(_PAUSE_BTN_ACTIVE_STYLE if (can_edit and self._is_syncing) else "")
+        self._btn_back_line.setEnabled(can_sync)
+        self._btn_retap.setEnabled(can_sync)
+        self._btn_end_phrase.setEnabled(can_edit and self._is_syncing and not in_setup)
+        self._btn_undo_tap.setEnabled(can_sync)
         self._btn_clear_line.setEnabled(can_edit)
         self._btn_clear_all.setEnabled(can_edit)
         self._tpl_btn.setEnabled(can_edit)
@@ -1682,12 +1752,15 @@ class TapSyncView(QWidget):
         self._waveform.update()
 
     def on_waveform_loaded(self) -> None:
+        if self._is_syncing and not self.has_main_audio:
+            self.stop_syncing()
         if self.audio.main_path:
             self.draft.audio_path = str(self.audio.main_path)
         if self.audio.vocal_path:
             self.draft.vocal_path = str(self.audio.vocal_path)
         self._waveform.invalidate_cache()
-        self._waveform.update()
+        self._update_lock_ui()
+        self._sync_visuals()
 
     def load_synced_project(
         self,
@@ -1703,6 +1776,7 @@ class TapSyncView(QWidget):
         draft.latency_cs = self._settings.value("tap_latency_cs", 4, type=int)
         draft.pre_roll_cs = self._settings.value("tap_pre_roll_cs", 150, type=int)
         self._draft_file_path = None
+        self._source_kbp_path = None
         self._has_synced_project = True
         self._apply_draft(draft, load_audio=False)
         self._set_dirty(False)
@@ -1714,6 +1788,8 @@ class TapSyncView(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Import Failed", f"Could not parse KBP file:\n{exc}")
             return False
+        self._draft_file_path = None
+        self._source_kbp_path = Path(path)
         self._has_synced_project = False
         self._locked = False
         self._lock_reason = ""
@@ -1753,6 +1829,7 @@ class TapSyncView(QWidget):
         fresh = TapSyncDraft()
         self._apply_saved_defaults_to_draft(fresh)
         self._draft_file_path = None
+        self._source_kbp_path = None
         self._has_synced_project = False
         self._locked = False
         self._lock_reason = ""
@@ -1911,6 +1988,8 @@ class TapSyncView(QWidget):
         draft.audio_path = self.draft.audio_path or (str(self.audio.main_path) if self.audio.main_path else "")
         draft.vocal_path = self.draft.vocal_path or (str(self.audio.vocal_path) if self.audio.vocal_path else "")
         draft.template_kbp_path = self.draft.template_kbp_path
+        self._draft_file_path = None
+        self._source_kbp_path = None
         self._apply_draft(draft, load_audio=False)
         self._set_dirty(True)
         self._autosave()
@@ -1940,15 +2019,29 @@ class TapSyncView(QWidget):
         else:
             self.load_lyrics_txt(p)
 
+    def _sync_audio_paths_to_draft(self) -> None:
+        if self.audio.main_path:
+            self.draft.audio_path = str(self.audio.main_path)
+        if self.audio.vocal_path:
+            self.draft.vocal_path = str(self.audio.vocal_path)
+
     def save_draft(self) -> bool:
-        """Save the current Tap Sync draft (to its existing file if set, otherwise prompting)."""
+        """
+        Save the current Tap Sync project:
+        - Imported unsynced .kbp with no sync timestamps (and not in Duet Mode) saves back to .kbp (LYRICSV2).
+        - Otherwise saves to .mjkp (existing file if set, or prompting).
+        """
         if not self.draft.pages:
             return False
+        if self.will_save_to_unsynced_kbp and self._source_kbp_path is not None:
+            self._sync_audio_paths_to_draft()
+            self._source_kbp_path = self.draft.save_unsynced_kbp(self._source_kbp_path)
+            register_saved_project(self._source_kbp_path)
+            self._set_dirty(False)
+            self.status_message.emit(f"Saved unsynced KBP: {self._source_kbp_path.name}", 4000)
+            return True
         if self._draft_file_path is not None:
-            if self.audio.main_path:
-                self.draft.audio_path = str(self.audio.main_path)
-            if self.audio.vocal_path:
-                self.draft.vocal_path = str(self.audio.vocal_path)
+            self._sync_audio_paths_to_draft()
             self._draft_file_path = self.draft.save_json(self._draft_file_path)
             register_saved_project(self._draft_file_path)
             self._set_dirty(False)
@@ -1957,8 +2050,52 @@ class TapSyncView(QWidget):
         return self._save_draft_dialog()
 
     def save_draft_as(self) -> bool:
-        """Prompt for a file path and save the current Tap Sync project draft."""
+        """Prompt for a file path and save the current Tap Sync project."""
+        if self.will_save_to_unsynced_kbp:
+            return self._save_unsynced_kbp_dialog()
         return self._save_draft_dialog()
+
+    def _save_unsynced_kbp_dialog(self) -> bool:
+        if not self.draft.pages:
+            return False
+        self._sync_audio_paths_to_draft()
+        if self._source_kbp_path is not None:
+            default_target = str(self._source_kbp_path)
+        else:
+            suggested_name = suggest_project_filename(
+                self.draft.artist,
+                self.draft.title,
+                ext=".kbp",
+                audio_path=self.audio.main_path,
+                fallback_stem="untitled",
+            )
+            default_dir = self.audio.main_path.parent if self.audio.main_path else None
+            default_target = str(default_dir / suggested_name) if (default_dir and suggested_name) else suggested_name
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Save Project As",
+            default_target,
+            "Karaoke Builder Projects (*.kbp);;Matt Joy Karaoke Project (*.mjkp)",
+        )
+        if not path:
+            return False
+        p = Path(path)
+        if p.suffix.lower() == ".mjkp" or (not p.suffix and "mjkp" in selected_filter.lower()):
+            if p.suffix.lower() != ".mjkp":
+                p = p.with_suffix(".mjkp")
+            self._draft_file_path = self.draft.save_json(p)
+            register_saved_project(self._draft_file_path)
+            self._set_dirty(False)
+            self.status_message.emit(f"Saved Tap Sync draft: {self._draft_file_path.name}", 4000)
+            return True
+        if p.suffix.lower() != ".kbp":
+            p = p.with_suffix(".kbp")
+        self._source_kbp_path = self.draft.save_unsynced_kbp(p)
+        self._draft_file_path = None
+        register_saved_project(self._source_kbp_path)
+        self._set_dirty(False)
+        self.status_message.emit(f"Saved unsynced KBP: {self._source_kbp_path.name}", 4000)
+        return True
 
     def _suggest_draft_filename(self) -> str:
         return suggest_project_filename(
@@ -1972,12 +2109,11 @@ class TapSyncView(QWidget):
     def _save_draft_dialog(self) -> bool:
         if not self.draft.pages:
             return False
-        if self.audio.main_path:
-            self.draft.audio_path = str(self.audio.main_path)
-        if self.audio.vocal_path:
-            self.draft.vocal_path = str(self.audio.vocal_path)
+        self._sync_audio_paths_to_draft()
         if self._draft_file_path is not None:
             default_target = str(self._draft_file_path)
+        elif self._source_kbp_path is not None:
+            default_target = str(self._source_kbp_path.with_suffix(".mjkp"))
         else:
             suggested_name = self._suggest_draft_filename()
             default_dir = self.audio.main_path.parent if self.audio.main_path else None
@@ -2033,6 +2169,7 @@ class TapSyncView(QWidget):
             QMessageBox.critical(self, "Load Draft Failed", f"Could not read .mjkp project file:\n{exc}")
             return False
         self._draft_file_path = p
+        self._source_kbp_path = None
         self._apply_draft(draft, load_audio=True)
         self._set_dirty(False)
         if not self._is_autosave_file(p):
@@ -2111,7 +2248,16 @@ class TapSyncView(QWidget):
             target_pass = 1 if t1 > 0 else 2
         self._set_duet_pass(target_pass, rewind_to_start=False)
         round_desc = "Round 1 ([A] Singer 1 + [C] Together)" if target_pass == 1 else "Round 2 ([B] Singer 2)"
-        self.status_message.emit(f"Duet Mode ready — {round_desc}. Press Space or '● Start Sync' to begin!", 5000)
+        if self.has_main_audio:
+            self.status_message.emit(
+                f"Duet Mode ready — {round_desc}. Press Shift+Space or '● Start Sync' to begin!",
+                5000,
+            )
+        else:
+            self.status_message.emit(
+                f"Duet Mode ready — {round_desc}. Load Main Audio below before starting Tap Sync.",
+                5000,
+            )
 
     def _set_duet_pass(self, duet_pass: int, rewind_to_start: bool = False) -> None:
         if self._is_syncing:
@@ -2527,6 +2673,7 @@ class TapSyncView(QWidget):
         self._teleprompter.open_coord = self._open_coord
         self._teleprompter.is_syncing = self._is_syncing
         self._teleprompter.is_locked = self._locked
+        self._teleprompter.has_main_audio = self.has_main_audio
         self._teleprompter.duet_mode = self.draft.duet_mode
         self._teleprompter.duet_pass = self.draft.duet_pass
         self._teleprompter.duet_setup_mode = self._duet_setup_mode
@@ -2625,8 +2772,22 @@ class TapSyncView(QWidget):
             return float(max(0, prev_time - self.draft.pre_roll_cs))
         return None
 
+    def _require_main_audio_for_sync(self) -> bool:
+        if self.has_main_audio:
+            return True
+        self.main_audio_status_changed.emit(False, self.draft.audio_path)
+        self.status_message.emit("Load Main Audio before starting Tap Sync.", 4000)
+        return False
+
     def start_syncing(self, punch_line: Optional[Tuple[int, int]] = None, seek_cs: Optional[float] = None) -> None:
-        if self._locked or not self.draft.pages or (self.draft.duet_mode and self._duet_setup_mode):
+        if not isinstance(punch_line, tuple):
+            punch_line = None
+        if self._locked or (self.draft.duet_mode and self._duet_setup_mode):
+            return
+        if not self._require_main_audio_for_sync():
+            return
+        if not self.draft.pages:
+            self.status_message.emit("Obtain or load lyrics before starting Tap Sync.", 4000)
             return
         if self._cursor is None:
             if self.draft.duet_mode:
@@ -2656,18 +2817,22 @@ class TapSyncView(QWidget):
         self._space_held_coord = None
         self._teleprompter.preview_flat_idx = None
         self._is_syncing = True
-        self._sync_btn.setEnabled(False)
-        self._sync_btn.setText("● Syncing…")
-        self._pause_btn.setEnabled(True)
-        self._pause_btn.setStyleSheet("background-color: #b91c1c; color: white; font-weight: bold;")
+        self._update_lock_ui()
 
         if seek_cs is None:
             seek_cs = self._pre_roll_start_for(self._cursor)
+            if (
+                seek_cs is None
+                and self.audio.duration_cs > 0
+                and self.audio.smooth_position_cs >= max(0.0, float(self.audio.duration_cs) - 50.0)
+            ):
+                seek_cs = 0.0
         if seek_cs is not None:
             # Position cleanly without scrub audio grain or duplicate debounced seek
             self.audio.set_position_cs(seek_cs, scrub_audio=False)
             self._waveform.playhead_cs = seek_cs
-        self.audio.play()
+        if not self.audio.is_playing:
+            self.audio.play()
         self._sync_visuals()
         self.history_changed.emit()
         self.setFocus()
@@ -2687,11 +2852,7 @@ class TapSyncView(QWidget):
         self._space_held_coord = None
         self._punch_line = None
         self.audio.pause()
-        self._sync_btn.setEnabled(True)
-        self._sync_btn.setText("● Start Sync")
-        self._sync_btn.setStyleSheet("background-color: #15803d; color: white; font-weight: bold;")
-        self._pause_btn.setEnabled(False)
-        self._pause_btn.setStyleSheet("")
+        self._update_lock_ui()
         self._autosave()
         self._sync_visuals()
         self.history_changed.emit()
@@ -2704,6 +2865,8 @@ class TapSyncView(QWidget):
 
     def start_retap_selected_line(self) -> None:
         if self._locked or (self.draft.duet_mode and self._duet_setup_mode):
+            return
+        if not self._require_main_audio_for_sync():
             return
         coord = self._selected_line_coord()
         if coord is None:
@@ -2738,7 +2901,7 @@ class TapSyncView(QWidget):
                 self._waveform.playhead_cs = seek_cs
             self._autosave()
             self._sync_visuals()
-            self.status_message.emit(f"Cued re-tap for P{p_i + 1} L{l_i + 1} — press Space when ready", 3500)
+            self.status_message.emit(f"Cued re-tap for P{p_i + 1} L{l_i + 1} — press Shift+Space when ready", 3500)
             self.setFocus()
 
     def restart_or_back_line(self) -> None:
@@ -2751,6 +2914,8 @@ class TapSyncView(QWidget):
           immediately or pauses depending on 'Play immediately on re-tap'.
         """
         if self._locked or (self.draft.duet_mode and self._duet_setup_mode):
+            return
+        if not self._require_main_audio_for_sync():
             return
         flat_lines = [entry for entry in self.draft.flat_lines() if self.draft.is_line_in_pass(entry[2])]
         if not flat_lines:
@@ -2814,7 +2979,7 @@ class TapSyncView(QWidget):
             self._waveform.playhead_cs = seek_cs
             self._autosave()
             self._sync_visuals()
-            self.status_message.emit(f"Cued P{tp + 1} L{tl + 1} from previous line end — press Space when ready", 3500)
+            self.status_message.emit(f"Cued P{tp + 1} L{tl + 1} from previous line end — press Shift+Space when ready", 3500)
             self.setFocus()
 
     def _clear_selected_line(self) -> None:
@@ -3027,14 +3192,69 @@ class TapSyncView(QWidget):
         self._set_dirty(False)
         self.project_built.emit(proj, self.draft.vocal_path)
 
+    def _toggle_preview_playback(self) -> None:
+        if (
+            not self.audio.is_playing
+            and self.audio.duration_cs > 0
+            and self.audio.smooth_position_cs >= max(0.0, float(self.audio.duration_cs) - 5.0)
+        ):
+            self.audio.set_position_cs(0.0, scrub_audio=False)
+            self._waveform.playhead_cs = 0.0
+        self.audio.toggle_play()
+
+    def _step_preview_line(self, step: int) -> None:
+        flat = self.draft.flat_lines()
+        if not flat:
+            return
+        if self._teleprompter.preview_flat_idx is not None:
+            cur_i = self._teleprompter.preview_flat_idx
+        else:
+            cur_i = self._teleprompter._cursor_flat_index(flat)
+        nxt_i = max(0, min(len(flat) - 1, cur_i + step))
+        self._teleprompter.preview_flat_idx = nxt_i
+        np_i, nl_i, _ = flat[nxt_i]
+        item = self._item_by_coord.get((np_i, nl_i))
+        if item is not None:
+            self._line_tree.blockSignals(True)
+            self._line_tree.clearSelection()
+            self._line_tree.setCurrentItem(item)
+            item.setSelected(True)
+            self._line_tree.scrollToItem(item)
+            self._line_tree.blockSignals(False)
+        self._teleprompter.update()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched in (self._line_tree, self._latency_spin, self._preroll_spin):
+            if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if event.key() == Qt.Key.Key_Space:
+                    self.setFocus()
+                    self.keyPressEvent(event)
+                    return True
+            elif event.type() == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
+                if event.key() == Qt.Key.Key_Space:
+                    self.keyReleaseEvent(event)
+                    return True
+        return super().eventFilter(watched, event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.isAutoRepeat():
             event.accept()
             return
         key = event.key()
+        is_shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if self._locked:
             if key == Qt.Key.Key_Space:
-                self.audio.toggle_play()
+                if is_shift:
+                    self.status_message.emit(
+                        "Tap Sync is frozen — click 'Unfreeze Tap Sync' above to re-tap.",
+                        4000,
+                    )
+                else:
+                    self._toggle_preview_playback()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                self._step_preview_line(-1 if key == Qt.Key.Key_Up else 1)
                 event.accept()
                 return
             super().keyPressEvent(event)
@@ -3057,40 +3277,37 @@ class TapSyncView(QWidget):
                 event.accept()
                 return
             if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-                flat = self.draft.flat_lines()
-                if flat:
-                    step = -1 if key == Qt.Key.Key_Up else 1
-                    cur_i = self._teleprompter.preview_flat_idx if self._teleprompter.preview_flat_idx is not None else 0
-                    nxt_i = max(0, min(len(flat) - 1, cur_i + step))
-                    self._teleprompter.preview_flat_idx = nxt_i
-                    np_i, nl_i, _ = flat[nxt_i]
-                    item = self._item_by_coord.get((np_i, nl_i))
-                    if item is not None:
-                        self._line_tree.blockSignals(True)
-                        self._line_tree.clearSelection()
-                        self._line_tree.setCurrentItem(item)
-                        item.setSelected(True)
-                        self._line_tree.scrollToItem(item)
-                        self._line_tree.blockSignals(False)
-                    self._teleprompter.update()
+                self._step_preview_line(-1 if key == Qt.Key.Key_Up else 1)
                 event.accept()
                 return
             if key == Qt.Key.Key_Space:
-                self.audio.toggle_play()
+                if is_shift:
+                    self.status_message.emit(
+                        "Click '✓ Ready to Sync' in the Duet bar first before starting Tap Sync.",
+                        4000,
+                    )
+                else:
+                    self._toggle_preview_playback()
                 event.accept()
                 return
             super().keyPressEvent(event)
             return
 
         if key == Qt.Key.Key_Space:
-            if self._is_syncing:
+            if is_shift:
+                self.toggle_syncing()
+            elif self._is_syncing:
                 self._tap_next_syllable()
             else:
-                self.start_syncing()
+                self._toggle_preview_playback()
             event.accept()
             return
         if key in (Qt.Key.Key_Control, Qt.Key.Key_Down) and self._is_syncing:
             self._end_current_phrase()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and not self._is_syncing:
+            self._step_preview_line(-1 if key == Qt.Key.Key_Up else 1)
             event.accept()
             return
         if key == Qt.Key.Key_Left:

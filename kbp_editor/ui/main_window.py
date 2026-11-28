@@ -198,6 +198,7 @@ class MainWindow(QMainWindow):
 
         btn_prev = QPushButton("◀")
         btn_prev.setFixedSize(26, 22)
+        btn_prev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_prev.setToolTip("Previous Page")
         btn_prev.clicked.connect(lambda: self._step_page(-1))
         self._page_bar_layout.addWidget(btn_prev)
@@ -208,12 +209,14 @@ class MainWindow(QMainWindow):
                 btn.setCheckable(True)
                 btn.setFixedHeight(22)
                 btn.setMinimumWidth(34)
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 btn.clicked.connect(lambda _checked=False, idx=p_idx: self.jump_to_page(idx))
                 self._page_bar_layout.addWidget(btn)
                 self._page_buttons.append(btn)
 
         btn_next = QPushButton("▶")
         btn_next.setFixedSize(26, 22)
+        btn_next.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_next.setToolTip("Next Page")
         btn_next.clicked.connect(lambda: self._step_page(1))
         self._page_bar_layout.addWidget(btn_next)
@@ -257,6 +260,8 @@ class MainWindow(QMainWindow):
                     self.wiping_view.set_selection(p_idx, 0, center=False)
                     self.display_view.set_selection(p_idx, 0, scroll_to=False)
                     break
+        if self._tabs.currentWidget() is self.tap_sync_view:
+            self.tap_sync_view.setFocus()
 
     def _sync_minimap_from_active_tab(self) -> None:
         cs = self.audio.smooth_position_cs
@@ -348,6 +353,7 @@ class MainWindow(QMainWindow):
         self._speed_combo = QComboBox(bar)
         self._speed_combo.addItems(["50%", "75%", "100%"])
         self._speed_combo.setCurrentText("100%")
+        self._speed_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._speed_combo.currentTextChanged.connect(self._on_speed_changed)
         play_row.addWidget(self._speed_combo)
 
@@ -358,20 +364,24 @@ class MainWindow(QMainWindow):
         sec_aud, aud_row = _make_section("Audio")
         self._audio_src_combo = QComboBox(bar)
         self._audio_src_combo.addItems(["Main Audio", "Vocal Stem"])
+        self._audio_src_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._audio_src_combo.currentIndexChanged.connect(lambda idx: self.audio.set_use_vocal_audio(idx == 1))
         aud_row.addWidget(self._audio_src_combo)
 
         self._load_main_btn = QPushButton("Load Main Audio…", bar)
+        self._load_main_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._load_main_btn.setToolTip("Load or replace the project's main audio track")
         self._load_main_btn.clicked.connect(self._open_main_audio_dialog)
         aud_row.addWidget(self._load_main_btn)
 
         self._load_vocal_btn = QPushButton("Load Vocal Stem…", bar)
+        self._load_vocal_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._load_vocal_btn.setToolTip("Load an isolated vocal stem for visual/audio alignment")
         self._load_vocal_btn.clicked.connect(self._open_vocal_stem_dialog)
         aud_row.addWidget(self._load_vocal_btn)
 
         self._scrub_audio_cb = QCheckBox("Scrub Audio", bar)
+        self._scrub_audio_cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._scrub_audio_cb.setChecked(False)
         self._scrub_audio_cb.setToolTip("Hear short audio snippets while dragging the playhead")
         self._scrub_audio_cb.toggled.connect(self._on_scrub_audio_toggled)
@@ -383,17 +393,21 @@ class MainWindow(QMainWindow):
         # Section 3: Preview
         sec_prev, prev_row = _make_section("Preview")
         btn_zin = QPushButton("Zoom +", bar)
+        btn_zin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_zin.clicked.connect(lambda: self._zoom_active(1.25))
         prev_row.addWidget(btn_zin)
         btn_zout = QPushButton("Zoom −", bar)
+        btn_zout.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_zout.clicked.connect(lambda: self._zoom_active(0.8))
         prev_row.addWidget(btn_zout)
         btn_zreset = QPushButton("100%", bar)
+        btn_zreset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_zreset.setToolTip("Reset Zoom to 100% (Ctrl+0)")
         btn_zreset.clicked.connect(self._reset_zoom_active)
         prev_row.addWidget(btn_zreset)
 
         self._preview_btn = QPushButton("16:9 Preview", bar)
+        self._preview_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._preview_btn.setCheckable(True)
         self._preview_btn.setChecked(True)
         self._preview_btn.toggled.connect(self._set_preview_visible)
@@ -828,9 +842,12 @@ class MainWindow(QMainWindow):
             return
 
         # Prompt to save immediately so the newly built KBP is safely on disk
-        default_dir = self.audio.main_path.parent if self.audio.main_path else None
-        suggested_name = self._suggest_kbp_filename(proj, self.audio.main_path)
-        default_target = str(default_dir / suggested_name) if default_dir else suggested_name
+        if self.tap_sync_view.source_kbp_path is not None:
+            default_target = str(self.tap_sync_view.source_kbp_path)
+        else:
+            default_dir = self.audio.main_path.parent if self.audio.main_path else None
+            suggested_name = self._suggest_kbp_filename(proj, self.audio.main_path)
+            default_target = str(default_dir / suggested_name) if default_dir else suggested_name
         save_path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Built KBP Project",
@@ -1017,6 +1034,8 @@ class MainWindow(QMainWindow):
                 self._on_project_mutated(f"Set Main Audio → {Path(path).name}")
                 return
         self.statusBar().showMessage(f"Loaded main audio: {Path(path).name}", 4000)
+        if self._tabs.currentWidget() is self.tap_sync_view:
+            self.tap_sync_view.setFocus()
 
     def _open_vocal_stem_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1033,6 +1052,8 @@ class MainWindow(QMainWindow):
             if kbp_src is not None or aud_src is not None:
                 self._save_vocal_stem_for_project(kbp_src, path, audio_path=aud_src)
             self.statusBar().showMessage(f"Loaded vocal stem: {Path(path).name}", 4000)
+            if self._tabs.currentWidget() is self.tap_sync_view:
+                self.tap_sync_view.setFocus()
         else:
             QMessageBox.warning(
                 self,
@@ -1482,6 +1503,12 @@ class MainWindow(QMainWindow):
                 )
             else:
                 detail = f"'{proj_name}' has unsaved changes.\n\nDo you want to save before closing?"
+        elif self.tap_sync_view.will_save_to_unsynced_kbp and self.tap_sync_view.source_kbp_path is not None:
+            kbp_name = self.tap_sync_view.source_kbp_path.name
+            detail = (
+                f"'{kbp_name}' has unsaved lyric edits in Tap Sync.\n\n"
+                f"Do you want to save changes to '{kbp_name}' before closing?"
+            )
         else:
             draft_name = self.tap_sync_view.draft.display_name
             detail = (
@@ -1559,6 +1586,12 @@ class MainWindow(QMainWindow):
         if self.project is None:
             if self.tap_sync_view.draft.pages:
                 ok = self.tap_sync_view.save_draft()
+                if ok and self.tap_sync_view.source_kbp_path is not None and self.audio.vocal_path:
+                    self._save_vocal_stem_for_project(
+                        self.tap_sync_view.source_kbp_path,
+                        self.audio.vocal_path,
+                        audio_path=self.audio.main_path,
+                    )
                 self._refresh_actions()
                 return ok
             return False
@@ -1650,6 +1683,8 @@ class MainWindow(QMainWindow):
         elif self.project:
             proj_name = self.project.header.title or "Untitled.kbp"
             title = f"{dirty}{proj_name} — Matt Joy Karaoke Builder"
+        elif self.tap_sync_view.source_kbp_path is not None:
+            title = f"{dirty}{self.tap_sync_view.source_kbp_path.name} — Matt Joy Karaoke Builder"
         elif self.tap_sync_view.is_dirty:
             title = f"*{self.tap_sync_view.draft.display_name} — Matt Joy Karaoke Builder"
         self.setWindowTitle(title)

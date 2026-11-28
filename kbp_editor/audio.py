@@ -345,6 +345,10 @@ class AudioEngine(QObject):
                 self._player.play()
 
     @property
+    def has_main_audio(self) -> bool:
+        return self.main_path is not None and self.main_waveform is not None
+
+    @property
     def active_waveform(self) -> Optional[WaveformData]:
         if self.vocal_waveform is not None and self.use_vocal_audio:
             return self.vocal_waveform
