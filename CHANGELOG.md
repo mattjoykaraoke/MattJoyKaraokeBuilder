@@ -5,6 +5,33 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-11-28
+
+### Added
+- **Custom Background Image for MP4 Video Export:**
+  - Added an optional **Background Image** picker (with Browse, Clear, and drag-and-drop onto the **Make Video** panel) in **Finishing → Make Video** to render `.png`/`.jpg`/`.bmp`/`.webp` backgrounds scaled and cropped to `1920×1080` at `60 fps` instead of a solid color (disabled automatically in Transparent MOV mode).
+- **Live Video Render Progress & Quick Playback:**
+  - Added a live `0–100%` progress bar in **Finishing → Make Video** driven by FFmpeg's encoded timestamp, plus **`▶ Play Video`** buttons in both **Make Video** and **Add Title Card** to open rendered videos directly in your default media player.
+- **External Tool Paths Dialog (`⚙ Tool Paths…`):**
+  - Added a **Tool Paths…** configuration dialog in the **Finishing** header to inspect, override, or auto-detect `ChromaLyric.exe` and `ffmpeg.exe` paths (including NVIDIA NVENC vs. CPU `libx264` detection status).
+- **Direct Unsynced `.kbp` Saving from Tap Sync:**
+  - Opening an unsynced `LYRICSV2` `.kbp` file in **Tap Sync** now tracks its source path in the window title and lets **Save (`Ctrl+S`)** / **Save As** write lyric edits directly back to `.kbp` (preserving `HEADERV2` styles and metadata) until sync timestamps or Duet Mode are added, and pre-fills the source `.kbp` path when building the final synced project.
+
+### Changed
+- **Preview Playback vs. Record-Armed Tap Sync (`Space` vs. `Shift+Space`):**
+  - Changed `Space` in idle **Tap Sync** to toggle preview **Play / Pause** (auto-rewinding from end-of-track), and moved starting/pausing active syncing to **`Shift+Space`** or the red **`● Start Sync (Shift+Space)`** button (`Space` continues to tap syllables while syncing).
+  - Added `↑` / `↓` arrow-key line stepping in idle and locked **Tap Sync**, and prevented transport, page-bar, audio, zoom, and sidebar controls from stealing `Space` focus.
+- **Require Main Audio Before Tap Syncing:**
+  - Disabled **Start Sync**, **Back Line**, **Re-tap Line**, and **Undo Tap** until Main Audio is loaded, with a clear teleprompter prompt (`⚠ LOAD MAIN AUDIO`) to prevent accidental silent syncing.
+- **Auto-Save `.kbp` Before `.ass` Conversion:**
+  - Clicking **Convert KBP → ASS** in **Finishing** now automatically saves the active `.kbp` project first (or prompts to save if unsaved) so the generated `.ass` always matches your latest edits.
+- **16:9 Overflow Note in Edit Page Lyrics:**
+  - Added a hint when a line exceeds the 16:9 border in **Edit Page Lyrics** noting that font size can also be adjusted later in ChromaLyric if you prefer not to split the line.
+
+### Fixed
+- **MP4 Audio Compatibility for `.wav` / `.ogg` Sources:**
+  - Automatically encodes `.wav` and `.ogg` audio tracks to `256 kbps` AAC when rendering `.mp4` videos instead of attempting an incompatible stream copy.
+
 ## [1.1.4] - 2026-11-27
 
 ### Added
