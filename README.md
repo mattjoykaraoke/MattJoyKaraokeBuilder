@@ -1,55 +1,118 @@
 # Matt Joy Karaoke Builder
 
-**A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, and display-window editor for Karaoke Builder Studio (`.kbp`) projects.**
+**A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
 > **Status:** `v1.1.5` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 
 ---
 
-## Screenshots
+## Video Tutorial
 
-### Tap Sync (Rolling Teleprompter + Live Lookahead Waveform)
-![Tap Sync](docs/screenshots/tap_sync.png)
+> **YouTube Tutorial — Coming Soon!**
+>
+> A full walkthrough covering lyric splitting, Tap Sync (Solo & Duet), manual Lyrics Wiping, Display/Remove Windows, ChromaLyric styling, and MP4 video rendering will be embedded here soon.
 
-### Lyrics Wiping (Manual Syllable & Word Alignment)
-![Lyrics Wiping](docs/screenshots/lyrics_wiping.png)
+<!--
+When the YouTube tutorial is live, replace VIDEO_ID below with the actual YouTube video ID:
 
-### Display / Remove Window Editor
-![Display / Remove Window](docs/screenshots/display_remove.png)
-
-### Project Organizer (Saved Projects, Autosaves & Portable `.zip` Bundles)
-![Project Organizer](docs/screenshots/project_organizer.png)
+[![Matt Joy Karaoke Builder Tutorial](https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg)](https://www.youtube.com/watch?v=VIDEO_ID)
+-->
 
 ---
 
-## Key Features
+## Screenshots & Tour
 
-### 1. Tap Sync (`Tap Sync` Tab)
-- **KBS-Style Tap-to-Sync:** Preview the song first with `Space` (Play/Pause), press `Shift+Space` (or the red **Start Sync** record button) to begin syncing once Main Audio is loaded, and hold & release `Space` (or tap `Ctrl` / `↓` / Right-Click) to sync syllables in real time with configurable **Latency Nudge** and **Pre-roll**.
-- **Rolling Cross-Page Teleprompter:** Always shows upcoming lines across page breaks so you're never blindsided by a sudden page flip.
-- **Live Lookahead Waveform:** 60 fps scrolling waveform with overlaid **Main Audio** + **Vocal Stem** tracks and live syllable blocks.
-- **Single-Line Punch-In & Back Line:** Press `R` to re-tap just the selected line, or `←` to step back and re-sync continuously.
-- **Freeze / Unfreeze Protection:** Completed or imported synced `.kbp` files automatically freeze Tap Sync so you can't accidentally overwrite finished timings—click **Unfreeze Tap Sync** anytime to re-tap a section and apply changes back to your `.kbp`.
-- **Style Template Extraction:** Copy fonts, palette colors, and styles from any existing `.kbp` template.
+### 1. Tap Sync — Rolling Teleprompter, 16:9 Borders & Live Lookahead Waveform
+![Tap Sync](docs/screenshots/tap_sync.png)
 
-### 2. Lyrics Wiping (`Lyrics Wiping` Tab)
-- **Precision Waveform Timeline:** Dual-layer waveform rendering (Main Audio + isolated Vocal Stem) with smooth 60 fps playhead interpolation, `50% / 75% / 100%` playback speeds, and optional low-latency **Scrub Audio**.
-- **Word Adjust Mode (`Enter`):** Focus on individual words/syllables, play single words or lines, nudge borders (sticky or non-sticky), split/join syllables, insert/delete syllables, and duplicate lines/pages into alternate styles (`A → B → C`).
-- **0 cs Flush Borders & Auto-Repair:** Automatically repairs non-conforming `.kbp` timing issues on load (creating an untouched `.bak` backup first) and flushes stray 1 cs gaps.
-- **Unlimited Undo / Redo:** Full snapshot undo/redo history (`Ctrl+Z` / `Ctrl+Y`).
+Sync lyrics in real time against an overlaid **Main Audio + Vocal Stem** lookahead waveform. Press `Space` to preview the track, `Shift+Space` (or the red **Start Sync** button) to begin tapping, and hold/release `Space` to stamp each syllable. Vertical **16:9 safe-area borders** and a live width readout (`%`) warn you if a line is too wide for a 1080p karaoke screen—double-click any page or line to edit lyrics in place without losing existing timings.
 
-### 3. Display / Remove Window (`Display / Remove Window` Tab)
-- **Visual Page & Line Window Editor:** Inspect and adjust when each page and line appears and clears on screen.
-- **One-Click Optimization:** Reset windows to defaults or run **Optimized Windows** (including lead-in glyph `➣➣➣` awareness and auto-reset mode).
-- **Floating 16:9 Live Preview (`F9`):** Frameless, draggable, resizable karaoke preview window that updates live as you scrub or edit.
+### 2. Obtain / Enter Lyrics — Built-in Local Lyric Splitter Hook
+![Obtain / Enter Lyrics with Local Lyric Splitter](docs/screenshots/lyrics_input_lls.png)
 
-### 4. Multi-Window & Project Organizer
-- **Native Multi-Instance Support:** Opening a `.kbp` or draft while a project is already open automatically launches a fresh window (`File → New Window` / `Ctrl+Shift+N`).
-- **Unified Project Organizer:** Separates **Saved Projects** (explicitly saved `.kbp` files, Tap Sync drafts, and imported bundles) from background **Autosaves**, with **Ctrl+Click / Shift+Click** multi-select deletion and portable **`.zip` project bundle** export/import (including optional main audio & vocal stem).
-- **Unsaved Change Protection:** Tracks edits across both Tap Sync and Lyrics Wiping / Display and prompts **Save / Discard / Cancel** before closing.
+Click **Obtain / Enter Lyrics…** in Tap Sync to enter an **Artist** and **Title** and click **Use Local Lyric Splitter**—the app invokes [Local Lyric Splitter](https://github.com/mattjoykaraoke/LocalLyricSplitter) silently in the background to fetch, clean, and syllable-split the lyrics (`il/lu/mi/nate`, `ev/ery/thing`), loading them directly into your draft. You can also paste or hand-edit slash-delimited lyrics with blank lines for page breaks.
 
-### 5. Finishing (`Finishing` Tab)
-- **One-Click `.kbp` → `.ass` Conversion:** Converts the active synced project directly to an Advanced SubStation Alpha (`.ass`) subtitle file via `kbputils` (automatically saved beside the `.kbp` file with the same name).
+### 3. Tap Sync — 2-Pass Duet Mode (`[A]` Singer 1, `[B]` Singer 2 & `[C]` Together)
+![Tap Sync Duet Mode](docs/screenshots/tap_sync_duet.png)
+
+Toggle **Duet Mode** for overlapping duets and call-and-response tracks. Assign lines to **`[A]` Singer 1** (Red), **`[B]` Singer 2** (Blue), and **`[C]` Sung Together** (Purple), then sync in two independent passes (**Round 1** syncs `[A]` & `[C]` while greying out `[B]`; **Round 2** rewinds and syncs `[B]` without touching Round 1). The lookahead waveform splits into parallel `[A]` and `[B]` lanes so overlapping harmonies stay easy to read.
+
+### 4. Lyrics Wiping — Precision Manual Syllable & Word Alignment
+![Lyrics Wiping](docs/screenshots/lyrics_wiping.png)
+
+Fine-tune syllable starts, ends, and borders on a smooth 120 fps dual-layer waveform (`50% / 75% / 100%` playback speeds with low-latency `1.0x` PCM audio and optional **Scrub Audio**). Drag syllables directly, enter **Word Adjust Mode (`Enter`)**, split/join syllables, append lead-in glyphs (`>>>`, `••`), move lines up or down across pages (`Alt+Up` / `Alt+Down`), and organize overlapping singers onto concurrent `[A]`–`[D]` tracks.
+
+### 5. Display / Remove Window & Split-Screen Duet Zones
+![Display / Remove Window](docs/screenshots/display_remove.png)
+
+Inspect and adjust exactly when each page and line appears and clears on screen. Run one-click **Optimized Windows** (with lead-in glyph awareness and auto-reset mode) or enable **Duet Zones** (`↑` Top Half for `[A]` Singer 1, `↓` Bottom Half for `[B]` Singer 2) so call-and-response lines stay anchored in their own halves of the screen without jumping.
+
+### 6. Floating 16:9 Live Preview (`F9`)
+![Floating 16:9 Live Preview](docs/screenshots/live_preview.png)
+
+Press `F9` (or toggle **16:9 Preview**) for a frameless, draggable, resizable karaoke preview window that updates live as you scrub, play, or edit—complete with top-anchored KBS row alignment, fixed-text (no-wipe) support, and split-screen Duet Zones.
+
+### 7. Finishing — `.kbp` → `.ass` Conversion & ChromaLyric Styling
+![Finishing — KBP to ASS and ChromaLyric](docs/screenshots/finishing_chromalyric.png)
+
+Convert your synced `.kbp` project directly to an Advanced SubStation Alpha (`.ass`) subtitle file via `kbputils` (auto-saving your `.kbp` first so timings are always up to date), then hand it straight to [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric). Expand **Advanced Options** to apply ChromaLyric CLI styling—such as a saved color **Preset**, **Extract Theme** from album art, **Randomize Colors**, **Auto Safe Size**, **Pseudo-3D**, and **Shadow Layers**—automatically before ChromaLyric opens.
+
+### 8. Finishing — Make Video (FFmpeg) & Prepend Title Card
+![Finishing — Make Video and Prepend Title Card](docs/screenshots/finishing_video.png)
+
+Render `1920×1080` 60 fps karaoke videos directly inside the app using FFmpeg (with automatic **NVIDIA NVENC** hardware acceleration or CPU `libx264` fallback):
+- **Make Video:** Combine your `.ass` subtitles with an instrumental audio track and either a solid color, a **custom background image** (`.png`/`.jpg`/`.webp`), or **Transparent BG (`.mov`)** ProRes output, with a live `0–100%` progress bar and one-click **▶ Play Video**.
+- **Prepend Title Card:** Attach a title card image before your rendered video using fast stream-copy concatenation—no re-encoding of the song required.
+- **⚙ Tool Paths…:** Inspect, override, or auto-detect `ChromaLyric.exe` and `ffmpeg.exe` paths from the Finishing header.
+
+### 9. Project Organizer — Saved Projects, Autosaves & Portable `.zip` Bundles
+![Project Organizer](docs/screenshots/project_organizer.png)
+
+Manage all explicitly saved `.kbp` projects and Tap Sync drafts separately from background recovery **Autosaves**, with **Ctrl+Click / Shift+Click** multi-select removal and portable **`.zip` project bundle** export/import (optionally bundling both main audio and vocal stem).
+
+---
+
+## Companion Tool Integrations
+
+**Matt Joy Karaoke Builder** integrates directly with two companion tools by Matt Joy to form a complete end-to-end karaoke creation pipeline—from raw lyrics to styled `.ass` subtitles and rendered video:
+
+### [Local Lyric Splitter](https://github.com/mattjoykaraoke/LocalLyricSplitter)
+- **Where it hooks in:** **Tap Sync → Obtain / Enter Lyrics… → Use Local Lyric Splitter**
+- **How it works:**
+  1. When you enter an **Artist** and **Title** and click **Use Local Lyric Splitter**, the app checks for `Local Lyric Splitter.exe` in standard Windows install folders (`C:\Program Files (x86)\Local Lyric Splitter\`, `C:\Program Files\Local Lyric Splitter\`, and `%LOCALAPPDATA%`), or prompts you to locate it once (saving the path automatically) or open the GitHub download page.
+  2. It launches Local Lyric Splitter silently via its headless CLI (`--artist`, `--song`, `--audio`, `--out`, `--silent`) in a background worker thread so the UI stays responsive.
+  3. The generated slash-delimited `.txt` lyrics file is automatically read back and loaded into the lyrics editor, ready for Tap Sync.
+
+### [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric)
+- **Where it hooks in:** **Finishing → Open in ChromaLyric** (and **Finishing → ⚙ Tool Paths…**)
+- **How it works:**
+  1. After converting your `.kbp` project to `.ass`, clicking **Open in ChromaLyric** locates `ChromaLyric.exe` automatically from standard Windows install locations (`C:\Program Files\ChromaLyric\`, `C:\Program Files (x86)\ChromaLyric\`, and `%LOCALAPPDATA%`) or uses your custom path from **⚙ Tool Paths…**.
+  2. **Direct Launch:** With default options (or by clicking **Just Open (Skip CLI)**), it opens the `.ass` file straight into the ChromaLyric GUI for interactive visual styling.
+  3. **Automated CLI Pre-Styling:** Expanding **Advanced Options** lets you pre-apply ChromaLyric CLI flags (`--cli --out <file>`) before opening the GUI:
+     - **Apply Preset** (`--apply-preset <name>`)
+     - **Extract Theme** from a cover/background image (`--extract-theme <image> --gui`)
+     - **Randomize Colors** (`--randomize`)
+     - **Auto Safe Size** (`--auto-safe-size`), **Pseudo-3D** (`--pseudo-3d true`), and **Shadow Layers** (`--shadow-layers <1–15>`)
+  4. When you save changes in ChromaLyric, the **Finishing** tab automatically detects the updated `.ass` file (including background color / transparency settings) for **Make Video**.
+
+---
+
+## Key Features Summary
+
+- **Tap Sync (`Tap Sync` Tab):**
+  - Preview with `Space`, start/pause syncing with `Shift+Space` (or red **Start Sync**), tap syllables with `Space` / `Ctrl` / `↓` / Right-Click, with configurable **Latency Nudge** and **Pre-roll**.
+  - **Rolling Cross-Page Teleprompter** with **16:9 safe-area borders**, width overflow warnings, and double-click **Edit Page Lyrics** (with Undo/Redo).
+  - **2-Pass Duet Mode** (`[A]` Singer 1, `[B]` Singer 2, `[C]` Together) with split-lane lookahead waveform.
+  - **Freeze / Unfreeze Protection** for synced `.kbp` files, direct unsynced `LYRICSV2` `.kbp` saving, and `.kbp` style template extraction.
+- **Lyrics Wiping (`Lyrics Wiping` Tab):**
+  - Instant low-latency `1.0x` PCM audio engine + `50% / 75%` slow-down speeds, dual-layer Main + Vocal Stem waveform, and optional **Scrub Audio**.
+  - **Word Adjust Mode (`Enter`)**, sticky/non-sticky border dragging, split/join syllables, **Move Line Up / Down (`Alt+Up` / `Alt+Down`)**, Fixed Text (no-wipe) support, universal lead-in glyph detection, and unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+- **Display / Remove Window (`Display / Remove Window` Tab):**
+  - Visual page/line display and removal timeline, one-click **Optimized Windows**, **Split-Screen Duet Zones**, and **Floating 16:9 Live Preview (`F9`)**.
+- **Finishing (`Finishing` Tab):**
+  - One-click **`.kbp` → `.ass`** conversion (`kbputils`), direct **[ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric)** integration with CLI styling options, **FFmpeg MP4 / Transparent MOV** video rendering (with custom background images & NVENC detection), and stream-copy **Prepend Title Card**.
+- **Multi-Window, Project Organizer & Auto-Updater:**
+  - Native multi-instance windows (`Ctrl+Shift+N`), unified **Project Organizer** with portable `.zip` bundles, unsaved-change protection, and built-in GitHub Releases update checker (**Help → Check for Updates…**).
 
 ---
 
@@ -58,6 +121,10 @@
 ### Requirements
 - **Python 3.11+** (tested on Python 3.13, Windows)
 - Dependencies listed in [`requirements.txt`](requirements.txt): `PySide6`, `numpy`, `soundfile`, `kbputils`
+- **Optional Companion Tools:**
+  - [Local Lyric Splitter](https://github.com/mattjoykaraoke/LocalLyricSplitter) — for automatic lyric fetching and syllable splitting in Tap Sync
+  - [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric) — for visual `.ass` karaoke styling from the Finishing tab
+  - [FFmpeg](https://ffmpeg.org/) — for rendering 1080p 60 fps `.mp4` / transparent `.mov` karaoke videos and prepending title cards
 
 ### Installation & Running from Source
 ```powershell
@@ -81,4 +148,4 @@ On Windows, you can also launch directly using [`run.bat`](run.bat) (or drop a `
 
 - **Matt Joy Karaoke Builder** is **Proprietary — All Rights Reserved** (`Copyright © 2026 Matt Joy`). You may not copy, reuse, modify, redistribute, or sell the source code without prior written permission — see [`LICENSE`](LICENSE).
 - All runtime dependencies (`PySide6` / Qt 6, Qt Multimedia's LGPL FFmpeg libraries, `soundfile` / `libsndfile`, `NumPy`, `cffi`, `kbputils` by ItMightBeKaraoke, `ass_imbk`, `charset-normalizer`) are **MIT / BSD / LGPL** (dynamically linked), allowing proprietary distribution with attribution. No GPL-only libraries are bundled or required.
-- Full third-party notices and LGPL binary packaging compliance notes are in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (also viewable in-app via **About → View Licenses & Attribution…**).
+- Full third-party notices and LGPL binary packaging compliance notes are in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (also viewable in-app via **Help → About → View Licenses & Attribution…**).
