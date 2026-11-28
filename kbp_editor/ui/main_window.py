@@ -582,6 +582,7 @@ class MainWindow(QMainWindow):
         self.display_view.project_mutated.connect(self._on_project_mutated)
         self.wiping_view.project_mutated.connect(self._on_project_mutated)
         self.finishing_view.status_message.connect(self.statusBar().showMessage)
+        self.finishing_view.set_save_callback(self.save_kbp)
 
         self.display_view.auto_reset_display_changed.connect(self._on_auto_reset_display_changed)
         self.wiping_view.auto_reset_display_changed.connect(self._on_auto_reset_display_changed)

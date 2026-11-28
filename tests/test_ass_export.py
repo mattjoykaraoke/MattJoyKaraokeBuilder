@@ -139,3 +139,53 @@ def test_finishing_view_auto_saves_beside_kbp_without_prompt(tmp_path: Path, mon
     assert not view._status_lbl.isHidden()
     assert "My Band - My Song.ass" in view._status_lbl.text()
     assert emitted and "My Band - My Song.ass" in emitted[-1][0]
+
+    # Mutating the in-memory project and clicking Convert auto-saves the .kbp before converting
+    proj.pages[0].lines[0].syllables[2].text = "universe"
+    view._convert_btn.click()
+    assert "universe" in kbp_path.read_text(encoding="utf-8")
+    assert "universe" in expected_ass.read_text(encoding="utf_8_sig")
+    view.close()
+
+
+def test_finishing_view_convert_invokes_save_callback_first(tmp_path: Path):
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from kbp_editor.ui.finishing_view import FinishingView
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    proj = _make_valid_kbp_project("Callback Band", "Callback Song")
+    assert proj.source_path is None
+
+    view = FinishingView()
+    try:
+        calls: list[str] = []
+
+        # 1. If save callback returns False (user cancelled Save As), conversion aborts cleanly
+        view.set_save_callback(lambda: (calls.append("cancel"), False)[1])
+        view.set_project(proj)
+        view._convert_btn.click()
+        assert calls == ["cancel"]
+        assert view._last_ass_path is None
+
+        # 2. When save callback saves the .kbp and sets source_path, .ass is written beside it
+        target_kbp = tmp_path / "Callback Band - Callback Song.kbp"
+
+        def _do_save() -> bool:
+            calls.append("saved")
+            proj.save(target_kbp)
+            return True
+
+        view.set_save_callback(_do_save)
+        view._convert_btn.click()
+        assert calls == ["cancel", "saved"]
+        assert target_kbp.is_file()
+        expected_ass = tmp_path / "Callback Band - Callback Song.ass"
+        assert expected_ass.is_file()
+        assert view._last_ass_path == expected_ass
+    finally:
+        view.close()

@@ -374,7 +374,7 @@ class _PageLyricsEditDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Edit Page {page_idx + 1} Lyrics")
-        self.resize(600, 340)
+        self.resize(600, 360)
         self._header = header
         self._default_style = (
             page.lines[focus_line_idx].style
@@ -401,6 +401,15 @@ class _PageLyricsEditDialog(QDialog):
         self._fit_label.setWordWrap(True)
         self._fit_label.setStyleSheet("font-size: 11px; color: #94a3b8;")
         layout.addWidget(self._fit_label)
+
+        self._fit_note_label = QLabel(
+            "You can adjust font size later in ChromaLyric to fit if you don't want to break the line.",
+            self,
+        )
+        self._fit_note_label.setWordWrap(True)
+        self._fit_note_label.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        self._fit_note_label.hide()
+        layout.addWidget(self._fit_note_label)
 
         self._buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -448,6 +457,7 @@ class _PageLyricsEditDialog(QDialog):
         if non_empty_count == 0:
             self._fit_label.setStyleSheet("font-size: 11px; color: #94a3b8;")
             self._fit_label.setText("Page is empty — clicking OK will remove this page.")
+            self._fit_note_label.hide()
             return
 
         pct = int(round(max_ratio * 100))
@@ -456,17 +466,20 @@ class _PageLyricsEditDialog(QDialog):
             self._fit_label.setText(
                 f"✕ Line {max_line_num} exceeds 16:9 border ({pct}% — {font_desc}) — consider splitting"
             )
+            self._fit_note_label.show()
         elif max_ratio >= _BORDER_NEAR_RATIO:
             self._fit_label.setStyleSheet("font-size: 11px; color: #fcd34d; font-weight: bold;")
             self._fit_label.setText(
                 f"⚠ Line {max_line_num} is close to 16:9 border ({pct}% — {font_desc})"
             )
+            self._fit_note_label.hide()
         else:
             self._fit_label.setStyleSheet("font-size: 11px; color: #86efac;")
             self._fit_label.setText(
                 f"✓ All {non_empty_count} line{'s' if non_empty_count != 1 else ''} fit 16:9 border "
                 f"(widest: Line {max_line_num} at {pct}% — {font_desc})"
             )
+            self._fit_note_label.hide()
 
     @property
     def lyrics_text(self) -> str:

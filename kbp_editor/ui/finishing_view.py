@@ -5,7 +5,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from PySide6.QtCore import QFileSystemWatcher, QSettings, QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent
@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -48,6 +51,7 @@ from ..video_export import (
     FFMPEG_DOWNLOAD_URL,
     check_ass_should_be_transparent,
     find_ffmpeg_exe,
+    has_nvenc_support,
     parse_ass_background_color,
     prepend_title_card,
     render_karaoke_video,
@@ -96,6 +100,7 @@ class _VideoRenderWorker(QThread):
     """Background worker that runs FFmpeg karaoke video rendering without freezing the UI."""
 
     progress = Signal(str)
+    percent = Signal(int)
     succeeded = Signal(str)  # final output video path
     failed = Signal(str)
 
@@ -107,6 +112,7 @@ class _VideoRenderWorker(QThread):
         output_path: Path,
         bg_color: str,
         transparent: bool = False,
+        bg_image_path: Optional[Path] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -116,6 +122,7 @@ class _VideoRenderWorker(QThread):
         self._output_path = output_path
         self._bg_color = bg_color
         self._transparent = transparent
+        self._bg_image_path = bg_image_path
         self._cancel_event = threading.Event()
         self._process_holder: Dict[str, object] = {}
 
@@ -137,7 +144,9 @@ class _VideoRenderWorker(QThread):
                 self._output_path,
                 self._bg_color,
                 transparent=self._transparent,
+                bg_image_path=self._bg_image_path,
                 progress_cb=self.progress.emit,
+                percent_cb=self.percent.emit,
                 cancel_event=self._cancel_event,
                 process_holder=self._process_holder,
             )
@@ -172,6 +181,204 @@ class _ChromaLyricWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _ToolPathsDialog(QDialog):
+    """Modal dialog for inspecting, overriding, or resetting FFmpeg & ChromaLyric executable paths."""
+
+    def __init__(
+        self,
+        settings: QSettings,
+        cl_key: str,
+        ffmpeg_key: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("External Tool Paths")
+        self.setMinimumWidth(540)
+        self._settings = settings
+        self._cl_key = cl_key
+        self._ffmpeg_key = ffmpeg_key
+
+        self.setStyleSheet(
+            "QDialog { background-color: #20242c; color: #f1f5f9; }"
+            "QFrame#toolBox { background-color: #191d24; border: 1px solid #2e3440; border-radius: 6px; }"
+            "QLabel { color: #e2e8f0; border: none; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        intro = QLabel(
+            "Configure custom executable paths below, or leave blank to auto-detect from PATH "
+            "and standard Windows install folders.",
+            self,
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        root.addWidget(intro)
+
+        # ChromaLyric box
+        cl_box = QFrame(self)
+        cl_box.setObjectName("toolBox")
+        cl_l = QVBoxLayout(cl_box)
+        cl_l.setContentsMargins(14, 12, 14, 12)
+        cl_l.setSpacing(6)
+
+        cl_hdr_row = QHBoxLayout()
+        cl_hdr = QLabel("ChromaLyric (ChromaLyric.exe)", cl_box)
+        cl_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #f1f5f9;")
+        cl_dl = QLabel(f'<a href="{CHROMALYRIC_DOWNLOAD_URL}" style="color: #60a5fa;">Download</a>', cl_box)
+        cl_dl.setOpenExternalLinks(True)
+        cl_hdr_row.addWidget(cl_hdr)
+        cl_hdr_row.addStretch()
+        cl_hdr_row.addWidget(cl_dl)
+        cl_l.addLayout(cl_hdr_row)
+
+        cl_row = QHBoxLayout()
+        cl_row.setSpacing(6)
+        self._cl_edit = QLineEdit(cl_box)
+        self._cl_edit.setMinimumHeight(28)
+        self._cl_edit.setPlaceholderText("Auto-detect from standard install locations…")
+        self._cl_edit.setText(self._settings.value(self._cl_key, "", type=str))
+        cl_browse = QPushButton("Browse…", cl_box)
+        cl_browse.setMinimumHeight(28)
+        cl_browse.clicked.connect(self._browse_cl)
+        cl_reset = QPushButton("Auto-Detect", cl_box)
+        cl_reset.setMinimumHeight(28)
+        cl_reset.setToolTip("Clear custom override and use automatic detection")
+        cl_reset.clicked.connect(lambda: self._cl_edit.clear())
+        cl_row.addWidget(self._cl_edit, 1)
+        cl_row.addWidget(cl_browse)
+        cl_row.addWidget(cl_reset)
+        cl_l.addLayout(cl_row)
+
+        self._cl_status = QLabel("", cl_box)
+        self._cl_status.setWordWrap(True)
+        cl_l.addWidget(self._cl_status)
+        root.addWidget(cl_box)
+
+        # FFmpeg box
+        ff_box = QFrame(self)
+        ff_box.setObjectName("toolBox")
+        ff_l = QVBoxLayout(ff_box)
+        ff_l.setContentsMargins(14, 12, 14, 12)
+        ff_l.setSpacing(6)
+
+        ff_hdr_row = QHBoxLayout()
+        ff_hdr = QLabel("FFmpeg (ffmpeg.exe)", ff_box)
+        ff_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #f1f5f9;")
+        ff_dl = QLabel(f'<a href="{FFMPEG_DOWNLOAD_URL}" style="color: #60a5fa;">Download</a>', ff_box)
+        ff_dl.setOpenExternalLinks(True)
+        ff_hdr_row.addWidget(ff_hdr)
+        ff_hdr_row.addStretch()
+        ff_hdr_row.addWidget(ff_dl)
+        ff_l.addLayout(ff_hdr_row)
+
+        ff_row = QHBoxLayout()
+        ff_row.setSpacing(6)
+        self._ff_edit = QLineEdit(ff_box)
+        self._ff_edit.setMinimumHeight(28)
+        self._ff_edit.setPlaceholderText("Auto-detect from PATH and standard install folders…")
+        self._ff_edit.setText(self._settings.value(self._ffmpeg_key, "", type=str))
+        ff_browse = QPushButton("Browse…", ff_box)
+        ff_browse.setMinimumHeight(28)
+        ff_browse.clicked.connect(self._browse_ff)
+        ff_reset = QPushButton("Auto-Detect", ff_box)
+        ff_reset.setMinimumHeight(28)
+        ff_reset.setToolTip("Clear custom override and use automatic detection")
+        ff_reset.clicked.connect(lambda: self._ff_edit.clear())
+        ff_row.addWidget(self._ff_edit, 1)
+        ff_row.addWidget(ff_browse)
+        ff_row.addWidget(ff_reset)
+        ff_l.addLayout(ff_row)
+
+        self._ff_status = QLabel("", ff_box)
+        self._ff_status.setWordWrap(True)
+        ff_l.addWidget(self._ff_status)
+        root.addWidget(ff_box)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        buttons.accepted.connect(self._on_save)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self._cl_edit.textChanged.connect(self._refresh_statuses)
+        self._ff_edit.textChanged.connect(self._refresh_statuses)
+        self._refresh_statuses()
+
+    def _browse_cl(self) -> None:
+        cur = self._cl_edit.text().strip()
+        start_dir = str(Path(cur).parent) if cur and Path(cur).parent.exists() else r"C:\Program Files"
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Locate ChromaLyric.exe",
+            start_dir,
+            "Executable Files (*.exe);;All Files (*.*)",
+        )
+        if path:
+            self._cl_edit.setText(path)
+
+    def _browse_ff(self) -> None:
+        cur = self._ff_edit.text().strip()
+        start_dir = str(Path(cur).parent) if cur and Path(cur).parent.exists() else r"C:\ffmpeg\bin"
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Locate ffmpeg.exe",
+            start_dir,
+            "Executable Files (*.exe);;All Files (*.*)",
+        )
+        if path:
+            self._ff_edit.setText(path)
+
+    def _refresh_statuses(self) -> None:
+        cl_cfg = self._cl_edit.text().strip()
+        if cl_cfg and not Path(cl_cfg).is_file():
+            self._cl_status.setStyleSheet("font-size: 11px; color: #fca5a5;")
+            self._cl_status.setText(f"✕ Custom file not found: {cl_cfg}")
+        else:
+            cl_found = find_chromalyric_exe(configured_path=cl_cfg)
+            if cl_found is not None:
+                mode = "Custom" if cl_cfg else "Auto-detected"
+                self._cl_status.setStyleSheet("font-size: 11px; color: #86efac;")
+                self._cl_status.setText(f"✓ {mode}: {cl_found}")
+            else:
+                self._cl_status.setStyleSheet("font-size: 11px; color: #fcd34d;")
+                self._cl_status.setText("⚠ ChromaLyric not found in standard locations.")
+
+        ff_cfg = self._ff_edit.text().strip()
+        cand_ff = find_ffmpeg_exe(configured_path=ff_cfg, candidates=[] if ff_cfg else None)
+        if ff_cfg and cand_ff is None:
+            self._ff_status.setStyleSheet("font-size: 11px; color: #fca5a5;")
+            self._ff_status.setText(f"✕ Custom FFmpeg executable not found: {ff_cfg}")
+        else:
+            ff_found = find_ffmpeg_exe(configured_path=ff_cfg)
+            if ff_found is not None:
+                mode = "Custom" if ff_cfg else "Auto-detected"
+                enc_note = "NVIDIA NVENC supported" if has_nvenc_support(ff_found) else "CPU libx264"
+                self._ff_status.setStyleSheet("font-size: 11px; color: #86efac;")
+                self._ff_status.setText(f"✓ {mode}: {ff_found} ({enc_note})")
+            else:
+                self._ff_status.setStyleSheet("font-size: 11px; color: #fcd34d;")
+                self._ff_status.setText("⚠ FFmpeg not found on PATH or standard locations.")
+
+    def _on_save(self) -> None:
+        cl_cfg = self._cl_edit.text().strip()
+        ff_cfg = self._ff_edit.text().strip()
+        if cl_cfg and not Path(cl_cfg).is_file():
+            QMessageBox.warning(self, "Invalid ChromaLyric Path", f"File not found:\n{cl_cfg}")
+            return
+        if ff_cfg and find_ffmpeg_exe(configured_path=ff_cfg, candidates=[]) is None:
+            QMessageBox.warning(self, "Invalid FFmpeg Path", f"FFmpeg executable not found:\n{ff_cfg}")
+            return
+        self._settings.setValue(self._cl_key, cl_cfg)
+        self._settings.setValue(self._ffmpeg_key, ff_cfg)
+        self._settings.sync()
+        self.accept()
+
+
 class FinishingView(QWidget):
     """
     'Finishing' tab for post-sync finalization and export tools:
@@ -190,6 +397,7 @@ class FinishingView(QWidget):
     ) -> None:
         super().__init__(parent)
         self.project: Optional[KbpProject] = None
+        self._save_callback: Optional[Callable[[], bool]] = None
         self._last_ass_path: Optional[Path] = None
         self._last_video_path: Optional[Path] = None
         self._last_tc_video_path: Optional[Path] = None
@@ -255,10 +463,30 @@ class FinishingView(QWidget):
         cl.setContentsMargins(28, 24, 28, 24)
         cl.setSpacing(14)
 
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_left_spacer = QWidget(card)
+        hdr_left_spacer.setFixedWidth(98)
+
         title = QLabel("Finishing", card)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet("font-size: 20px; font-weight: bold; color: #f1f5f9;")
-        cl.addWidget(title)
+
+        self._tool_paths_btn = QPushButton("⚙ Tool Paths…", card)
+        self._tool_paths_btn.setFixedWidth(98)
+        self._tool_paths_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tool_paths_btn.setToolTip("Configure or inspect FFmpeg and ChromaLyric executable paths")
+        self._tool_paths_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #94a3b8; border: 1px solid #334155; "
+            "border-radius: 4px; font-size: 11px; padding: 4px 8px; }"
+            "QPushButton:hover { color: #e2e8f0; border-color: #475569; background-color: #191d24; }"
+        )
+        self._tool_paths_btn.clicked.connect(self._on_open_tool_paths)
+
+        hdr_row.addWidget(hdr_left_spacer)
+        hdr_row.addWidget(title, 1)
+        hdr_row.addWidget(self._tool_paths_btn)
+        cl.addLayout(hdr_row)
 
         subtitle = QLabel("Export your finished sync and prepare subtitle files for video rendering.", card)
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -560,6 +788,7 @@ class FinishingView(QWidget):
         # --- Section 3: Make Video (FFmpeg MP4 / Transparent MOV) ---
         vid_box = QFrame(card)
         vid_box.setObjectName("sectionBox")
+        self._vid_box = vid_box
         vl = QVBoxLayout(vid_box)
         vl.setContentsMargins(18, 16, 18, 16)
         vl.setSpacing(10)
@@ -606,6 +835,28 @@ class FinishingView(QWidget):
         vid_grid.addWidget(self._vid_audio_edit, 1, 1)
         vid_grid.addWidget(self._vid_audio_browse, 1, 2)
 
+        v_bg_img_lbl = QLabel("Background Image:", vid_box)
+        v_bg_img_lbl.setStyleSheet(lbl_style)
+        bg_img_field_row = QHBoxLayout()
+        bg_img_field_row.setContentsMargins(0, 0, 0, 0)
+        bg_img_field_row.setSpacing(6)
+        self._vid_bg_img_edit = QLineEdit(vid_box)
+        self._vid_bg_img_edit.setMinimumHeight(28)
+        self._vid_bg_img_edit.setPlaceholderText("Optional — overrides solid background color (.png, .jpg, .webp…)…")
+        self._vid_bg_img_clear = QPushButton("Clear", vid_box)
+        self._vid_bg_img_clear.setMinimumHeight(28)
+        self._vid_bg_img_clear.setVisible(False)
+        self._vid_bg_img_clear.setToolTip("Clear custom background image and use solid background color")
+        self._vid_bg_img_clear.clicked.connect(lambda: self._vid_bg_img_edit.clear())
+        bg_img_field_row.addWidget(self._vid_bg_img_edit, 1)
+        bg_img_field_row.addWidget(self._vid_bg_img_clear)
+        self._vid_bg_img_browse = QPushButton("Browse…", vid_box)
+        self._vid_bg_img_browse.setMinimumHeight(28)
+        self._vid_bg_img_browse.clicked.connect(self._browse_video_bg_image)
+        vid_grid.addWidget(v_bg_img_lbl, 2, 0)
+        vid_grid.addLayout(bg_img_field_row, 2, 1)
+        vid_grid.addWidget(self._vid_bg_img_browse, 2, 2)
+
         v_out_lbl = QLabel("Output Video:", vid_box)
         v_out_lbl.setStyleSheet(lbl_style)
         self._vid_out_edit = QLineEdit(vid_box)
@@ -614,9 +865,9 @@ class FinishingView(QWidget):
         self._vid_out_browse = QPushButton("Browse…", vid_box)
         self._vid_out_browse.setMinimumHeight(28)
         self._vid_out_browse.clicked.connect(self._browse_video_output)
-        vid_grid.addWidget(v_out_lbl, 2, 0)
-        vid_grid.addWidget(self._vid_out_edit, 2, 1)
-        vid_grid.addWidget(self._vid_out_browse, 2, 2)
+        vid_grid.addWidget(v_out_lbl, 3, 0)
+        vid_grid.addWidget(self._vid_out_edit, 3, 1)
+        vid_grid.addWidget(self._vid_out_browse, 3, 2)
 
         vl.addLayout(vid_grid)
 
@@ -677,6 +928,14 @@ class FinishingView(QWidget):
         self._cancel_video_btn.clicked.connect(self._on_cancel_video)
         vid_btn_row.addWidget(self._cancel_video_btn)
 
+        self._play_video_btn = QPushButton("▶ Play Video", vid_box)
+        self._play_video_btn.setMinimumHeight(36)
+        self._play_video_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._play_video_btn.setToolTip("Open the rendered video in your default media player")
+        self._play_video_btn.setVisible(False)
+        self._play_video_btn.clicked.connect(self._on_play_video)
+        vid_btn_row.addWidget(self._play_video_btn)
+
         self._open_video_folder_btn = QPushButton("Open Video Folder", vid_box)
         self._open_video_folder_btn.setMinimumHeight(36)
         self._open_video_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -685,6 +944,20 @@ class FinishingView(QWidget):
         vid_btn_row.addWidget(self._open_video_folder_btn)
 
         vl.addLayout(vid_btn_row)
+
+        self._vid_progress_bar = QProgressBar(vid_box)
+        self._vid_progress_bar.setRange(0, 100)
+        self._vid_progress_bar.setValue(0)
+        self._vid_progress_bar.setTextVisible(True)
+        self._vid_progress_bar.setFormat("%p%")
+        self._vid_progress_bar.setFixedHeight(18)
+        self._vid_progress_bar.setStyleSheet(
+            "QProgressBar { background-color: #0f131a; border: 1px solid #334155; border-radius: 4px; "
+            "color: #f1f5f9; font-size: 11px; font-weight: bold; text-align: center; }"
+            "QProgressBar::chunk { background-color: #16a34a; border-radius: 3px; }"
+        )
+        self._vid_progress_bar.hide()
+        vl.addWidget(self._vid_progress_bar)
 
         self._vid_status_lbl = QLabel("", vid_box)
         self._vid_status_lbl.setWordWrap(True)
@@ -793,6 +1066,14 @@ class FinishingView(QWidget):
         self._prepend_tc_btn.clicked.connect(self._on_prepend_title_card)
         tc_btn_row.addWidget(self._prepend_tc_btn, 1)
 
+        self._play_tc_video_btn = QPushButton("▶ Play Video", tc_box)
+        self._play_tc_video_btn.setMinimumHeight(36)
+        self._play_tc_video_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._play_tc_video_btn.setToolTip("Open the final video with title card in your default media player")
+        self._play_tc_video_btn.setVisible(False)
+        self._play_tc_video_btn.clicked.connect(self._on_play_tc_video)
+        tc_btn_row.addWidget(self._play_tc_video_btn)
+
         self._open_tc_folder_btn = QPushButton("Open Output Folder", tc_box)
         self._open_tc_folder_btn.setMinimumHeight(36)
         self._open_tc_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -823,6 +1104,7 @@ class FinishingView(QWidget):
         # Video field signals
         self._vid_ass_edit.textChanged.connect(self._on_video_ass_text_changed)
         self._vid_audio_edit.textChanged.connect(self._update_video_buttons)
+        self._vid_bg_img_edit.textChanged.connect(self._on_video_bg_img_changed)
         self._vid_out_edit.textEdited.connect(self._on_video_out_edited)
         self._vid_out_edit.textChanged.connect(self._update_video_buttons)
         self._vid_transparent_cb.toggled.connect(self._on_video_transparent_toggled)
@@ -965,6 +1247,39 @@ class FinishingView(QWidget):
         self._skip_cli_btn.setVisible(adv_open)
         self._skip_cli_btn.setEnabled(has_ass and not busy)
 
+    def set_save_callback(self, callback: Optional[Callable[[], bool]]) -> None:
+        self._save_callback = callback
+        if self.project is not None:
+            self._update_source_banner()
+
+    def _on_open_tool_paths(self) -> None:
+        dlg = _ToolPathsDialog(
+            settings=self._settings,
+            cl_key=self._CL_SETTINGS_KEY,
+            ffmpeg_key=self._FFMPEG_SETTINGS_KEY,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.status_message.emit("Saved external tool path settings.", 4000)
+
+    def _update_source_banner(self) -> None:
+        if self.project is None:
+            self._source_lbl.hide()
+            return
+        if self.project.source_path is not None:
+            auto_ass = self.project.source_path.with_suffix(".ass")
+            self._source_lbl.setText(f"Auto-saves {self.project.source_path.name}  →  {auto_ass}")
+            self._source_lbl.show()
+            self._convert_btn.setToolTip(f"Save {self.project.source_path.name} and convert to {auto_ass}")
+        elif self._save_callback is not None:
+            self._source_lbl.setText("Unsaved project (clicking Convert will save your .kbp first)")
+            self._source_lbl.show()
+            self._convert_btn.setToolTip("Save this project as a .kbp file and convert to .ass")
+        else:
+            self._source_lbl.setText("Unsaved in-memory project (save as .kbp first for automatic same-folder output)")
+            self._source_lbl.show()
+            self._convert_btn.setToolTip("Export the active synced project as an .ass subtitle file")
+
     def set_project(self, project: Optional[KbpProject]) -> None:
         is_new_project = project is not self.project
         self.project = project
@@ -975,8 +1290,11 @@ class FinishingView(QWidget):
             self._custom_video_out = False
             self._custom_tc_out = False
             self._open_folder_btn.setVisible(False)
+            self._play_video_btn.setVisible(False)
             self._open_video_folder_btn.setVisible(False)
+            self._play_tc_video_btn.setVisible(False)
             self._open_tc_folder_btn.setVisible(False)
+            self._vid_progress_bar.hide()
             self._status_lbl.hide()
             self._cl_status_lbl.hide()
             self._vid_status_lbl.hide()
@@ -986,6 +1304,7 @@ class FinishingView(QWidget):
             self._vid_ass_edit.blockSignals(False)
             self._watch_video_ass(None)
             self._vid_audio_edit.clear()
+            self._vid_bg_img_edit.clear()
             self._vid_out_edit.clear()
             self._tc_video_edit.clear()
             self._tc_img_edit.clear()
@@ -1007,16 +1326,7 @@ class FinishingView(QWidget):
         )
         total_syls = sum(len(ln.syllables) for p in project.pages for ln in p.lines)
         self._project_lbl.setText(f"Active project: {name}  •  {len(project.pages)} pages  •  {total_syls} syllables")
-
-        if project.source_path is not None:
-            auto_ass = project.source_path.with_suffix(".ass")
-            self._source_lbl.setText(f"Auto output: {auto_ass}")
-            self._source_lbl.show()
-            self._convert_btn.setToolTip(f"Convert directly to {auto_ass}")
-        else:
-            self._source_lbl.setText("Unsaved in-memory project (save as .kbp first for automatic same-folder output)")
-            self._source_lbl.show()
-            self._convert_btn.setToolTip("Export the active synced project as an .ass subtitle file")
+        self._update_source_banner()
 
         self._convert_btn.setEnabled(True)
         self._update_chromalyric_buttons()
@@ -1028,6 +1338,27 @@ class FinishingView(QWidget):
     def _on_convert_to_ass(self) -> None:
         if self.project is None:
             return
+
+        if self._save_callback is not None:
+            if not self._save_callback():
+                return
+            if self.project is None:
+                return
+        elif self.project.source_path is not None:
+            try:
+                self.project.header.ensure_default_comments()
+                self.project.save()
+            except Exception as exc:
+                self._status_lbl.setStyleSheet(
+                    "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
+                    "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
+                )
+                self._status_lbl.setText(f"Failed to save .kbp before conversion: {exc}")
+                self._status_lbl.show()
+                self.status_message.emit(f"KBP save failed: {exc}", 6000)
+                return
+
+        self._update_source_banner()
 
         if self.project.source_path is not None:
             out_path = self.project.source_path.with_suffix(".ass")
@@ -1332,6 +1663,7 @@ class FinishingView(QWidget):
         if found is not None:
             same_as_last = self._last_video_path is not None and self._last_video_path == found
             self._last_video_path = found
+            self._play_video_btn.setVisible(True)
             self._open_video_folder_btn.setVisible(True)
             if not (same_as_last and self._vid_status_lbl.isVisible()):
                 self._vid_status_lbl.setStyleSheet(
@@ -1350,12 +1682,14 @@ class FinishingView(QWidget):
             return found
 
         self._last_video_path = None
+        self._play_video_btn.setVisible(False)
         self._open_video_folder_btn.setVisible(False)
         if self._vid_status_lbl.text().startswith("✓ Existing video found:"):
             self._vid_status_lbl.hide()
         return None
 
     def _set_video_ass_path(self, ass_path: Path) -> None:
+        self._vid_progress_bar.hide()
         self._vid_ass_edit.blockSignals(True)
         self._vid_ass_edit.setText(str(ass_path))
         self._vid_ass_edit.blockSignals(False)
@@ -1440,6 +1774,27 @@ class FinishingView(QWidget):
             self._custom_video_out = False
             self._set_video_ass_path(Path(path))
 
+    def _on_video_bg_img_changed(self, text: str) -> None:
+        has_img = bool(text.strip())
+        self._vid_bg_img_clear.setVisible(has_img)
+        if has_img and not self._vid_transparent_cb.isChecked():
+            self._vid_bg_edit.setToolTip(
+                "Overridden by custom Background Image above (click Clear to use solid background color)"
+            )
+        else:
+            self._vid_bg_edit.setToolTip("Background color read automatically from the selected .ass file")
+        self._update_video_buttons()
+
+    def _browse_video_bg_image(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Background Image",
+            self._video_default_dir(),
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*.*)",
+        )
+        if path:
+            self._vid_bg_img_edit.setText(path)
+
     def _browse_video_audio(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -1466,11 +1821,20 @@ class FinishingView(QWidget):
     def _update_video_buttons(self) -> None:
         ass_txt = self._vid_ass_edit.text().strip()
         aud_txt = self._vid_audio_edit.text().strip()
+        bg_img_txt = self._vid_bg_img_edit.text().strip()
         out_txt = self._vid_out_edit.text().strip()
         is_trans = self._vid_transparent_cb.isChecked()
         fmt_lbl = "MOV" if is_trans else "MP4"
         busy = self._video_worker is not None and self._video_worker.isRunning()
-        ready = bool(ass_txt and aud_txt and out_txt and Path(ass_txt).is_file() and Path(aud_txt).is_file())
+        bg_img_ok = True if (is_trans or not bg_img_txt) else Path(bg_img_txt).is_file()
+        ready = bool(
+            ass_txt
+            and aud_txt
+            and out_txt
+            and Path(ass_txt).is_file()
+            and Path(aud_txt).is_file()
+            and bg_img_ok
+        )
 
         self._make_video_btn.setText(f"Rendering {fmt_lbl}…" if busy else f"Make Video ({fmt_lbl})")
         self._make_video_btn.setEnabled(ready and not busy)
@@ -1487,6 +1851,12 @@ class FinishingView(QWidget):
             self._vid_transparent_cb,
         ):
             w.setEnabled(not busy)
+
+        bg_img_enabled = (not busy) and (not is_trans)
+        self._vid_bg_img_edit.setEnabled(bg_img_enabled)
+        self._vid_bg_img_browse.setEnabled(bg_img_enabled)
+        self._vid_bg_img_clear.setEnabled(bg_img_enabled)
+        self._vid_bg_img_clear.setVisible(bool(bg_img_txt))
 
     def _prompt_missing_ffmpeg(self) -> str:
         box = QMessageBox(self)
@@ -1547,6 +1917,15 @@ class FinishingView(QWidget):
         if not ass_path.is_file() or not audio_path.is_file():
             return
 
+        transparent = self._vid_transparent_cb.isChecked()
+        bg_img_txt = self._vid_bg_img_edit.text().strip()
+        bg_image_path: Optional[Path] = None
+        if (not transparent) and bg_img_txt:
+            cand_bg = Path(bg_img_txt)
+            if not cand_bg.is_file():
+                return
+            bg_image_path = cand_bg
+
         ffmpeg_exe = self._resolve_ffmpeg_exe()
         if ffmpeg_exe is None:
             return
@@ -1554,10 +1933,12 @@ class FinishingView(QWidget):
         # Re-read bg color right before render in case the user edited the .ass in ChromaLyric
         bg_color = parse_ass_background_color(ass_path) or self._vid_bg_edit.text().strip() or "#000000"
         self._set_video_bg_color(bg_color)
-        transparent = self._vid_transparent_cb.isChecked()
         fmt_lbl = "MOV" if transparent else "MP4"
 
+        self._play_video_btn.setVisible(False)
         self._open_video_folder_btn.setVisible(False)
+        self._vid_progress_bar.setValue(0)
+        self._vid_progress_bar.show()
         self._vid_status_lbl.setStyleSheet(
             "QLabel { font-size: 12px; color: #93c5fd; padding: 8px 10px; "
             "border-radius: 5px; background-color: #172536; border: 1px solid #2563eb; }"
@@ -1572,9 +1953,11 @@ class FinishingView(QWidget):
             output_path=out_path,
             bg_color=bg_color,
             transparent=transparent,
+            bg_image_path=bg_image_path,
             parent=self,
         )
         self._video_worker.progress.connect(self._on_video_progress)
+        self._video_worker.percent.connect(self._on_video_percent)
         self._video_worker.succeeded.connect(self._on_video_succeeded)
         self._video_worker.failed.connect(self._on_video_failed)
         self._video_worker.finished.connect(self._update_video_buttons)
@@ -1587,6 +1970,9 @@ class FinishingView(QWidget):
             self._vid_status_lbl.setText("Cancelling video render…")
             self._video_worker.cancel()
 
+    def _on_video_percent(self, pct: int) -> None:
+        self._vid_progress_bar.setValue(max(0, min(100, int(pct))))
+
     def _on_video_progress(self, line: str) -> None:
         short = line if len(line) <= 105 else "…" + line[-102:]
         self._vid_status_lbl.setText(short)
@@ -1594,6 +1980,8 @@ class FinishingView(QWidget):
     def _on_video_succeeded(self, out_path_str: str) -> None:
         saved = Path(out_path_str)
         self._last_video_path = saved
+        self._vid_progress_bar.setValue(100)
+        self._play_video_btn.setVisible(True)
         self._open_video_folder_btn.setVisible(True)
         self._vid_status_lbl.setStyleSheet(
             "QLabel { font-size: 12px; color: #bbf7d0; padding: 8px 10px; "
@@ -1605,6 +1993,7 @@ class FinishingView(QWidget):
         self.status_message.emit(f"Video generated: {saved.name}", 6000)
 
     def _on_video_failed(self, error_msg: str) -> None:
+        self._vid_progress_bar.hide()
         self._vid_status_lbl.setStyleSheet(
             "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
             "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
@@ -1612,6 +2001,10 @@ class FinishingView(QWidget):
         self._vid_status_lbl.setText(error_msg)
         self._vid_status_lbl.show()
         self.status_message.emit("Video generation failed.", 6000)
+
+    def _on_play_video(self) -> None:
+        if self._last_video_path is not None and self._last_video_path.is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_video_path)))
 
     def _on_open_video_folder(self) -> None:
         if self._last_video_path is None:
@@ -1717,6 +2110,7 @@ class FinishingView(QWidget):
         if ffmpeg_exe is None:
             return
 
+        self._play_tc_video_btn.setVisible(False)
         self._open_tc_folder_btn.setVisible(False)
         self._tc_status_lbl.setStyleSheet(
             "QLabel { font-size: 12px; color: #93c5fd; padding: 8px 10px; "
@@ -1743,6 +2137,7 @@ class FinishingView(QWidget):
     def _on_tc_succeeded(self, out_path_str: str) -> None:
         saved = Path(out_path_str)
         self._last_tc_video_path = saved
+        self._play_tc_video_btn.setVisible(True)
         self._open_tc_folder_btn.setVisible(True)
         self._tc_status_lbl.setStyleSheet(
             "QLabel { font-size: 12px; color: #bbf7d0; padding: 8px 10px; "
@@ -1760,6 +2155,10 @@ class FinishingView(QWidget):
         self._tc_status_lbl.setText(error_msg)
         self._tc_status_lbl.show()
         self.status_message.emit("Prepending title card failed.", 6000)
+
+    def _on_play_tc_video(self) -> None:
+        if self._last_tc_video_path is not None and self._last_tc_video_path.is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_tc_video_path)))
 
     def _on_open_tc_folder(self) -> None:
         if self._last_tc_video_path is None:
@@ -1801,7 +2200,11 @@ class FinishingView(QWidget):
                     self._set_tc_video_path(Path(local))
                     handled = True
                 elif low.endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
-                    self._tc_img_edit.setText(local)
+                    pos_in_vid = self._vid_box.mapFrom(self, event.position().toPoint())
+                    if self._vid_box.rect().contains(pos_in_vid) and not self._vid_transparent_cb.isChecked():
+                        self._vid_bg_img_edit.setText(local)
+                    else:
+                        self._tc_img_edit.setText(local)
                     handled = True
         if handled:
             event.acceptProposedAction()

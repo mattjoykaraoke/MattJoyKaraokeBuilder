@@ -15,6 +15,7 @@ from kbp_editor.video_export import (
     check_ass_should_be_transparent,
     find_ffmpeg_exe,
     parse_ass_background_color,
+    parse_ffmpeg_progress_seconds,
     prepend_title_card,
     render_karaoke_video,
 )
@@ -113,6 +114,39 @@ def test_build_ffmpeg_video_command_mp4_and_mov():
     assert "prores" in cmd_mov and "yuva444p10le" in cmd_mov and "pcm_s24le" in cmd_mov
     assert "alpha=1[s1]" in cmd_mov[cmd_mov.index("-filter_complex") + 1]
     assert cmd_mov[-1].endswith(".mov")
+
+    # 4. MP4 with .wav and .ogg transcodes audio to AAC, while other formats keep -c:a copy
+    for ext in (".wav", ".ogg"):
+        cmd_transcode = build_ffmpeg_video_command(
+            "ffmpeg.exe",
+            rf"C:\song\inst{ext}",
+            r"C:\song\temp_render_subs.ass",
+            r"C:\song\out.mp4",
+            "#000000",
+            100.0,
+            transparent=False,
+            use_nvenc=False,
+        )
+        ca_idx = cmd_transcode.index("-c:a")
+        assert cmd_transcode[ca_idx + 1] == "aac"
+        assert "-b:a" in cmd_transcode and "256k" in cmd_transcode
+
+    # 5. MP4 with custom background image scales/crops image to 1080p 60fps and overlays .ass
+    cmd_bg_img = build_ffmpeg_video_command(
+        "ffmpeg.exe",
+        r"C:\song\inst.mp3",
+        r"C:\song\temp_render_subs.ass",
+        r"C:\song\out.mp4",
+        "#112233",
+        150.0,
+        transparent=False,
+        bg_image_path=r"C:\song\wallpaper.png",
+        use_nvenc=False,
+    )
+    assert "-loop" in cmd_bg_img and r"C:\song\wallpaper.png" in cmd_bg_img
+    fc = cmd_bg_img[cmd_bg_img.index("-filter_complex") + 1]
+    assert "[1:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080" in fc
+    assert "[s0]ass=temp_render_subs.ass[s1]" in fc
 
 
 def test_render_karaoke_video_nvenc_fallback_to_libx264(tmp_path: Path, monkeypatch):
@@ -384,7 +418,115 @@ def test_finishing_view_detects_existing_video_in_ass_directory(tmp_path: Path):
         view._set_video_ass_path(unrendered_ass)
         assert view._last_video_path is None
         assert view._open_video_folder_btn.isHidden()
+        assert view._play_video_btn.isHidden()
         assert view._vid_status_lbl.isHidden()
+    finally:
+        view.close()
+        app.processEvents()
+
+
+def test_finishing_view_progress_play_bg_image_and_tool_paths(tmp_path: Path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QSettings, QUrl
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QApplication
+    from kbp_editor.ui import finishing_view as fv_mod
+
+    assert parse_ffmpeg_progress_seconds("frame=120 time=00:01:05.50 bitrate=500kbits/s") == pytest.approx(65.5)
+    assert parse_ffmpeg_progress_seconds("frame=0 time=N/A") is None
+
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "extra_finishing.ini"), QSettings.Format.IniFormat)
+
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"stub")
+    fake_cl = tmp_path / "ChromaLyric.exe"
+    fake_cl.write_bytes(b"stub")
+    ass_path = tmp_path / "Song.ass"
+    ass_path.write_text("; kbputils_background_1.0 color: #FF000000\n", encoding="utf-8-sig")
+    wav_audio = tmp_path / "inst.wav"
+    wav_audio.write_bytes(b"WAV")
+    bg_img = tmp_path / "custom_bg.png"
+    bg_img.write_bytes(b"PNG")
+    tc_img = tmp_path / "title.png"
+    tc_img.write_bytes(b"PNG")
+
+    # 1. Tool Paths Dialog saves and resets executable overrides cleanly
+    dlg = fv_mod._ToolPathsDialog(settings, fv_mod.FinishingView._CL_SETTINGS_KEY, fv_mod.FinishingView._FFMPEG_SETTINGS_KEY)
+    try:
+        dlg._cl_edit.setText(str(fake_cl))
+        dlg._ff_edit.setText(str(fake_ffmpeg))
+        assert "Custom:" in dlg._cl_status.text()
+        assert "Custom:" in dlg._ff_status.text()
+        dlg._on_save()
+        assert settings.value(fv_mod.FinishingView._CL_SETTINGS_KEY, "", type=str) == str(fake_cl)
+        assert settings.value(fv_mod.FinishingView._FFMPEG_SETTINGS_KEY, "", type=str) == str(fake_ffmpeg)
+    finally:
+        dlg.close()
+
+    # 2. Background image, progress bar, and Play Video buttons in FinishingView
+    opened_urls: list[QUrl] = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: (opened_urls.append(url), True)[1])
+
+    seen_bg_imgs: list[object] = []
+
+    def _fake_render_with_pct(ffmpeg_exe, ass_p, audio_p, out_p, bg_c, **kwargs):
+        seen_bg_imgs.append(kwargs.get("bg_image_path"))
+        pct_cb = kwargs.get("percent_cb")
+        if pct_cb:
+            pct_cb(0)
+            pct_cb(55)
+            pct_cb(100)
+        Path(out_p).write_bytes(b"RENDERED_MP4")
+        return Path(out_p)
+
+    monkeypatch.setattr(fv_mod, "render_karaoke_video", _fake_render_with_pct)
+    monkeypatch.setattr(fv_mod, "prepend_title_card", lambda exe, vp, ip, op, *a, **kw: (Path(op).write_bytes(b"TC"), Path(op))[1])
+
+    view = fv_mod.FinishingView(settings=settings)
+    try:
+        view._set_video_ass_path(ass_path)
+        view._vid_audio_edit.setText(str(wav_audio))
+
+        # Invalid background image path disables Make Video until valid or cleared
+        view._vid_bg_img_edit.setText(str(tmp_path / "missing_bg.png"))
+        assert not view._vid_bg_img_clear.isHidden()
+        assert view._make_video_btn.isEnabled() is False
+
+        view._vid_bg_img_edit.setText(str(bg_img))
+        assert view._make_video_btn.isEnabled() is True
+
+        # Transparent BG disables custom background image input and passes None
+        view._vid_transparent_cb.setChecked(True)
+        assert view._vid_bg_img_edit.isEnabled() is False
+        view._vid_transparent_cb.setChecked(False)
+        assert view._vid_bg_img_edit.isEnabled() is True
+
+        view._make_video_btn.click()
+        assert view._video_worker is not None
+        view._video_worker.wait(5000)
+        app.processEvents()
+
+        assert seen_bg_imgs == [bg_img]
+        assert not view._vid_progress_bar.isHidden()
+        assert view._vid_progress_bar.value() == 100
+        assert not view._play_video_btn.isHidden()
+
+        view._play_video_btn.click()
+        assert len(opened_urls) == 1
+        assert Path(opened_urls[-1].toLocalFile()) == tmp_path / "Song.mp4"
+
+        # Prepend Title Card also exposes Play Video button on completion
+        view._tc_img_edit.setText(str(tc_img))
+        view._prepend_tc_btn.click()
+        assert view._tc_worker is not None
+        view._tc_worker.wait(5000)
+        app.processEvents()
+
+        assert not view._play_tc_video_btn.isHidden()
+        view._play_tc_video_btn.click()
+        assert len(opened_urls) == 2
+        assert Path(opened_urls[-1].toLocalFile()) == tmp_path / "Song (with Title Card).mp4"
     finally:
         view.close()
         app.processEvents()

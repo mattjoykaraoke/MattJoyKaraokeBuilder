@@ -214,6 +214,23 @@ def check_ass_should_be_transparent(ass_path: str | Path) -> bool:
     return False
 
 
+_FFMPEG_TIME_RE = re.compile(r"\btime=\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
+
+
+def parse_ffmpeg_progress_seconds(line: str) -> Optional[float]:
+    """Extract encoded media timestamp (seconds) from an FFmpeg progress line, if present."""
+    m = _FFMPEG_TIME_RE.search(line or "")
+    if not m:
+        return None
+    try:
+        hours = int(m.group(1))
+        mins = int(m.group(2))
+        secs = float(m.group(3))
+        return hours * 3600.0 + mins * 60.0 + secs
+    except ValueError:
+        return None
+
+
 def build_ffmpeg_video_command(
     ffmpeg_exe: str | Path,
     audio_path: str | Path,
@@ -223,6 +240,7 @@ def build_ffmpeg_video_command(
     duration: float,
     *,
     transparent: bool = False,
+    bg_image_path: Optional[str | Path] = None,
     use_nvenc: Optional[bool] = None,
 ) -> List[str]:
     """Construct the exact MJKCS FFmpeg command list for .mp4 or transparent ProRes .mov rendering."""
@@ -258,8 +276,18 @@ def build_ffmpeg_video_command(
             out,
         ]
 
-    bg_hex = (bg_color or "#000000").lstrip("#") or "000000"
-    filter_complex = f"color=color={bg_hex}:d={duration}:r=60:s=1920x1080[s0];[s0]ass={ass_filename}[s1]"
+    has_bg_img = bg_image_path is not None and bool(str(bg_image_path).strip())
+    input_args: List[str] = ["-i", audio]
+    if has_bg_img:
+        input_args.extend(["-loop", "1", "-framerate", "60", "-t", f"{duration}", "-i", str(bg_image_path)])
+        filter_complex = (
+            "[1:v]scale=1920:1080:force_original_aspect_ratio=increase,"
+            f"crop=1920:1080,setsar=1,fps=60[s0];[s0]ass={ass_filename}[s1]"
+        )
+    else:
+        bg_hex = (bg_color or "#000000").lstrip("#") or "000000"
+        filter_complex = f"color=color={bg_hex}:d={duration}:r=60:s=1920x1080[s0];[s0]ass={ass_filename}[s1]"
+
     if use_nvenc is None:
         use_nvenc = has_nvenc_support(exe)
 
@@ -268,10 +296,15 @@ def build_ffmpeg_video_command(
     else:
         video_args = ["-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "23"]
 
+    audio_ext = Path(audio_path).suffix.lower()
+    if audio_ext in (".wav", ".ogg"):
+        audio_args = ["-c:a", "aac", "-b:a", "256k"]
+    else:
+        audio_args = ["-c:a", "copy"]
+
     return [
         exe,
-        "-i",
-        audio,
+        *input_args,
         "-filter_complex",
         filter_complex,
         "-map",
@@ -280,8 +313,7 @@ def build_ffmpeg_video_command(
         "0:a",
         "-f",
         "mp4",
-        "-c:a",
-        "copy",
+        *audio_args,
         *video_args,
         "-hide_banner",
         "-pix_fmt",
@@ -299,7 +331,9 @@ def render_karaoke_video(
     bg_color: str = "#000000",
     *,
     transparent: bool = False,
+    bg_image_path: Optional[str | Path] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
+    percent_cb: Optional[Callable[[int], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     process_holder: Optional[Dict[str, Any]] = None,
 ) -> Path:
@@ -319,6 +353,13 @@ def render_karaoke_video(
     audio = Path(audio_path)
     if not audio.is_file():
         raise FileNotFoundError(f"Instrumental audio file not found:\n{audio}")
+
+    bg_img: Optional[Path] = None
+    if (not transparent) and bg_image_path is not None and str(bg_image_path).strip():
+        cand_bg = Path(bg_image_path)
+        if not cand_bg.is_file():
+            raise FileNotFoundError(f"Background image file not found:\n{cand_bg}")
+        bg_img = cand_bg.resolve()
 
     out = Path(output_path)
     if transparent and out.suffix.lower() == ".mp4":
@@ -345,6 +386,8 @@ def render_karaoke_video(
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
     def _run_pass(nvenc_enabled: bool) -> tuple[int, List[str]]:
+        if percent_cb is not None:
+            percent_cb(0)
         cmd = build_ffmpeg_video_command(
             exe,
             audio,
@@ -353,6 +396,7 @@ def render_karaoke_video(
             bg_color,
             duration,
             transparent=transparent,
+            bg_image_path=bg_img,
             use_nvenc=nvenc_enabled,
         )
         encoder_label = "NVIDIA NVENC" if nvenc_enabled else ("ProRes Alpha" if transparent else "libx264")
@@ -386,6 +430,11 @@ def render_karaoke_video(
                             tail = tail[-80:]
                         if progress_cb is not None:
                             progress_cb(cleaned)
+                        if percent_cb is not None and duration > 0:
+                            t_sec = parse_ffmpeg_progress_seconds(cleaned)
+                            if t_sec is not None:
+                                pct = max(0, min(99, int(round((t_sec / duration) * 100.0))))
+                                percent_cb(pct)
             proc.wait()
             return proc.returncode, tail
         finally:
@@ -419,6 +468,8 @@ def render_karaoke_video(
 
     if rc == 0 and temp_output_path.is_file() and temp_output_path.stat().st_size > 0:
         os.replace(temp_output_path, out)
+        if percent_cb is not None:
+            percent_cb(100)
         return out
 
     try:

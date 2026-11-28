@@ -989,8 +989,15 @@ def test_teleprompter_border_guide_and_double_click_page_editor(tmp_path, monkey
         dlg = _PageLyricsEditDialog(0, view.draft.pages[0], view.draft.resolve_header(), focus_line_idx=1)
         assert "Short line one" in dlg.lyrics_text
         assert "16:9 border" in dlg._fit_label.text()
+        assert "exceeds 16:9 border" in dlg._fit_label.text()
+        assert not dlg._fit_note_label.isHidden()
+        assert (
+            dlg._fit_note_label.text()
+            == "You can adjust font size later in ChromaLyric to fit if you don't want to break the line."
+        )
         dlg._text_edit.setPlainText("Short line one\nFixed ty/po\nSplit line two")
         assert dlg._fit_label.text()
+        assert dlg._fit_note_label.isHidden()
         dlg.close()
 
         # Test TapSyncView._open_page_lyrics_editor accepting edits to Page 1 only
