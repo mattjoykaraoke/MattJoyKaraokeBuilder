@@ -5,6 +5,20 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.6] - 2026-11-28
+
+### Added
+- **Playback Speed-Up Options & Quick `100%` Reset:**
+  - Expanded the bottom transport bar **Speed** selector with `125%`, `150%`, `175%`, and `200%` playback speeds (alongside `50%`, `75%`, and `100%`), plus a **`100%`** reset button right next to it.
+- **Total Duration in Transport Time Readout:**
+  - Updated the bottom-right playhead readout to show both current time and total song end time while preserving the centiseconds display (e.g. `01:46.67 / 06:00.00 (10667 cs)`).
+- **Full-Page 16:9 Live Preview in Tap Sync:**
+  - Opening the **16:9 Preview** (`F9` or the bottom bar button) while on the **Tap Sync** tab now displays the entire page currently being worked on using the draft's KBP header, font, margins, styles, and duet zone layout—without splitting overflow lines so pages with more than 6 lines visibly show clipping—updating live as you navigate or edit pages.
+
+### Fixed
+- **Top Song Overview Minimap & Zoomed-Out Playhead Tracking:**
+  - Fixed a sub-pixel repaint threshold bug in the top song overview seek bar (and zoomed-out **Display/Remove** and **Lyrics Wiping** timelines) that prevented the red playhead line from advancing during continuous playback.
+
 ## [1.1.5] - 2026-11-28
 
 ### Added
