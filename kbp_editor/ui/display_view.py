@@ -55,6 +55,7 @@ class _DisplayTimelineCanvas(QWidget):
         super().__init__(parent)
         self.project: Optional[KbpProject] = None
         self.playhead_cs: float = 0.0
+        self._painted_playhead_x: Optional[float] = None
         self.selected_page: int = 0
         self.selected_line: int = 0
 
@@ -314,6 +315,7 @@ class _DisplayTimelineCanvas(QWidget):
 
     def _paint_playhead(self, painter: QPainter, h: int) -> None:
         x = self.cs_to_x(self.playhead_cs)
+        self._painted_playhead_x = x
         if x >= LABEL_COL_W:
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -639,7 +641,6 @@ class DisplayRemoveView(QWidget):
         self._sync_duet_controls()
 
     def set_playhead_cs(self, cs: float, follow_if_playing: bool = False) -> None:
-        old_x = self.canvas.cs_to_x(self.canvas.playhead_cs)
         self.canvas.playhead_cs = cs
         if follow_if_playing and self._follow_cb.isChecked():
             span = self.canvas.view_span_cs()
@@ -647,6 +648,10 @@ class DisplayRemoveView(QWidget):
                 self.canvas.set_scroll_x_cs(cs - span * 0.15)
                 return
         new_x = self.canvas.cs_to_x(cs)
+        old_x = self.canvas._painted_playhead_x
+        if old_x is None:
+            self.canvas.update()
+            return
         if abs(new_x - old_x) < 0.25:
             return
         h = self.canvas.height()

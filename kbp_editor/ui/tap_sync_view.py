@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
 
 from ..audio import AudioEngine
 from ..local_lyric_splitter import find_local_lyric_splitter_exe, run_local_lyric_splitter
-from ..model import KbpHeader, KbpProject, KbpStyle, parse_line_to_syllables, read_kbp_text, suggest_project_filename
+from ..model import KbpHeader, KbpProject, KbpStyle, Line, Page, Syllable, parse_line_to_syllables, read_kbp_text, suggest_project_filename
 from ..tap_sync import (
     TapLine,
     TapPage,
@@ -513,6 +513,7 @@ class _RollingTeleprompterWidget(QWidget):
     end_phrase_requested = Signal()
     line_style_cycle_requested = Signal(int, int)
     page_edit_requested = Signal(int, int)
+    preview_scrolled = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -558,6 +559,7 @@ class _RollingTeleprompterWidget(QWidget):
         if self.preview_flat_idx is not None:
             self.preview_flat_idx = None
             self.update()
+            self.preview_scrolled.emit()
 
     def _cursor_flat_index(self, flat_lines: List[Tuple[int, int, TapLine]]) -> int:
         focus_coord = self.cursor or self.open_coord
@@ -580,6 +582,7 @@ class _RollingTeleprompterWidget(QWidget):
         base = self.preview_flat_idx if self.preview_flat_idx is not None else self._cursor_flat_index(flat_lines)
         self.preview_flat_idx = max(0, min(len(flat_lines) - 1, base + step))
         self.update()
+        self.preview_scrolled.emit()
         event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -1126,6 +1129,7 @@ class TapSyncView(QWidget):
     history_changed = Signal()
     open_project_requested = Signal(str)  # path selected in Project Organizer
     save_project_requested = Signal()  # unified Save Project action
+    preview_page_changed = Signal()  # current page or its lyrics/timings changed for 16:9 preview
 
     def __init__(self, audio: AudioEngine, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1393,6 +1397,7 @@ class TapSyncView(QWidget):
         self._teleprompter.end_phrase_requested.connect(self._end_current_phrase)
         self._teleprompter.line_style_cycle_requested.connect(self._cycle_line_duet_style)
         self._teleprompter.page_edit_requested.connect(self._open_page_lyrics_editor)
+        self._teleprompter.preview_scrolled.connect(self.preview_page_changed)
         self._waveform = _TapWaveformStrip(self.audio, right_box)
         self._waveform.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._waveform.setFocusProxy(self)
@@ -2147,6 +2152,7 @@ class TapSyncView(QWidget):
             self._teleprompter.invalidate_cache()
             self._rebuild_tree()
             self._teleprompter.update()
+            self.preview_page_changed.emit()
             self._autosave()
             self.status_message.emit(f"Style template set from {Path(path).name}", 4000)
 
@@ -2334,6 +2340,7 @@ class TapSyncView(QWidget):
         self._update_duet_ui()
         self._teleprompter.invalidate_cache()
         self._teleprompter.update()
+        self.preview_page_changed.emit()
         self._waveform.update()
         self.setFocus()
 
@@ -2361,6 +2368,7 @@ class TapSyncView(QWidget):
         self._update_duet_ui()
         self._teleprompter.invalidate_cache()
         self._teleprompter.update()
+        self.preview_page_changed.emit()
         self._waveform.update()
         self.setFocus()
 
@@ -2572,6 +2580,7 @@ class TapSyncView(QWidget):
                     self._teleprompter.preview_flat_idx = idx
                     break
             self._teleprompter.update()
+            self.preview_page_changed.emit()
             self.setFocus()
             return
 
@@ -2585,6 +2594,7 @@ class TapSyncView(QWidget):
             if line.first_start_cs is not None:
                 self.playhead_scrubbed.emit(float(max(0, line.first_start_cs - self.draft.pre_roll_cs)))
             self._teleprompter.update()
+            self.preview_page_changed.emit()
             self.setFocus()
             return
 
@@ -2684,6 +2694,80 @@ class TapSyncView(QWidget):
         self._update_duet_ui()
         if not self._duet_setup_mode:
             self._highlight_cursor_in_tree()
+        self.preview_page_changed.emit()
+
+    def current_preview_page_index(self) -> Optional[int]:
+        """Return the 0-based page index currently being worked on or previewed in Tap Sync."""
+        if not self.draft.pages:
+            return None
+        flat = self.draft.flat_lines()
+        if (
+            self._teleprompter.preview_flat_idx is not None
+            and 0 <= self._teleprompter.preview_flat_idx < len(flat)
+        ):
+            return flat[self._teleprompter.preview_flat_idx][0]
+        if self._cursor is not None and 0 <= self._cursor[0] < len(self.draft.pages):
+            return self._cursor[0]
+        cur = self._line_tree.currentItem()
+        if cur is not None:
+            data = cur.data(0, Qt.ItemDataRole.UserRole)
+            if data and 0 <= data[0] < len(self.draft.pages):
+                return int(data[0])
+        return 0
+
+    def build_preview_page_project(self) -> Tuple[Optional[KbpProject], Optional[int], str]:
+        """
+        Build a lightweight single-page KbpProject representing the entire Tap Sync page
+        currently being worked on, using the draft's exact KBP header, styles, margins,
+        and duet zone offsets — without splitting overflow lines so clipping is visible.
+        """
+        p_idx = self.current_preview_page_index()
+        if p_idx is None or not (0 <= p_idx < len(self.draft.pages)):
+            return None, None, ""
+        t_page = self.draft.pages[p_idx]
+        header = self.draft.resolve_header()
+        built_lines: List[Line] = []
+        unsynced_base = 10**9
+        for t_line in t_page.lines:
+            if not t_line.syllables:
+                continue
+            syls: List[Syllable] = []
+            n_s = len(t_line.syllables)
+            for i, ts in enumerate(t_line.syllables):
+                if ts.start_cs is not None:
+                    start = max(0, int(ts.start_cs))
+                    if ts.end_cs is not None and ts.end_cs > start:
+                        end = int(ts.end_cs)
+                    elif (
+                        i + 1 < n_s
+                        and t_line.syllables[i + 1].start_cs is not None
+                        and t_line.syllables[i + 1].start_cs > start
+                    ):
+                        end = int(t_line.syllables[i + 1].start_cs)
+                    else:
+                        end = start + 35
+                else:
+                    # Keep unsynced syllables unwiped during preview
+                    start = unsynced_base
+                    end = unsynced_base + 1
+                syls.append(Syllable(text=ts.text, start=start, end=max(start + 1, end)))
+            built_lines.append(
+                Line(
+                    align=t_line.align,
+                    style=t_line.style,
+                    display_start=0,
+                    display_end=unsynced_base,
+                    syllables=syls,
+                )
+            )
+        if not built_lines:
+            return None, p_idx + 1, "(empty)"
+        proj = KbpProject(header=header, pages=[Page(lines=built_lines)], duet_mode=bool(self.draft.duet_mode))
+        if self.draft.duet_mode:
+            proj.apply_duet_zone_offsets()
+        n = len(built_lines)
+        suffix = f"({n} line)" if n == 1 else f"({n} lines)"
+        return proj, p_idx + 1, suffix
 
     def _selected_line_coord(self) -> Optional[Tuple[int, int]]:
         cur = self._line_tree.currentItem()
@@ -3222,6 +3306,7 @@ class TapSyncView(QWidget):
             self._line_tree.scrollToItem(item)
             self._line_tree.blockSignals(False)
         self._teleprompter.update()
+        self.preview_page_changed.emit()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched in (self._line_tree, self._latency_spin, self._preroll_spin):

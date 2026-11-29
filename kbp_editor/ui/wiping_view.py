@@ -422,6 +422,7 @@ class _WipingTimelineCanvas(QWidget):
         self.selected_syls: Set[Tuple[int, int, int]] = set()
         self._anchor_syl: Optional[Tuple[int, int, int]] = None
         self.playhead_cs: float = 0.0
+        self._painted_playhead_x: Optional[float] = None
 
         self.sticky_borders: bool = True
         self.snap_to_playhead: bool = True
@@ -988,6 +989,7 @@ class _WipingTimelineCanvas(QWidget):
                 painter.drawLine(QLineF(bx, float(RULER_H), bx, float(h)))
                 painter.restore()
         x = self.cs_to_x(self.playhead_cs)
+        self._painted_playhead_x = x
         if -4 <= x <= self.width() + 4:
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -2062,7 +2064,6 @@ class LyricsWipingView(QWidget):
         self._refresh_word_adjust_bar()
 
     def set_playhead_cs(self, cs: float, follow_if_playing: bool = False) -> None:
-        old_x = self.canvas.cs_to_x(self.canvas.playhead_cs)
         self.canvas.playhead_cs = cs
         if follow_if_playing and self._follow_cb.isChecked() and not self._word_adjust_active:
             span = self.canvas.view_span_cs()
@@ -2070,6 +2071,10 @@ class LyricsWipingView(QWidget):
                 self.canvas.set_scroll_x_cs(cs - span * 0.2)
                 return
         new_x = self.canvas.cs_to_x(cs)
+        old_x = self.canvas._painted_playhead_x
+        if old_x is None:
+            self.canvas.update()
+            return
         if abs(new_x - old_x) < 0.25:
             return
         h = self.canvas.height()

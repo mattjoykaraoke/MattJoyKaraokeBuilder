@@ -40,6 +40,9 @@ class PreviewCanvas(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._project: Optional[KbpProject] = None
+        self._static_project: Optional[KbpProject] = None
+        self._static_page_num: Optional[int] = None
+        self._static_hud_suffix: str = ""
         self._time_cs: float = 0.0
         self._use_palette_bg: bool = True
         self._show_hud: bool = True
@@ -59,6 +62,18 @@ class PreviewCanvas(QWidget):
         self._line_cache.clear()
         self.update()
 
+    def set_static_page(
+        self,
+        project: Optional[KbpProject],
+        page_num: Optional[int] = None,
+        hud_suffix: str = "",
+    ) -> None:
+        """Override live time-window lookup to show an entire single page (used by Tap Sync)."""
+        self._static_project = project
+        self._static_page_num = page_num
+        self._static_hud_suffix = hud_suffix
+        self.update()
+
     def resizeEvent(self, event) -> None:
         self._line_cache.clear()
         super().resizeEvent(event)
@@ -74,6 +89,13 @@ class PreviewCanvas(QWidget):
         self.update()
 
     def _active_lines_at(self, cs: float) -> Tuple[Optional[int], List[Tuple[int, int, Line]]]:
+        if self._static_project is not None:
+            if not self._static_project.pages:
+                return self._static_page_num, []
+            page = self._static_project.pages[0]
+            n_rows = len(page.lines)
+            active = [(r_idx, n_rows, line) for r_idx, line in enumerate(page.lines) if not line.is_spacer]
+            return self._static_page_num, active
         if not self._project:
             return None, []
         active: List[Tuple[int, int, Line]] = []
@@ -100,8 +122,9 @@ class PreviewCanvas(QWidget):
         offset_y: float,
         dpr: float,
     ) -> Tuple[QPixmap, QPixmap, float, List[float]]:
-        assert self._project is not None
-        header = self._project.header
+        proj = self._static_project if self._static_project is not None else self._project
+        assert proj is not None
+        header = proj.header
         st_letter = (line.style or "A").upper()
         style = header.get_style(st_letter)
         if st_letter in header.styles:
@@ -242,16 +265,17 @@ class PreviewCanvas(QWidget):
         offset_y = (h - canvas_h) * 0.5
         dpr = self.devicePixelRatioF()
 
+        active_proj = self._static_project if self._static_project is not None else self._project
         bg_rect = QRectF(offset_x, offset_y, canvas_w, canvas_h)
-        if self._project and self._use_palette_bg:
-            bg_rgb = self._project.header.color(self._project.header.border_color_idx, (0, 0, 0))
+        if active_proj and self._use_palette_bg:
+            bg_rgb = active_proj.header.color(active_proj.header.border_color_idx, (0, 0, 0))
             painter.fillRect(bg_rect, _qcolor(bg_rgb))
         else:
             painter.fillRect(bg_rect, QColor(14, 18, 28))
 
         page_num, active_lines = self._active_lines_at(self._time_cs)
 
-        if self._project and active_lines:
+        if active_proj and active_lines:
             for row_idx, total_rows, line in active_lines:
                 unwiped_pm, wiped_pm, x_start_w, syl_widths_w = self._get_line_render(
                     line, row_idx, total_rows, w, h, scale, offset_x, offset_y, dpr
@@ -285,11 +309,17 @@ class PreviewCanvas(QWidget):
             painter.translate(offset_x, offset_y)
             painter.scale(scale, scale)
             painter.setFont(self._hud_font)
-            page_str = f"P{page_num}" if page_num else "Idle"
+            if page_num:
+                page_str = f"P{page_num}"
+                if self._static_project is not None and self._static_hud_suffix:
+                    page_str = f"{page_str} {self._static_hud_suffix}"
+            else:
+                page_str = "Idle"
             hud_text = f"{format_time_cs(int(round(self._time_cs)))}  |  {page_str}"
-            painter.fillRect(QRectF(20, 18, 410, 46), QColor(0, 0, 0, 135))
+            hud_w = max(410.0, QFontMetricsF(self._hud_font).horizontalAdvance(hud_text) + 34.0)
+            painter.fillRect(QRectF(20, 18, hud_w, 46), QColor(0, 0, 0, 135))
             painter.setPen(QColor(225, 232, 245))
-            painter.drawText(QRectF(34, 18, 390, 46), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hud_text)
+            painter.drawText(QRectF(34, 18, hud_w - 20.0, 46), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hud_text)
             painter.restore()
 
         # Crisp thin outer border + subtle bottom-right resize grip

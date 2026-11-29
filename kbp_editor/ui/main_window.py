@@ -44,6 +44,18 @@ from .update_banner import UpdateBanner
 from .wiping_view import LyricsWipingView
 
 
+PLAYBACK_SPEED_OPTIONS: List[Tuple[str, float]] = [
+    ("50%", 0.5),
+    ("75%", 0.75),
+    ("100%", 1.0),
+    ("125%", 1.25),
+    ("150%", 1.5),
+    ("175%", 1.75),
+    ("200%", 2.0),
+]
+PLAYBACK_SPEED_MAP: Dict[str, float] = dict(PLAYBACK_SPEED_OPTIONS)
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -135,7 +147,7 @@ class MainWindow(QMainWindow):
         self._scrub_audio_cb.blockSignals(False)
         self.audio.set_scrub_audio_enabled(saved_scrub)
         saved_speed = self._settings.value("playback_speed", "100%", type=str)
-        if saved_speed in ("50%", "75%", "100%"):
+        if saved_speed in PLAYBACK_SPEED_MAP:
             self._speed_combo.setCurrentText(saved_speed)
         self._preview_user_enabled = self._settings.value("preview_visible", True, type=bool)
         self._preview_btn.blockSignals(True)
@@ -274,6 +286,7 @@ class MainWindow(QMainWindow):
         if cur_tab is self.display_view:
             if self.wiping_view.is_word_adjust_mode:
                 self.wiping_view.exit_word_adjust_mode()
+            self.preview_win.canvas.set_static_page(None)
             if self._preview_user_enabled and not self.preview_win.isVisible() and self.isVisible():
                 self._set_preview_visible(True)
             self.display_view.set_playhead_cs(cs, follow_if_playing=False)
@@ -294,6 +307,7 @@ class MainWindow(QMainWindow):
             if self.preview_win.isVisible():
                 self.preview_win.hide()
         else:
+            self.preview_win.canvas.set_static_page(None)
             if self._preview_user_enabled and not self.preview_win.isVisible() and self.isVisible():
                 self._set_preview_visible(True)
             self.wiping_view.set_playhead_cs(cs, follow_if_playing=False)
@@ -351,11 +365,17 @@ class MainWindow(QMainWindow):
 
         play_row.addWidget(QLabel("Speed:", bar))
         self._speed_combo = QComboBox(bar)
-        self._speed_combo.addItems(["50%", "75%", "100%"])
+        self._speed_combo.addItems([label for label, _ in PLAYBACK_SPEED_OPTIONS])
         self._speed_combo.setCurrentText("100%")
         self._speed_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._speed_combo.currentTextChanged.connect(self._on_speed_changed)
         play_row.addWidget(self._speed_combo)
+
+        self._speed_reset_btn = QPushButton("100%", bar)
+        self._speed_reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._speed_reset_btn.setToolTip("Reset playback speed to 100%")
+        self._speed_reset_btn.clicked.connect(self._reset_playback_speed)
+        play_row.addWidget(self._speed_reset_btn)
 
         layout.addLayout(sec_play)
         layout.addWidget(_div())
@@ -416,7 +436,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(sec_prev)
 
         layout.addStretch()
-        self._time_lbl = QLabel("00:00.00 (0 cs)", bar)
+        self._time_lbl = QLabel("00:00.00 / 00:00.00 (0 cs)", bar)
         self._time_lbl.setStyleSheet("font-family: Consolas; font-size: 13px; color: #e2e8f0;")
         layout.addWidget(self._time_lbl)
         return bar
@@ -586,6 +606,7 @@ class MainWindow(QMainWindow):
         self.tap_sync_view.history_changed.connect(self._refresh_actions)
         self.tap_sync_view.open_project_requested.connect(self._open_project_path)
         self.tap_sync_view.save_project_requested.connect(self.save_kbp)
+        self.tap_sync_view.preview_page_changed.connect(self._update_tap_sync_preview)
 
         self.display_view.viewport_changed.connect(self._on_display_viewport)
         self.wiping_view.viewport_changed.connect(self._on_wiping_viewport)
@@ -625,6 +646,7 @@ class MainWindow(QMainWindow):
         self.wiping_view.canvas.update()
         self.tap_sync_view.on_waveform_loaded()
         self.minimap.invalidate_cache()
+        self._update_time_label()
 
     def _on_display_viewport(self, start_cs: float, span_cs: float) -> None:
         if self._tabs.currentWidget() is self.display_view:
@@ -638,19 +660,32 @@ class MainWindow(QMainWindow):
         self.audio.set_position_cs(cs, scrub_audio=True)
         self._on_playhead_moved(cs)
 
-    def _on_playhead_moved(self, cs: float) -> None:
-        playing = self.audio.is_playing
-        lbl_text = format_time_cs(cs, include_cs_suffix=True)
+    def _effective_duration_cs(self) -> int:
+        if self.audio.duration_cs > 0:
+            return int(self.audio.duration_cs)
+        if self.project is not None:
+            return int(self.project.total_duration_cs)
+        return 0
+
+    def _update_time_label(self, cs: Optional[float] = None) -> None:
+        if cs is None:
+            cs = self.audio.smooth_position_cs
+        cur_str = format_time_cs(cs, include_cs_suffix=False)
+        end_str = format_time_cs(self._effective_duration_cs(), include_cs_suffix=False)
+        lbl_text = f"{cur_str} / {end_str} ({int(round(cs))} cs)"
         if getattr(self, "_last_time_lbl_text", None) != lbl_text:
             self._last_time_lbl_text = lbl_text
             self._time_lbl.setText(lbl_text)
+
+    def _on_playhead_moved(self, cs: float) -> None:
+        playing = self.audio.is_playing
+        self._update_time_label(cs)
         if self._tabs.currentWidget() is self.display_view:
             self.display_view.set_playhead_cs(cs, follow_if_playing=playing)
         elif self._tabs.currentWidget() is self.tap_sync_view:
             self.tap_sync_view.set_playhead_cs(cs)
             v_start, v_span = self.tap_sync_view.viewport_window_cs()
-            self.minimap.view_start_cs = v_start
-            self.minimap.view_span_cs = v_span
+            self.minimap.set_viewport(v_start, v_span)
         else:
             self.wiping_view.set_playhead_cs(cs, follow_if_playing=playing)
         if self.preview_win.isVisible():
@@ -666,11 +701,17 @@ class MainWindow(QMainWindow):
         self.display_view.set_selection(page_idx, line_idx, scroll_to=True)
 
     def _on_speed_changed(self, text: str) -> None:
-        rate = {"50%": 0.5, "75%": 0.75, "100%": 1.0}.get(text, 1.0)
+        rate = PLAYBACK_SPEED_MAP.get(text, 1.0)
         self.audio.set_playback_rate(rate)
         if hasattr(self, "_settings"):
             self._settings.setValue("playback_speed", text)
             self._settings.sync()
+
+    def _reset_playback_speed(self) -> None:
+        if self._speed_combo.currentText() != "100%":
+            self._speed_combo.setCurrentText("100%")
+        else:
+            self._on_speed_changed("100%")
 
     def _zoom_active(self, factor: float) -> None:
         cur = self._tabs.currentWidget()
@@ -1404,6 +1445,7 @@ class MainWindow(QMainWindow):
         self.finishing_view.set_project(self.project)
         self.preview_win.canvas.set_project(self.project)
         self.minimap.set_project(self.project)
+        self._update_time_label()
 
     def _on_project_mutated(self, label: str) -> None:
         if self.project is None:
@@ -1436,20 +1478,32 @@ class MainWindow(QMainWindow):
         if self.preview_win.isVisible():
             self.preview_win.canvas.update()
         self.minimap.invalidate_cache()
+        self._update_time_label()
         self._refresh_actions()
         self.statusBar().showMessage(f"{label}  (Undo stack: {self.history.current_index})", 3000)
 
+    def _update_tap_sync_preview(self) -> None:
+        if self._tabs.currentWidget() is self.tap_sync_view and self.preview_win.isVisible():
+            proj, page_num, suffix = self.tap_sync_view.build_preview_page_project()
+            self.preview_win.canvas.set_static_page(proj, page_num=page_num, hud_suffix=suffix)
+
     def _set_preview_visible(self, visible: bool) -> None:
-        self._preview_user_enabled = bool(visible)
-        if hasattr(self, "_settings"):
-            self._settings.setValue("preview_visible", self._preview_user_enabled)
-            self._settings.sync()
+        if self._tabs.currentWidget() is not self.tap_sync_view:
+            self._preview_user_enabled = bool(visible)
+            if hasattr(self, "_settings"):
+                self._settings.setValue("preview_visible", self._preview_user_enabled)
+                self._settings.sync()
         if visible:
             if not self._preview_positioned:
                 g = self.geometry()
                 self.preview_win.move(g.right() - self.preview_win.width() - 36, g.bottom() - self.preview_win.height() - 68)
                 self._preview_positioned = True
             self.preview_win.canvas.set_time_cs(self.audio.smooth_position_cs)
+            if self._tabs.currentWidget() is self.tap_sync_view:
+                proj, page_num, suffix = self.tap_sync_view.build_preview_page_project()
+                self.preview_win.canvas.set_static_page(proj, page_num=page_num, hud_suffix=suffix)
+            else:
+                self.preview_win.canvas.set_static_page(None)
             self.preview_win.show()
         else:
             self.preview_win.hide()

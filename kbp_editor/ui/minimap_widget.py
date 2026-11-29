@@ -26,6 +26,7 @@ class SongMinimapWidget(QWidget):
         self.audio = audio
         self.project: Optional[KbpProject] = None
         self.playhead_cs: float = 0.0
+        self._painted_playhead_px: Optional[float] = None
         self.view_start_cs: float = 0.0
         self.view_span_cs: float = 1500.0
         self.selected_page: int = 0
@@ -56,9 +57,12 @@ class SongMinimapWidget(QWidget):
 
     def set_playhead_cs(self, cs: float) -> None:
         if abs(cs - self.playhead_cs) > 1e-3:
-            old_px = self.cs_to_x(self.playhead_cs)
             self.playhead_cs = cs
             new_px = self.cs_to_x(cs)
+            old_px = self._painted_playhead_px
+            if old_px is None:
+                self.update()
+                return
             if abs(new_px - old_px) < 0.5:
                 return
             w = self.width()
@@ -69,9 +73,12 @@ class SongMinimapWidget(QWidget):
                     self.update(QRect(left, 0, min(10, w - left), h))
 
     def set_viewport(self, start_cs: float, span_cs: float) -> None:
-        self.view_start_cs = max(0.0, start_cs)
-        self.view_span_cs = max(50.0, span_cs)
-        self.update()
+        new_start = max(0.0, start_cs)
+        new_span = max(50.0, span_cs)
+        if abs(new_start - self.view_start_cs) > 1e-3 or abs(new_span - self.view_span_cs) > 1e-3:
+            self.view_start_cs = new_start
+            self.view_span_cs = new_span
+            self.update()
 
     def set_selected_page(self, page_idx: int) -> None:
         if page_idx != self.selected_page:
@@ -185,6 +192,7 @@ class SongMinimapWidget(QWidget):
 
         # Red playhead (sub-pixel smooth)
         px = self.cs_to_x(self.playhead_cs)
+        self._painted_playhead_px = px
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(QPen(QColor(255, 70, 90), 2.0))
         painter.drawLine(QLineF(px, 0.0, px, float(h)))
