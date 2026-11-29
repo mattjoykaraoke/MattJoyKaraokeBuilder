@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QRect, QSettings, Qt, QLineF, QPoint, QRectF, Signal
@@ -40,6 +41,7 @@ from .common import (
 
 RULER_H = 26
 HANDLE_PX = 7
+WORD_DOUBLE_CLICK_MS = 250
 SNAP_PLAYHEAD_PX = 10.0
 DEFAULT_WIPING_PX_PER_CS = 2.4
 MAX_WIPING_PX_PER_CS = 24.0
@@ -465,6 +467,9 @@ class _WipingTimelineCanvas(QWidget):
         self._pan_start_scroll: float = 0.0
         self._right_press_pos: Optional[QPoint] = None
         self._right_panned: bool = False
+        self._last_left_press_time: float = 0.0
+        self._last_left_press_coord: Optional[Tuple[int, int, int]] = None
+        self._last_left_dragged: bool = False
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1009,14 +1014,46 @@ class _WipingTimelineCanvas(QWidget):
         for rect, p_idx, l_idx in reversed(self._rendered_line_headers):
             if rect.contains(x, y):
                 return ("line_header", p_idx, l_idx, 0)
-        for rect, p_idx, l_idx, s_idx in reversed(self._rendered_syls):
-            if rect.top() - 4 <= y <= rect.bottom() + 4:
-                if abs(x - rect.left()) <= HANDLE_PX:
-                    return ("left", p_idx, l_idx, s_idx)
-                if abs(x - rect.right()) <= HANDLE_PX:
-                    return ("right", p_idx, l_idx, s_idx)
-                if rect.left() < x < rect.right():
-                    return ("move", p_idx, l_idx, s_idx)
+
+        primary = (self.page_idx, self.line_idx, self.selected_syl)
+        handle_hits: List[Tuple[Tuple[int, int, float, int, int], str, int, int, int]] = []
+        move_hits: List[Tuple[Tuple[int, int, int], int, int, int]] = []
+
+        for order_idx, (rect, p_idx, l_idx, s_idx) in enumerate(self._rendered_syls):
+            if not (rect.top() - 4 <= y <= rect.bottom() + 4):
+                continue
+            coord = (p_idx, l_idx, s_idx)
+            is_sel = coord in self.selected_syls
+            is_primary = is_sel and (coord == primary)
+
+            d_left = abs(x - rect.left())
+            d_right = abs(x - rect.right())
+            min_d = min(d_left, d_right)
+            if min_d <= HANDLE_PX:
+                edge_mode = "left" if d_left <= d_right else "right"
+                inside = rect.left() <= x <= rect.right()
+                rank = (
+                    0 if is_sel else 1,
+                    0 if is_primary else 1,
+                    round(min_d, 4),
+                    0 if inside else 1,
+                    -order_idx,
+                )
+                handle_hits.append((rank, edge_mode, p_idx, l_idx, s_idx))
+            elif rect.left() < x < rect.right():
+                rank_m = (
+                    0 if is_sel else 1,
+                    0 if is_primary else 1,
+                    -order_idx,
+                )
+                move_hits.append((rank_m, p_idx, l_idx, s_idx))
+
+        if handle_hits:
+            _, mode, p_idx, l_idx, s_idx = min(handle_hits, key=lambda h: h[0])
+            return (mode, p_idx, l_idx, s_idx)
+        if move_hits:
+            _, p_idx, l_idx, s_idx = min(move_hits, key=lambda h: h[0])
+            return ("move", p_idx, l_idx, s_idx)
         return ("scrub", -1, -1, -1)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -1042,6 +1079,10 @@ class _WipingTimelineCanvas(QWidget):
 
         if event.button() != Qt.MouseButton.LeftButton:
             return
+
+        self._last_left_press_time = time.monotonic()
+        self._last_left_press_coord = None
+        self._last_left_dragged = False
 
         mode, p_idx, l_idx, s_idx = self._hit_test(pos.x(), pos.y())
 
@@ -1092,6 +1133,7 @@ class _WipingTimelineCanvas(QWidget):
             return
 
         coord = (p_idx, l_idx, s_idx)
+        self._last_left_press_coord = coord
         self._drag_collapse_target = None
 
         if mode == "move" and ctrl:
@@ -1498,6 +1540,8 @@ class _WipingTimelineCanvas(QWidget):
         if was_snapped or self._drag_hover_style is not None:
             self._drag_hover_style = None
             self.update()
+        if self._drag_changed or self._drag_style_changed:
+            self._last_left_dragged = True
         self._drag_mode = None
         self._drag_changed = False
         self._drag_style_changed = False
@@ -1520,10 +1564,23 @@ class _WipingTimelineCanvas(QWidget):
                 event.accept()
                 return
             if mode in ("move", "left", "right") and p_idx >= 0 and s_idx >= 0:
-                self.select_single(p_idx, l_idx, s_idx)
-                self.line_clicked.emit(p_idx, l_idx)
-                self.edit_syllable_requested.emit()
-                event.accept()
+                coord = (p_idx, l_idx, s_idx)
+                elapsed_ms = (time.monotonic() - self._last_left_press_time) * 1000.0
+                if (
+                    not self._last_left_dragged
+                    and self._last_left_press_coord == coord
+                    and elapsed_ms <= WORD_DOUBLE_CLICK_MS
+                ):
+                    self._last_left_press_time = 0.0
+                    self._last_left_press_coord = None
+                    self.select_single(p_idx, l_idx, s_idx)
+                    self.line_clicked.emit(p_idx, l_idx)
+                    self.edit_syllable_requested.emit()
+                    event.accept()
+                    return
+                # Slower than WORD_DOUBLE_CLICK_MS (or preceded by a drag):
+                # treat as a normal single press/drag start instead of opening the editor.
+                self.mousePressEvent(event)
                 return
         super().mouseDoubleClickEvent(event)
 

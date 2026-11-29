@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 APP_NAME = "Matt Joy Karaoke Builder"
 APP_AUTHOR = "Matt Joy"
 APP_EMAIL = "mattjoykaraoke@gmail.com"

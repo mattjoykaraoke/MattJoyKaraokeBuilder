@@ -532,3 +532,23 @@ def test_finishing_view_progress_play_bg_image_and_tool_paths(tmp_path: Path, mo
         app.processEvents()
 
 
+def test_reveal_in_file_manager_splits_explorer_select_arg(tmp_path: Path, monkeypatch):
+    import os
+    from kbp_editor.ui import finishing_view as fv_mod
+
+    folder = tmp_path / "12) Angels and Airwaves - Heaven" / "Karaoke Builder Files"
+    folder.mkdir(parents=True)
+    video = folder / "Angels and Airwaves - Heaven.mp4"
+    video.write_bytes(b"MP4")
+
+    launched = []
+    monkeypatch.setattr(fv_mod.sys, "platform", "win32")
+    monkeypatch.setattr(fv_mod.subprocess, "Popen", lambda args, **kw: launched.append(args))
+
+    fv_mod._reveal_in_file_manager(video)
+
+    assert len(launched) == 1
+    assert launched[0] == ["explorer", "/select,", os.path.normpath(str(video.resolve()))]
+
+
+

@@ -5,6 +5,19 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.7] - 2026-11-28
+
+### Changed
+- **Faster Word Double-Click Threshold in Lyrics Wiping:**
+  - Lowered the double-click interval required to open the **Edit Syllable** dialog on the **Lyrics Wiping** timeline to `250 ms` (and ignored clicks immediately following a drag), forwarding slower second clicks as normal single clicks/drags so rapid timeline adjustments no longer accidentally open the editor.
+
+### Fixed
+- **Shared Drag Handle Priority for Highlighted Words in Lyrics Wiping:**
+  - Fixed timeline handle hit-testing so the currently highlighted/selected word always takes priority on a shared border with an adjacent word (including across line boundaries), letting you pull a highlighted word's edge away without first moving the neighboring word.
+  - Improved tie-breaking for unselected shared borders (preferring the side the cursor is on) and narrow syllables (preferring the closer edge).
+- **Open Output / Video Folder on Windows Paths with Spaces:**
+  - Fixed **Open Video Folder** and **Open Output Folder** buttons in **Finishing** opening Windows **Documents** instead of the output folder when the file path contained spaces (by passing `/select,` and the normalized path as separate arguments to `explorer.exe`).
+
 ## [1.1.6] - 2026-11-28
 
 ### Added

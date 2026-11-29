@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -56,6 +57,25 @@ from ..video_export import (
     prepend_title_card,
     render_karaoke_video,
 )
+
+
+def _reveal_in_file_manager(path: Optional[Path]) -> None:
+    """Open the containing folder and highlight `path` in the OS file manager."""
+    if path is None:
+        return
+    resolved = path.resolve()
+    if sys.platform == "win32":
+        if resolved.exists():
+            # Keep "/select," separate from the path so Python's argv quoting does
+            # not wrap "/select," inside quotes when the path contains spaces
+            # (which causes explorer.exe to ignore /select and open Documents).
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(str(resolved))])
+            return
+        if resolved.parent.exists():
+            subprocess.Popen(["explorer", os.path.normpath(str(resolved.parent))])
+            return
+    target = resolved.parent if resolved.parent.exists() else resolved
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
 
 class _TitleCardWorker(QThread):
@@ -1401,12 +1421,7 @@ class FinishingView(QWidget):
         self.status_message.emit(f"Converted to {saved.name} ({saved.parent})", 6000)
 
     def _on_open_output_folder(self) -> None:
-        if self._last_ass_path is None:
-            return
-        if sys.platform == "win32" and self._last_ass_path.exists():
-            subprocess.Popen(["explorer", f"/select,{self._last_ass_path}"])
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_ass_path.parent)))
+        _reveal_in_file_manager(self._last_ass_path)
 
     def _prompt_missing_chromalyric(self) -> str:
         """
@@ -2007,12 +2022,7 @@ class FinishingView(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_video_path)))
 
     def _on_open_video_folder(self) -> None:
-        if self._last_video_path is None:
-            return
-        if sys.platform == "win32" and self._last_video_path.exists():
-            subprocess.Popen(["explorer", f"/select,{self._last_video_path}"])
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_video_path.parent)))
+        _reveal_in_file_manager(self._last_video_path)
 
     # --- Prepend Title Card ---
 
@@ -2161,12 +2171,7 @@ class FinishingView(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_tc_video_path)))
 
     def _on_open_tc_folder(self) -> None:
-        if self._last_tc_video_path is None:
-            return
-        if sys.platform == "win32" and self._last_tc_video_path.exists():
-            subprocess.Popen(["explorer", f"/select,{self._last_tc_video_path}"])
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_tc_video_path.parent)))
+        _reveal_in_file_manager(self._last_tc_video_path)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
