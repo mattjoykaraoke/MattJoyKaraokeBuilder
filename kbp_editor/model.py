@@ -787,6 +787,7 @@ class Line:
 @dataclass
 class Page:
     lines: List[Line] = field(default_factory=list)
+    ignore_border_warnings: bool = False
 
     @property
     def non_spacer_lines(self) -> List[Line]:

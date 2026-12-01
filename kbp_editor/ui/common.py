@@ -6,10 +6,88 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 from PySide6.QtCore import Qt, QLineF
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ..audio import WaveformData
+from ..model import KbpHeader, KbpStyle
+
+
+VIDEO_LOGICAL_W = 1920.0
+VIDEO_LOGICAL_H = 1080.0
+VIDEO_CDG_SCALE_X = VIDEO_LOGICAL_W / 300.0
+VIDEO_CDG_SCALE_Y = VIDEO_LOGICAL_H / 216.0
+VIDEO_ASS_SCALE = min(VIDEO_CDG_SCALE_X, VIDEO_CDG_SCALE_Y)
+VIDEO_ASS_FONT_FACTOR = 1.4
+BORDER_NEAR_RATIO = 0.95
+BORDER_OVERFLOW_RATIO = 1.00
+
+_FONT_HEIGHT_RATIO_CACHE: Dict[Tuple[str, bool, bool], float] = {}
+
+
+def video_safe_bounds(header: KbpHeader) -> Tuple[float, float, float]:
+    """Return `(safe_x_left, safe_x_right, usable_w)` in 1920x1080 16:9 logical coordinates."""
+    margin_l, margin_r, _margin_t, _line_spacing = header.margins
+    safe_x_left = (6.0 + margin_l) * VIDEO_CDG_SCALE_X
+    safe_x_right = VIDEO_LOGICAL_W - (6.0 + margin_r) * VIDEO_CDG_SCALE_X
+    usable_w = max(200.0, safe_x_right - safe_x_left)
+    return safe_x_left, safe_x_right, usable_w
+
+
+def video_usable_width(header: KbpHeader) -> float:
+    """Return the usable 16:9 (1920x1080) horizontal safe width matching `kbputils` margins."""
+    return video_safe_bounds(header)[2]
+
+
+def video_ass_fontsize(style: KbpStyle) -> float:
+    """Return the 1080p ASS Fontsize matching `kbputils.AssConverter.rescale_scalar(..., font=True, border=True)`."""
+    return float(style.font_size) * VIDEO_ASS_SCALE * VIDEO_ASS_FONT_FACTOR
+
+
+def video_ass_outline(style: KbpStyle) -> float:
+    """Return the 1080p ASS outline thickness matching `kbputils.AssConverter`."""
+    return max(1.0, (sum(style.outline_widths) / 4.0) * VIDEO_ASS_SCALE)
+
+
+def _font_height_to_em_ratio(font_name: str, is_bold: bool, is_italic: bool) -> float:
+    key = (font_name, bool(is_bold), bool(is_italic))
+    cached = _FONT_HEIGHT_RATIO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ref = QFont(font_name or "Arial")
+    ref.setPixelSize(100)
+    ref.setBold(is_bold)
+    ref.setItalic(is_italic)
+    h = QFontMetricsF(ref).height()
+    ratio = h / 100.0 if h > 0 else 1.117
+    ratio = max(0.8, min(2.0, ratio))
+    _FONT_HEIGHT_RATIO_CACHE[key] = ratio
+    return ratio
+
+
+def make_video_font(style: KbpStyle, scale: float = 1.0) -> QFont:
+    """Build a QFont matching the 1080p ASS rendered height (`kbputils.AssConverter`), scaled by `scale`."""
+    ass_h = video_ass_fontsize(style)
+    ratio = _font_height_to_em_ratio(style.font_name or "Arial", style.is_bold, style.is_italic)
+    em_px_1080 = max(20.0, ass_h / ratio)
+    font = QFont(style.font_name or "Arial")
+    font.setPixelSize(max(10, int(round(em_px_1080 * scale))))
+    font.setBold(style.is_bold)
+    font.setItalic(style.is_italic)
+    return font
+
+
+def measure_line_16_9(text: str, header: KbpHeader, style_letter: str = "A") -> Tuple[float, float, KbpStyle]:
+    """
+    Measure `text` in 1920x1080 16:9 logical pixels using `header`'s style for `style_letter`.
+    Returns `(line_width_px, usable_width_px, style)`.
+    """
+    usable_w = video_usable_width(header)
+    style = header.get_style((style_letter or "A").upper())
+    font = make_video_font(style, scale=1.0)
+    fm = QFontMetricsF(font)
+    disp = text.upper() if style.uppercase == "U" else text
+    return fm.horizontalAdvance(disp), usable_w, style
 
 
 def repo_root() -> Path:

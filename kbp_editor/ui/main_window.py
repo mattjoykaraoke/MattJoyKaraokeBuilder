@@ -625,6 +625,11 @@ class MainWindow(QMainWindow):
         self.wiping_view.play_line_requested.connect(self.audio.play_range)
         self.wiping_view.play_word_requested.connect(self.audio.play_range)
         self.wiping_view.word_adjust_mode_changed.connect(self._on_word_adjust_mode_changed)
+        self.wiping_view.border_warnings_changed.connect(self._on_border_warnings_changed)
+
+    def _on_border_warnings_changed(self) -> None:
+        if self.preview_win.isVisible():
+            self.preview_win.canvas.update()
 
     def _on_auto_reset_display_changed(self, enabled: bool) -> None:
         self._settings.setValue("auto_reset_display", bool(enabled))

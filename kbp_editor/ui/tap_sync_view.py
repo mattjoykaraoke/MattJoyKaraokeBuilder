@@ -56,14 +56,26 @@ from ..tap_sync import (
     default_drafts_dir,
     register_saved_project,
 )
-from .common import WaveformTileCache, format_time_cs, make_ribbon_divider, make_ribbon_section
+from .common import (
+    BORDER_NEAR_RATIO,
+    BORDER_OVERFLOW_RATIO,
+    VIDEO_CDG_SCALE_X,
+    VIDEO_LOGICAL_W,
+    WaveformTileCache,
+    format_time_cs,
+    make_ribbon_divider,
+    make_ribbon_section,
+    make_video_font,
+    measure_line_16_9,
+    video_usable_width,
+)
 from .project_organizer import ProjectOrganizerDialog
 
 
-_VIDEO_LOGICAL_W = 1920.0
-_VIDEO_CDG_SCALE_X = _VIDEO_LOGICAL_W / 300.0
-_BORDER_NEAR_RATIO = 0.90
-_BORDER_OVERFLOW_RATIO = 1.00
+_VIDEO_LOGICAL_W = VIDEO_LOGICAL_W
+_VIDEO_CDG_SCALE_X = VIDEO_CDG_SCALE_X
+_BORDER_NEAR_RATIO = BORDER_NEAR_RATIO
+_BORDER_OVERFLOW_RATIO = BORDER_OVERFLOW_RATIO
 
 _SYNC_BTN_IDLE_STYLE = (
     "QPushButton { background-color: #dc2626; color: #ffffff; font-weight: bold; }"
@@ -81,35 +93,9 @@ _PAUSE_BTN_ACTIVE_STYLE = (
 )
 
 
-def _video_usable_width(header: KbpHeader) -> float:
-    """Return the usable 16:9 (1920x1080) horizontal safe width matching PreviewCanvas."""
-    margin_l, margin_r, _margin_t, _line_spacing = header.margins
-    safe_x_left = (6.0 + margin_l) * _VIDEO_CDG_SCALE_X
-    safe_x_right = _VIDEO_LOGICAL_W - (6.0 + margin_r) * _VIDEO_CDG_SCALE_X
-    return max(200.0, safe_x_right - safe_x_left)
-
-
-def _make_video_font(style: KbpStyle, scale: float = 1.0) -> QFont:
-    """Build a QFont matching PreviewCanvas's 16:9 1080p font scaled by `scale`."""
-    px_size = max(28, int(round(style.font_size * 5.2)))
-    font = QFont(style.font_name or "Arial")
-    font.setPixelSize(max(10, int(round(px_size * scale))))
-    font.setBold(style.is_bold)
-    font.setItalic(style.is_italic)
-    return font
-
-
-def _measure_line_16_9(text: str, header: KbpHeader, style_letter: str = "A") -> Tuple[float, float, KbpStyle]:
-    """
-    Measure `text` in 1920x1080 16:9 logical pixels using `header`'s style for `style_letter`.
-    Returns `(line_width_px, usable_width_px, style)`.
-    """
-    usable_w = _video_usable_width(header)
-    style = header.get_style((style_letter or "A").upper())
-    font = _make_video_font(style, scale=1.0)
-    fm = QFontMetricsF(font)
-    disp = text.upper() if style.uppercase == "U" else text
-    return fm.horizontalAdvance(disp), usable_w, style
+_video_usable_width = video_usable_width
+_make_video_font = make_video_font
+_measure_line_16_9 = measure_line_16_9
 
 
 class _LocalLyricSplitterWorker(QThread):

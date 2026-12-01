@@ -31,10 +31,13 @@ from PySide6.QtWidgets import (
 from ..audio import AudioEngine
 from ..model import KbpProject, Line, Syllable, parse_line_to_syllables
 from .common import (
+    BORDER_NEAR_RATIO,
+    BORDER_OVERFLOW_RATIO,
     WaveformTileCache,
     format_time_cs,
     make_ribbon_divider,
     make_ribbon_section,
+    measure_line_16_9,
     style_palette,
 )
 
@@ -1633,6 +1636,60 @@ class _WipingTimelineCanvas(QWidget):
             self.set_scroll_x_cs(self.scroll_x_cs + step)
 
 
+class _PageHeaderWidget(QWidget):
+    """Tree header row for a page with overflowing lines and a clickable 'over border' pill."""
+
+    def __init__(
+        self,
+        page_idx: int,
+        over_count: int,
+        text_color: QColor,
+        on_select,
+        on_context_menu,
+        on_ignore_click,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._page_idx = page_idx
+        self._on_select = on_select
+        self._on_context_menu = on_context_menu
+        self.setStyleSheet("background: transparent;")
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 0, 4, 0)
+        layout.setSpacing(6)
+
+        lbl = QLabel(f"Page {page_idx + 1}", self)
+        lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        lbl.setStyleSheet(f"color: {text_color.name()}; background: transparent;")
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(lbl)
+        layout.addStretch(1)
+
+        self.overflow_btn = QPushButton(f"{over_count} over border", self)
+        self.overflow_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.overflow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.overflow_btn.setToolTip("Click to ignore border warnings for this page")
+        self.overflow_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(153, 27, 27, 210); color: #fecaca; "
+            "border: 1px solid #f87171; border-radius: 3px; font-size: 10px; font-weight: bold; padding: 1px 6px; }"
+            "QPushButton:hover { background-color: rgba(185, 28, 28, 235); }"
+        )
+        self.overflow_btn.clicked.connect(lambda: on_ignore_click(self._page_idx, self.overflow_btn))
+        layout.addWidget(self.overflow_btn)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._on_select(self._page_idx)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self._on_context_menu(self._page_idx, event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class LyricsWipingView(QWidget):
     """Manual Alignment ('Lyrics Wiping') tab with page-grouped lyrics panel, waveform, and syllable/line controls."""
 
@@ -1644,12 +1701,14 @@ class LyricsWipingView(QWidget):
     word_adjust_mode_changed = Signal(bool)
     viewport_changed = Signal(float, float)
     auto_reset_display_changed = Signal(bool)
+    border_warnings_changed = Signal()
 
     def __init__(self, audio: AudioEngine, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.audio = audio
         self.project: Optional[KbpProject] = None
         self._item_by_coord: dict[Tuple[int, int], QTreeWidgetItem] = {}
+        self._page_item_by_idx: dict[int, QTreeWidgetItem] = {}
         self._word_adjust_active: bool = False
         self._saved_px_per_cs: float = DEFAULT_WIPING_PX_PER_CS
         self._saved_scroll_x_cs: float = 0.0
@@ -1907,30 +1966,31 @@ class LyricsWipingView(QWidget):
         self._line_tree.blockSignals(True)
         self._line_tree.clear()
         self._item_by_coord.clear()
+        self._page_item_by_idx.clear()
 
         header_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
         if self.project:
             for p_idx, page in enumerate(self.project.pages):
-                is_opt = self.project.is_optimized_lead_in_page(p_idx)
-                hdr_label = f"Page {p_idx + 1}"
-                page_item = QTreeWidgetItem([hdr_label])
+                page_item = QTreeWidgetItem([f"Page {p_idx + 1}"])
                 page_item.setFont(0, header_font)
                 page_item.setFlags(Qt.ItemFlag.ItemIsEnabled)  # section header, not selectable as a line
-                page_item.setBackground(0, QBrush(QColor(34, 58, 48) if is_opt else QColor(34, 40, 52)))
-                page_item.setForeground(0, QBrush(QColor(135, 225, 175) if is_opt else QColor(155, 185, 225)))
-                if is_opt:
-                    page_item.setToolTip(0, "Lead-in page (starts with a lead-in glyph after ≥3.0s instrumental gap)")
                 page_item.setData(0, Qt.ItemDataRole.UserRole, (p_idx, -1))
                 self._line_tree.addTopLevelItem(page_item)
+                self._page_item_by_idx[p_idx] = page_item
 
                 for l_idx, line in enumerate(page.lines):
                     child = QTreeWidgetItem([self._format_line_item_text(line)])
                     child.setData(0, Qt.ItemDataRole.UserRole, (p_idx, l_idx))
-                    self._style_line_item(child, line)
+                    self._apply_line_item_presentation(
+                        child,
+                        line,
+                        ignored=bool(page.ignore_border_warnings),
+                    )
                     page_item.addChild(child)
                     self._item_by_coord[(p_idx, l_idx)] = child
 
                 page_item.setExpanded(True)
+                self._refresh_page_header_item(page_item, p_idx)
 
         self._line_tree.blockSignals(False)
         if not self._item_by_coord:
@@ -1970,6 +2030,146 @@ class LyricsWipingView(QWidget):
         else:
             item.setForeground(0, QBrush(QColor(232, 236, 244)))
 
+    def _line_border_info(self, line: Line, ignored: bool = False) -> Tuple[str, int, str]:
+        if line.is_spacer or not self.project:
+            return "ok", 0, ""
+        line_w, usable_w, style_used = measure_line_16_9(line.full_text, self.project.header, line.style)
+        ratio = line_w / usable_w if usable_w > 0 else 0.0
+        pct = int(round(ratio * 100))
+        font_desc = f"{style_used.font_name} {style_used.font_size}pt"
+        if ignored:
+            status = "ignored"
+        elif ratio > BORDER_OVERFLOW_RATIO:
+            status = "over"
+        elif ratio >= BORDER_NEAR_RATIO:
+            status = "near"
+        else:
+            status = "ok"
+        return status, pct, font_desc
+
+    def _apply_line_item_presentation(
+        self,
+        item: QTreeWidgetItem,
+        line: Line,
+        ignored: bool = False,
+    ) -> None:
+        base_text = self._format_line_item_text(line)
+        status, pct, font_desc = self._line_border_info(line, ignored=ignored)
+        is_style_a = (line.style or "A").upper() == "A"
+
+        if status == "over":
+            item.setText(0, f"✕ {base_text}")
+            item.setBackground(0, QBrush(QColor(127, 29, 29, 108)))
+            if is_style_a and not line.is_fixed and not line.is_spacer:
+                item.setForeground(0, QBrush(QColor(254, 202, 202)))
+            else:
+                self._style_line_item(item, line)
+            item.setToolTip(0, f"16:9 width: {pct}% ({font_desc}) — Exceeds 16:9 border!")
+        elif status == "near":
+            item.setText(0, f"⚠ {base_text}")
+            item.setBackground(0, QBrush(QColor(120, 53, 15, 92)))
+            if is_style_a and not line.is_fixed and not line.is_spacer:
+                item.setForeground(0, QBrush(QColor(253, 230, 138)))
+            else:
+                self._style_line_item(item, line)
+            item.setToolTip(0, f"16:9 width: {pct}% ({font_desc}) — Close to 16:9 border")
+        else:
+            item.setText(0, base_text)
+            item.setBackground(0, QBrush())
+            self._style_line_item(item, line)
+            if line.is_spacer:
+                item.setToolTip(0, "")
+            elif status == "ignored" and pct >= int(round(BORDER_NEAR_RATIO * 100)):
+                item.setToolTip(
+                    0,
+                    f"16:9 width: {pct}% ({font_desc}) — Border warnings ignored for this page (right-click page header to restore)",
+                )
+            else:
+                item.setToolTip(0, f"16:9 width: {pct}% ({font_desc})")
+
+    def _refresh_page_header_item(self, page_item: QTreeWidgetItem, p_idx: int) -> None:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return
+        page = self.project.pages[p_idx]
+        is_opt = self.project.is_optimized_lead_in_page(p_idx)
+        bg_c = QColor(34, 58, 48) if is_opt else QColor(34, 40, 52)
+        fg_c = QColor(135, 225, 175) if is_opt else QColor(155, 185, 225)
+        page_item.setBackground(0, QBrush(bg_c))
+        page_item.setForeground(0, QBrush(fg_c))
+
+        over_count = sum(
+            1
+            for ln in page.lines
+            if not ln.is_spacer and self._line_border_info(ln, ignored=False)[0] == "over"
+        )
+        tips: List[str] = []
+        if is_opt:
+            tips.append("Lead-in page (starts with a lead-in glyph after ≥3.0s instrumental gap)")
+
+        if over_count > 0 and not page.ignore_border_warnings:
+            page_item.setText(0, "")
+            hdr_w = _PageHeaderWidget(
+                p_idx,
+                over_count,
+                fg_c,
+                on_select=self._on_page_header_clicked,
+                on_context_menu=self._on_page_header_context_menu,
+                on_ignore_click=self._on_page_overflow_tag_clicked,
+                parent=self._line_tree,
+            )
+            self._line_tree.setItemWidget(page_item, 0, hdr_w)
+            tips.append(
+                f"{over_count} line{'s' if over_count != 1 else ''} exceed 16:9 border — click the tag to ignore warnings for Page {p_idx + 1}"
+            )
+        else:
+            self._line_tree.removeItemWidget(page_item, 0)
+            page_item.setText(0, f"Page {p_idx + 1}")
+            if page.ignore_border_warnings:
+                tips.append("Border warnings ignored for this page (right-click to restore)")
+
+        page_item.setToolTip(0, "\n".join(tips))
+
+    def _on_page_header_clicked(self, p_idx: int) -> None:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return
+        self.canvas.select_whole_page(p_idx, center=True)
+        self.selection_changed.emit(p_idx, 0)
+
+    def _on_page_header_context_menu(self, p_idx: int, global_pos: QPoint) -> None:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return
+        self.set_selection(p_idx, 0, center=False)
+        menu = QMenu(self)
+        self._populate_page_menu(menu, p_idx, center_on_select=True)
+        menu.exec(global_pos)
+
+    def _on_page_overflow_tag_clicked(self, p_idx: int, btn: QPushButton) -> None:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return
+        menu = QMenu(self)
+        act_ignore = QAction(f"Ignore Warning for Page {p_idx + 1}", self)
+        act_ignore.triggered.connect(lambda: self._set_page_ignore_border_warnings(p_idx, True))
+        menu.addAction(act_ignore)
+        menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
+
+    def _set_page_ignore_border_warnings(self, p_idx: int, ignored: bool) -> None:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return
+        page = self.project.pages[p_idx]
+        page.ignore_border_warnings = bool(ignored)
+        page_item = self._page_item_by_idx.get(p_idx)
+        if page_item is not None:
+            self._refresh_page_header_item(page_item, p_idx)
+        for l_idx, line in enumerate(page.lines):
+            item = self._item_by_coord.get((p_idx, l_idx))
+            if item is not None:
+                self._apply_line_item_presentation(
+                    item,
+                    line,
+                    ignored=bool(page.ignore_border_warnings),
+                )
+        self.border_warnings_changed.emit()
+
     def _update_tree_line(self, p_idx: int, l_idx: int) -> None:
         """Update a single line item in the left tree without destroying/recreating all tree nodes."""
         if not self.project or not (0 <= p_idx < len(self.project.pages)):
@@ -1982,17 +2182,14 @@ class LyricsWipingView(QWidget):
             self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=l_idx)
             return
         line = page.lines[l_idx]
-        item.setText(0, self._format_line_item_text(line))
-        self._style_line_item(item, line)
-        parent = item.parent()
-        if parent is not None and l_idx == page.first_timed_line_index:
-            is_opt = self.project.is_optimized_lead_in_page(p_idx)
-            parent.setBackground(0, QBrush(QColor(34, 58, 48) if is_opt else QColor(34, 40, 52)))
-            parent.setForeground(0, QBrush(QColor(135, 225, 175) if is_opt else QColor(155, 185, 225)))
-            parent.setToolTip(
-                0,
-                "Lead-in page (starts with a lead-in glyph after ≥3.0s instrumental gap)" if is_opt else "",
-            )
+        self._apply_line_item_presentation(
+            item,
+            line,
+            ignored=bool(page.ignore_border_warnings),
+        )
+        parent = item.parent() or self._page_item_by_idx.get(p_idx)
+        if parent is not None:
+            self._refresh_page_header_item(parent, p_idx)
 
     def _refresh_style_combo_items(self) -> None:
         self._style_combo.blockSignals(True)
@@ -2283,6 +2480,22 @@ class LyricsWipingView(QWidget):
         act_reset = QAction(f"Reset Page {p_idx + 1} Display Windows", self)
         act_reset.triggered.connect(lambda: self._reset_page_displays(p_idx))
         menu.addAction(act_reset)
+
+        if self.project and 0 <= p_idx < len(self.project.pages):
+            page = self.project.pages[p_idx]
+            if page.ignore_border_warnings:
+                menu.addSeparator()
+                act_restore = QAction(f"Restore Border Warnings for Page {p_idx + 1}", self)
+                act_restore.triggered.connect(lambda: self._set_page_ignore_border_warnings(p_idx, False))
+                menu.addAction(act_restore)
+            elif any(
+                not ln.is_spacer and self._line_border_info(ln, ignored=False)[0] in ("over", "near")
+                for ln in page.lines
+            ):
+                menu.addSeparator()
+                act_ignore = QAction(f"Ignore Border Warnings for Page {p_idx + 1}", self)
+                act_ignore.triggered.connect(lambda: self._set_page_ignore_border_warnings(p_idx, True))
+                menu.addAction(act_ignore)
 
     def _on_canvas_context_menu(self, kind: str, p_idx: int, l_idx: int, s_idx: int, global_pos: QPoint) -> None:
         if not self.project:

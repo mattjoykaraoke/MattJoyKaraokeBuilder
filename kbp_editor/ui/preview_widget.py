@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSettings, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -18,11 +18,21 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QPushButton, QWidget
 
 from ..model import KbpProject, Line
-from .common import FALLBACK_PREVIEW_WIPES, format_time_cs
+from .common import (
+    FALLBACK_PREVIEW_WIPES,
+    VIDEO_CDG_SCALE_X,
+    VIDEO_CDG_SCALE_Y,
+    VIDEO_LOGICAL_H,
+    VIDEO_LOGICAL_W,
+    format_time_cs,
+    make_video_font,
+    video_ass_outline,
+    video_safe_bounds,
+)
 
 
-LOGICAL_W = 1920.0
-LOGICAL_H = 1080.0
+LOGICAL_W = VIDEO_LOGICAL_W
+LOGICAL_H = VIDEO_LOGICAL_H
 ASPECT_16_9 = 16.0 / 9.0
 RESIZE_MARGIN = 10
 
@@ -46,12 +56,25 @@ class PreviewCanvas(QWidget):
         self._time_cs: float = 0.0
         self._use_palette_bg: bool = True
         self._show_hud: bool = True
-        # Cache rendered (unwiped_pm, wiped_pm, x_start_widget, syl_widths_widget) per line
-        self._line_cache: Dict[Tuple, Tuple[QPixmap, QPixmap, float, List[float]]] = {}
+        self._show_border_guides: bool = True
+        self._hud_rect_w: QRectF = QRectF()
+        # Cache rendered (unwiped_pm, wiped_pm, x_start_widget, syl_widths_widget, is_overflow) per line
+        self._line_cache: Dict[Tuple, Tuple[QPixmap, QPixmap, float, List[float], bool]] = {}
         self._hud_font = QFont("Consolas")
         self._hud_font.setPixelSize(28)
         self.setMinimumSize(320, 180)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    @property
+    def show_border_guides(self) -> bool:
+        return self._show_border_guides
+
+    def set_show_border_guides(self, enabled: bool) -> None:
+        self._show_border_guides = bool(enabled)
+        self.update()
+
+    def hud_rect_widget(self) -> QRectF:
+        return self._hud_rect_w
 
     def invalidate_cache(self) -> None:
         self._line_cache.clear()
@@ -88,25 +111,27 @@ class PreviewCanvas(QWidget):
         self._use_palette_bg = enabled
         self.update()
 
-    def _active_lines_at(self, cs: float) -> Tuple[Optional[int], List[Tuple[int, int, Line]]]:
+    def _active_lines_at(self, cs: float) -> Tuple[Optional[int], List[Tuple[int, int, Line, bool]]]:
         if self._static_project is not None:
             if not self._static_project.pages:
                 return self._static_page_num, []
             page = self._static_project.pages[0]
             n_rows = len(page.lines)
-            active = [(r_idx, n_rows, line) for r_idx, line in enumerate(page.lines) if not line.is_spacer]
+            ignored = bool(page.ignore_border_warnings)
+            active = [(r_idx, n_rows, line, ignored) for r_idx, line in enumerate(page.lines) if not line.is_spacer]
             return self._static_page_num, active
         if not self._project:
             return None, []
-        active: List[Tuple[int, int, Line]] = []
+        active: List[Tuple[int, int, Line, bool]] = []
         primary_page: Optional[int] = None
         for p_idx, page in enumerate(self._project.pages):
             n_rows = len(page.lines)
+            ignored = bool(page.ignore_border_warnings)
             for r_idx, line in enumerate(page.lines):
                 if line.is_spacer:
                     continue
                 if line.display_start <= cs <= line.display_end:
-                    active.append((r_idx, n_rows, line))
+                    active.append((r_idx, n_rows, line, ignored))
                     primary_page = p_idx + 1
         return primary_page, active
 
@@ -121,7 +146,7 @@ class PreviewCanvas(QWidget):
         offset_x: float,
         offset_y: float,
         dpr: float,
-    ) -> Tuple[QPixmap, QPixmap, float, List[float]]:
+    ) -> Tuple[QPixmap, QPixmap, float, List[float], bool]:
         proj = self._static_project if self._static_project is not None else self._project
         assert proj is not None
         header = proj.header
@@ -175,27 +200,12 @@ class PreviewCanvas(QWidget):
             self._line_cache.clear()
 
         margin_l, margin_r, margin_t, line_spacing = header.margins
-        cdg_scale_x = LOGICAL_W / 300.0
-        cdg_scale_y = LOGICAL_H / 216.0
-        safe_x_left = (6.0 + margin_l) * cdg_scale_x
-        safe_x_right = LOGICAL_W - (6.0 + margin_r) * cdg_scale_x
-        usable_w = max(200.0, safe_x_right - safe_x_left)
+        safe_x_left, safe_x_right, usable_w = video_safe_bounds(header)
 
-        px_size = max(28, int(round(style.font_size * 5.2)))
-        font = QFont(style.font_name or "Arial")
-        font.setPixelSize(px_size)
-        font.setBold(style.is_bold)
-        font.setItalic(style.is_italic)
-
+        font = make_video_font(style, scale=1.0)
         fm = QFontMetricsF(font)
         full_text = line.full_text.upper() if style.uppercase == "U" else line.full_text
         total_text_w = fm.horizontalAdvance(full_text)
-
-        if total_text_w > usable_w and total_text_w > 0:
-            fit_scale = usable_w / total_text_w
-            font.setPixelSize(max(20, int(px_size * fit_scale)))
-            fm = QFontMetricsF(font)
-            total_text_w = fm.horizontalAdvance(full_text)
 
         if line.align == "L":
             x_start = safe_x_left
@@ -203,17 +213,23 @@ class PreviewCanvas(QWidget):
             x_start = safe_x_right - total_text_w
         else:
             x_start = (LOGICAL_W - total_text_w) * 0.5
-        x_start += line.offset_x * cdg_scale_x
+        x_start += line.offset_x * VIDEO_CDG_SCALE_X
+        x_end = x_start + total_text_w
+        is_overflow = (
+            (total_text_w > usable_w)
+            or (x_start < safe_x_left - 0.5)
+            or (x_end > safe_x_right + 0.5)
+        )
 
         # Match KBS / kbputils top-anchored row grid so pages with different line counts
         # never shift vertically into each other during cross-page transitions.
-        row_pitch = max(px_size * 1.25, (line_spacing + 19.0) * cdg_scale_y)
-        top_y = (margin_t + 12.0 + line.offset_y) * cdg_scale_y
+        row_pitch = max(fm.height() * 1.25, (line_spacing + 19.0) * VIDEO_CDG_SCALE_Y)
+        top_y = (margin_t + 12.0 + line.offset_y) * VIDEO_CDG_SCALE_Y
         baseline_y = top_y + row_idx * row_pitch + fm.ascent()
 
         text_path = QPainterPath()
         text_path.addText(x_start, baseline_y, font, full_text)
-        outline_w = max(2.0, sum(style.outline_widths) / 4.0 * 3.2)
+        outline_w = video_ass_outline(style)
 
         phys_w = max(1, int(round(w * dpr)))
         phys_h = max(1, int(round(h * dpr)))
@@ -245,9 +261,26 @@ class PreviewCanvas(QWidget):
             t_disp = s_txt.upper() if style.uppercase == "U" else s_txt
             syl_widths_w.append(fm.horizontalAdvance(t_disp) * scale)
 
-        result = (unwiped_pm, wiped_pm, x_start_w, syl_widths_w)
+        result = (unwiped_pm, wiped_pm, x_start_w, syl_widths_w, is_overflow)
         self._line_cache[key] = result
         return result
+
+    def _format_hud_text(self, page_num: Optional[int], any_overflow: bool) -> Tuple[str, bool]:
+        if page_num:
+            page_str = f"P{page_num}"
+            if self._static_project is not None and self._static_hud_suffix:
+                page_str = f"{page_str} {self._static_hud_suffix}"
+            elif self._static_project is None and self._project and 1 <= page_num <= len(self._project.pages):
+                n_lines = len(self._project.pages[page_num - 1].non_spacer_lines)
+                suffix = f"({n_lines} line)" if n_lines == 1 else f"({n_lines} lines)"
+                page_str = f"{page_str} {suffix}"
+        else:
+            page_str = "Idle"
+        show_overflow_hud = self._show_border_guides and any_overflow
+        hud_text = f"{format_time_cs(int(round(self._time_cs)))}  |  {page_str}"
+        if show_overflow_hud:
+            hud_text = f"{hud_text}  |  OVERFLOW"
+        return hud_text, show_overflow_hud
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -274,34 +307,58 @@ class PreviewCanvas(QWidget):
             painter.fillRect(bg_rect, QColor(14, 18, 28))
 
         page_num, active_lines = self._active_lines_at(self._time_cs)
-
+        rendered_lines: List[Tuple[Line, QPixmap, QPixmap, float, List[float], bool, bool]] = []
+        any_overflow = False
         if active_proj and active_lines:
-            for row_idx, total_rows, line in active_lines:
-                unwiped_pm, wiped_pm, x_start_w, syl_widths_w = self._get_line_render(
+            for row_idx, total_rows, line, page_ignored in active_lines:
+                unwiped_pm, wiped_pm, x_start_w, syl_widths_w, is_overflow = self._get_line_render(
                     line, row_idx, total_rows, w, h, scale, offset_x, offset_y, dpr
                 )
-                painter.drawPixmap(0, 0, unwiped_pm)
+                if is_overflow and not page_ignored:
+                    any_overflow = True
+                rendered_lines.append((line, unwiped_pm, wiped_pm, x_start_w, syl_widths_w, is_overflow, page_ignored))
 
-                # Fixed-text lines (lowercase style in KBP) never wipe
-                if line.is_fixed:
-                    continue
+        if self._show_border_guides and active_proj is not None:
+            safe_x_left, safe_x_right, _ = video_safe_bounds(active_proj.header)
+            painter.save()
+            painter.translate(offset_x, offset_y)
+            painter.scale(scale, scale)
+            painter.setClipRect(QRectF(0.0, 0.0, LOGICAL_W, LOGICAL_H))
+            if any_overflow:
+                danger_c = QColor(239, 68, 68, 36)
+                painter.fillRect(QRectF(0.0, 0.0, safe_x_left, LOGICAL_H), danger_c)
+                painter.fillRect(QRectF(safe_x_right, 0.0, LOGICAL_W - safe_x_right, LOGICAL_H), danger_c)
+                guide_pen = QPen(QColor(248, 113, 113, 200), 3.0, Qt.PenStyle.DashLine)
+            else:
+                guide_pen = QPen(QColor(255, 255, 255, 58), 2.0, Qt.PenStyle.DashLine)
+            painter.setPen(guide_pen)
+            painter.drawLine(int(round(safe_x_left)), 0, int(round(safe_x_left)), int(LOGICAL_H))
+            painter.drawLine(int(round(safe_x_right)), 0, int(round(safe_x_right)), int(LOGICAL_H))
+            painter.restore()
 
-                # Compute wipe pixel X in widget space using cached syllable widths
-                wipe_x_w = x_start_w
-                cur_x_w = x_start_w
-                for syl, syl_w in zip(line.syllables, syl_widths_w):
-                    if self._time_cs >= syl.end:
-                        wipe_x_w = cur_x_w + syl_w
-                    elif self._time_cs > syl.start and syl.end > syl.start:
-                        frac = (self._time_cs - syl.start) / float(syl.end - syl.start)
-                        wipe_x_w = max(wipe_x_w, cur_x_w + syl_w * frac)
-                    cur_x_w += syl_w
+        for line, unwiped_pm, wiped_pm, x_start_w, syl_widths_w, _is_overflow, _page_ignored in rendered_lines:
+            painter.drawPixmap(0, 0, unwiped_pm)
 
-                if wipe_x_w > x_start_w:
-                    painter.save()
-                    painter.setClipRect(QRectF(0.0, 0.0, wipe_x_w, h))
-                    painter.drawPixmap(0, 0, wiped_pm)
-                    painter.restore()
+            # Fixed-text lines (lowercase style in KBP) never wipe
+            if line.is_fixed:
+                continue
+
+            # Compute wipe pixel X in widget space using cached syllable widths
+            wipe_x_w = x_start_w
+            cur_x_w = x_start_w
+            for syl, syl_w in zip(line.syllables, syl_widths_w):
+                if self._time_cs >= syl.end:
+                    wipe_x_w = cur_x_w + syl_w
+                elif self._time_cs > syl.start and syl.end > syl.start:
+                    frac = (self._time_cs - syl.start) / float(syl.end - syl.start)
+                    wipe_x_w = max(wipe_x_w, cur_x_w + syl_w * frac)
+                cur_x_w += syl_w
+
+            if wipe_x_w > x_start_w:
+                painter.save()
+                painter.setClipRect(QRectF(0.0, 0.0, wipe_x_w, h))
+                painter.drawPixmap(0, 0, wiped_pm)
+                painter.restore()
 
         if self._show_hud:
             painter.save()
@@ -309,18 +366,22 @@ class PreviewCanvas(QWidget):
             painter.translate(offset_x, offset_y)
             painter.scale(scale, scale)
             painter.setFont(self._hud_font)
-            if page_num:
-                page_str = f"P{page_num}"
-                if self._static_project is not None and self._static_hud_suffix:
-                    page_str = f"{page_str} {self._static_hud_suffix}"
-            else:
-                page_str = "Idle"
-            hud_text = f"{format_time_cs(int(round(self._time_cs)))}  |  {page_str}"
+            hud_text, show_overflow_hud = self._format_hud_text(page_num, any_overflow)
             hud_w = max(410.0, QFontMetricsF(self._hud_font).horizontalAdvance(hud_text) + 34.0)
-            painter.fillRect(QRectF(20, 18, hud_w, 46), QColor(0, 0, 0, 135))
-            painter.setPen(QColor(225, 232, 245))
+            hud_bg = QColor(127, 29, 29, 215) if show_overflow_hud else QColor(0, 0, 0, 135)
+            hud_fg = QColor(254, 202, 202) if show_overflow_hud else QColor(225, 232, 245)
+            painter.fillRect(QRectF(20, 18, hud_w, 46), hud_bg)
+            painter.setPen(hud_fg)
             painter.drawText(QRectF(34, 18, hud_w - 20.0, 46), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hud_text)
             painter.restore()
+            self._hud_rect_w = QRectF(
+                offset_x + 20.0 * scale,
+                offset_y + 18.0 * scale,
+                hud_w * scale,
+                46.0 * scale,
+            )
+        else:
+            self._hud_rect_w = QRectF()
 
         # Crisp thin outer border + subtle bottom-right resize grip
         painter.setPen(QPen(QColor(255, 255, 255, 70), 1))
@@ -356,13 +417,26 @@ class FloatingPreviewWindow(QWidget):
 
         self.canvas = PreviewCanvas(self)
         self.canvas.setGeometry(self.rect())
+        self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        saved_guides = self._settings.value("preview_show_border_guides", True, type=bool)
+        self.canvas.set_show_border_guides(saved_guides)
 
         # Hover-only mini controls
         btn_style = (
             "QPushButton { background-color: rgba(15, 18, 24, 185); color: #e2e8f0; "
             "border: 1px solid rgba(255,255,255,70); border-radius: 3px; font-size: 11px; padding: 2px 6px; }"
             "QPushButton:hover { background-color: rgba(45, 55, 72, 230); }"
+            "QPushButton:checked { background-color: rgba(37, 99, 235, 215); "
+            "border: 1px solid rgba(147, 197, 253, 180); color: #ffffff; }"
         )
+        self._guides_btn = QPushButton("Safe", self)
+        self._guides_btn.setCheckable(True)
+        self._guides_btn.setChecked(saved_guides)
+        self._guides_btn.setStyleSheet(btn_style)
+        self._guides_btn.setToolTip("Toggle 16:9 Safety Lines / Overflow HUD (or click the top-left HUD)")
+        self._guides_btn.toggled.connect(self._on_guides_toggled)
+        self._guides_btn.hide()
+
         self._bg_btn = QPushButton("BG", self)
         self._bg_btn.setCheckable(True)
         self._bg_btn.setChecked(True)
@@ -380,12 +454,19 @@ class FloatingPreviewWindow(QWidget):
         self._drag_mode: Optional[str] = None
         self._drag_origin: QPoint = QPoint()
         self._start_geo: QRect = QRect()
+        self._pressed_on_hud: bool = False
+
+    def _on_guides_toggled(self, checked: bool) -> None:
+        self.canvas.set_show_border_guides(checked)
+        self._settings.setValue("preview_show_border_guides", bool(checked))
+        self._settings.sync()
 
     def _layout_children(self) -> None:
         self.canvas.setGeometry(self.rect())
         w = self.width()
         self._close_btn.setGeometry(w - 28, 6, 22, 22)
         self._bg_btn.setGeometry(w - 64, 6, 32, 22)
+        self._guides_btn.setGeometry(w - 110, 6, 42, 22)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -401,12 +482,14 @@ class FloatingPreviewWindow(QWidget):
         self.visibility_changed.emit(False)
 
     def enterEvent(self, event) -> None:
+        self._guides_btn.show()
         self._bg_btn.show()
         self._close_btn.show()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         if self._drag_mode is None:
+            self._guides_btn.hide()
             self._bg_btn.hide()
             self._close_btn.hide()
         super().leaveEvent(event)
@@ -450,14 +533,23 @@ class FloatingPreviewWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_mode = self._edge_at(event.position().toPoint())
+            pos = event.position()
+            self._drag_mode = self._edge_at(pos.toPoint())
             self._drag_origin = event.globalPosition().toPoint()
             self._start_geo = self.geometry()
+            self._pressed_on_hud = (
+                self._drag_mode == "move"
+                and self.canvas.hud_rect_widget().contains(pos)
+            )
             event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_mode is None:
-            self.setCursor(self._cursor_for_edge(self._edge_at(event.position().toPoint())))
+            pos = event.position()
+            if self.canvas.hud_rect_widget().contains(pos):
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.setCursor(self._cursor_for_edge(self._edge_at(pos.toPoint())))
             return
 
         delta = event.globalPosition().toPoint() - self._drag_origin
@@ -493,8 +585,17 @@ class FloatingPreviewWindow(QWidget):
             self.setGeometry(g.left(), g.bottom() - new_h + 1, new_w, new_h)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._pressed_on_hud
+            and event.button() == Qt.MouseButton.LeftButton
+            and (event.globalPosition().toPoint() - self._drag_origin).manhattanLength() <= 4
+            and self.canvas.hud_rect_widget().contains(event.position())
+        ):
+            self._guides_btn.toggle()
+        self._pressed_on_hud = False
         self._drag_mode = None
         if not self.rect().contains(event.position().toPoint()):
+            self._guides_btn.hide()
             self._bg_btn.hide()
             self._close_btn.hide()
 
