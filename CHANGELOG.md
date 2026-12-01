@@ -5,6 +5,21 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.8] - 2026-11-30
+
+### Added
+- **Toggleable 16:9 Safety Lines & `OVERFLOW` HUD in Live Preview:**
+  - Added dashed 16:9 safe-area border guides (with red edge shading and a red `OVERFLOW` HUD status pill when any displayed line exceeds the border), toggleable on or off directly from the preview HUD (by clicking the top-left HUD pill or the hover **`Safe`** button, remembered across sessions).
+- **Color-Coded Border Overflow Indicators & Per-Page Ignore in Lyrics Wiping:**
+  - Highlighted near-border (`≥95%`, amber with `⚠` prefix) and overflowing (`>100%`, crimson with `✕` prefix) lines directly in the **Lyrics Wiping** left panel with per-line 16:9 width tooltips while preserving Duet `[B]`–`[F]` style text colors.
+  - Added a clickable **`N over border`** tag on page headers to choose **Ignore Warning for Page X** (restorable via the page header's right-click menu; non-serialized so `.kbp` output stays unchanged).
+
+### Changed
+- **True 1:1 ASS Font Scaling & No Auto-Shrinking in 16:9 Preview & Width Meters:**
+  - Unified 16:9 line measurement and **16:9 Live Preview** rendering to match `kbputils` 1080p `.ass` font height and outline scaling (`Fontsize: 84`, `Outline: 10` for default `Arial 12pt Bold`) and removed automatic font shrinking in the Live Preview so overflowing lines visibly cross and clip at the edges.
+- **95% Near-Border Threshold & Consistent `(N lines)` Synced Preview HUD:**
+  - Raised the near-border warning prefix threshold from `90%` to `95%` across **Tap Sync** and **Lyrics Wiping**, and added `({n} lines)` to the synced **16:9 Live Preview** HUD to match the unsynced **Tap Sync** preview.
+
 ## [1.1.7] - 2026-11-28
 
 ### Changed
