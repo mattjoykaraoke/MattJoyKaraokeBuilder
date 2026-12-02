@@ -11,7 +11,7 @@ SEPARATOR = "-----------------------------"
 DEFAULT_LEAD_IN_CS = 300
 DEFAULT_CLEAR_HOLD_CS = 50
 DEFAULT_OPTIMIZED_LEAD_IN_CS = 25
-DEFAULT_GAP_THRESHOLD_CS = 300
+DEFAULT_GAP_THRESHOLD_CS = 1000
 DEFAULT_LEAD_IN_MARKER = "➣➣➣"
 KNOWN_GLYPHS: Tuple[str, ...] = (DEFAULT_LEAD_IN_MARKER, "••")
 
@@ -1848,12 +1848,31 @@ class KbpProject:
             return page.first_syl_start
         return page.lines[l_idx].display_end
 
+    def gapless_page_start(self, page_idx: int) -> Optional[int]:
+        """Return 1 cs after the latest prior non-spacer page's display_end, or None for page 0."""
+        if not (0 < page_idx < len(self.pages)):
+            return None
+        prev_ends = [p.display_end for p in self.pages[:page_idx] if p.non_spacer_lines]
+        if not prev_ends:
+            return None
+        return max(prev_ends) + 1
+
+    def gapless_page_end(self, page_idx: int) -> Optional[int]:
+        """Return 1 cs before the next non-spacer page's display_start, or None if none/at 0."""
+        if not (0 <= page_idx < len(self.pages) - 1):
+            return None
+        for nxt in self.pages[page_idx + 1 :]:
+            if nxt.non_spacer_lines:
+                return nxt.display_start - 1 if nxt.display_start > 0 else None
+        return None
+
     def reset_windows(
         self,
         page_indices: Optional[Sequence[int]] = None,
         lead_in_cs: int = DEFAULT_LEAD_IN_CS,
         clear_hold_cs: int = DEFAULT_CLEAR_HOLD_CS,
         lead_in_by_page: Optional[Dict[int, int]] = None,
+        gapless_gap_threshold_cs: Optional[int] = None,
     ) -> None:
         """
         Reset Display/Remove windows to standard KBS defaults:
@@ -1899,6 +1918,14 @@ class KbpProject:
             prev_page = self.pages[p_idx - 1] if p_idx > 0 else None
             p_lead = lead_in_by_page.get(p_idx, lead_in_cs) if lead_in_by_page else lead_in_cs
             ideal_start = max(0, page.first_syl_start - p_lead)
+            if gapless_gap_threshold_cs is not None and p_idx > 0 and page.timed_lines:
+                prev_syl_ends = [p.last_syl_end for p in self.pages[:p_idx] if p.timed_lines]
+                if prev_syl_ends:
+                    audio_gap = page.first_syl_start - max(prev_syl_ends)
+                    if audio_gap < gapless_gap_threshold_cs:
+                        gapless_start = self.gapless_page_start(p_idx)
+                        if gapless_start is not None:
+                            ideal_start = min(ideal_start, gapless_start)
 
             prev_zones = (
                 {self.line_duet_zone(i, ln) for i, ln in enumerate(prev_page.lines) if not ln.is_spacer}
@@ -1977,6 +2004,9 @@ class KbpProject:
         """
         Apply 'Optimized Windows':
         - Optionally resets targeted pages to standard defaults (including Duet Call-and-Response rules) first.
+        - On subsequent pages where the audio gap from prior timed pages is < gap_threshold_cs (default 10s),
+          pulls the page's display_start back to prev_page.display_end + 1 (if later) so there is no blank
+          background between pages — even if the page starts with a lead-in glyph.
         - On pages where the first timed line starts with a lead-in glyph AND there is a full
           instrumental gap before the page (>= gap_threshold_cs, or Page 1), shrinks the page's
           display_start to `page.first_syl_start - optimized_lead_in_cs` (~25 cs).
@@ -1996,6 +2026,7 @@ class KbpProject:
                 lead_in_cs=default_lead_in_cs,
                 clear_hold_cs=clear_hold_cs,
                 lead_in_by_page=lead_map,
+                gapless_gap_threshold_cs=gap_threshold_cs,
             )
             return optimized_pages
 

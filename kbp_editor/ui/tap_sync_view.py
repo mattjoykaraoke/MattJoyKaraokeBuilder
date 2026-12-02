@@ -1274,7 +1274,7 @@ class TapSyncView(QWidget):
         tap_r2.addWidget(self._btn_end_phrase)
 
         self._btn_undo_tap = QPushButton("Undo Tap (Z)", ribbon)
-        self._btn_undo_tap.setToolTip("Step back one syllable (Z or Backspace)")
+        self._btn_undo_tap.setToolTip("Step back one syllable (Z or Backspace — without Ctrl; Ctrl ends the current phrase)")
         self._btn_undo_tap.clicked.connect(self._undo_last_tap)
         tap_r2.addWidget(self._btn_undo_tap)
 
@@ -1572,7 +1572,6 @@ class TapSyncView(QWidget):
         self._set_dirty(True)
         self._autosave()
         self._sync_visuals()
-        self.history_changed.emit()
         self.history_changed.emit()
 
     def undo_edit(self) -> bool:
@@ -2182,6 +2181,7 @@ class TapSyncView(QWidget):
         val = bool(enabled)
         if self.draft.duet_mode != val:
             self.draft.duet_mode = val
+            self._clear_edit_history()
             self._set_dirty(True)
         self._duet_btn.blockSignals(True)
         self._duet_btn.setChecked(val)
@@ -2304,6 +2304,7 @@ class TapSyncView(QWidget):
                 changed = True
             self._update_tree_line(p_i, l_i)
         if changed:
+            self._clear_edit_history()
             self._set_dirty(True)
             self._autosave()
 
@@ -2340,6 +2341,7 @@ class TapSyncView(QWidget):
         cur = (ln.style or "A").upper()
         nxt = "B" if cur == "A" else ("C" if cur == "B" else "A")
         ln.style = nxt
+        self._clear_edit_history()
         self._set_dirty(True)
         self._update_tree_line(p_idx, l_idx)
         item = self._item_by_coord.get((p_idx, l_idx))
@@ -2916,6 +2918,7 @@ class TapSyncView(QWidget):
             if open_syl is not None and open_syl.start_cs is not None and open_syl.end_cs is None:
                 now_cs = self._effective_tap_cs()
                 open_syl.end_cs = max(open_syl.start_cs + 25, now_cs)
+                self._clear_edit_history()
                 self._update_tree_line(self._open_coord[0], self._open_coord[1])
         self._is_syncing = False
         self._open_coord = None
@@ -2949,6 +2952,7 @@ class TapSyncView(QWidget):
             self._rebuild_tree()
         old_start = line.first_start_cs
         line.clear_timing()
+        self._clear_edit_history()
         self._set_dirty(True)
         self._update_tree_line(p_i, l_i)
         self._cursor = (p_i, l_i, 0)
@@ -3020,6 +3024,7 @@ class TapSyncView(QWidget):
             p_i, l_i, ln = flat_lines[i]
             ln.clear_timing()
             self._update_tree_line(p_i, l_i)
+        self._clear_edit_history()
         self._set_dirty(True)
 
         tp, tl, _ = flat_lines[target_idx]
@@ -3060,6 +3065,7 @@ class TapSyncView(QWidget):
             return
         p_i, l_i = coord
         self.draft.pages[p_i].lines[l_i].clear_timing()
+        self._clear_edit_history()
         self._set_dirty(True)
         self._update_tree_line(p_i, l_i)
         self._cursor = (p_i, l_i, 0)
@@ -3088,6 +3094,7 @@ class TapSyncView(QWidget):
             for l_i, line in enumerate(page.lines):
                 line.clear_timing()
                 self._update_tree_line(p_i, l_i)
+        self._clear_edit_history()
         self._set_dirty(True)
         self._cursor = (0, 0, 0) if (self.draft.pages and self.draft.pages[0].lines and self.draft.pages[0].lines[0].syllables) else None
         self._open_coord = None
@@ -3129,6 +3136,7 @@ class TapSyncView(QWidget):
 
         cur_syl.start_cs = now_cs
         cur_syl.end_cs = None
+        self._clear_edit_history()
         self._set_dirty(True)
         self._open_coord = cur_coord
         self._space_held_coord = cur_coord
@@ -3155,6 +3163,7 @@ class TapSyncView(QWidget):
         open_syl = self._get_syl(self._open_coord)
         if open_syl is not None and open_syl.start_cs is not None:
             open_syl.end_cs = max(open_syl.start_cs + 1, now_cs)
+            self._clear_edit_history()
             self._set_dirty(True)
             self._update_tree_line(self._open_coord[0], self._open_coord[1])
         finished_punch = self._punch_line is not None and self._cursor is None
@@ -3224,6 +3233,7 @@ class TapSyncView(QWidget):
         syl = self._get_syl(target)
         if syl is not None:
             syl.clear()
+            self._clear_edit_history()
             self._set_dirty(True)
             self._update_tree_line(target[0], target[1])
         self._cursor = target
@@ -3391,6 +3401,17 @@ class TapSyncView(QWidget):
             self._undo_last_tap()
             event.accept()
             return
+        if key == Qt.Key.Key_Z and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            if self._is_syncing or self.draft.has_any_sync:
+                self.status_message.emit(
+                    "Ctrl+Z is disabled during tap sync — press Z (or Backspace) without Ctrl to undo the last tap.",
+                    4000,
+                )
+            event.accept()
+            return
+        if key == Qt.Key.Key_Y and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier) and self._is_syncing:
+            event.accept()
+            return
         if key == Qt.Key.Key_R and not self._is_syncing:
             self.start_retap_selected_line()
             event.accept()
@@ -3420,6 +3441,7 @@ class TapSyncView(QWidget):
                 syl = self._get_syl(coord)
                 if syl is not None and syl.start_cs is not None:
                     syl.end_cs = max(syl.start_cs + 10, now_cs)
+                    self._clear_edit_history()
                     self._update_tree_line(p_i, l_i)
                 self._open_coord = None
                 self._last_released_coord = coord

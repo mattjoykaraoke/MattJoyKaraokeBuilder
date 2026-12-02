@@ -30,6 +30,7 @@ ROW_H = 26
 PAGE_HDR_H = 24
 PAGE_GAP = 4
 HANDLE_HIT_PX = 8
+SNAP_THRESHOLD_PX = 10
 
 
 DEFAULT_DISPLAY_PX_PER_CS = 0.25
@@ -65,6 +66,8 @@ class _DisplayTimelineCanvas(QWidget):
 
         self.page_display_mode: bool = False
         self.page_removal_mode: bool = False
+        self.snap_gapless_mode: bool = True
+        self.gap_threshold_cs: int = DEFAULT_GAP_THRESHOLD_CS
 
         self._rows: List[Tuple[int, int, int, Line]] = []
         self._page_headers: List[Tuple[int, int]] = []  # (raw_y, page_idx)
@@ -74,6 +77,7 @@ class _DisplayTimelineCanvas(QWidget):
         self._drag_page: int = 0
         self._drag_line: int = 0
         self._drag_changed: bool = False
+        self._snap_guide_cs: Optional[int] = None
         self._pan_start_x: float = 0.0
         self._pan_start_scroll: float = 0.0
 
@@ -154,6 +158,8 @@ class _DisplayTimelineCanvas(QWidget):
         self._paint_grid(painter, w, h)
         self._paint_rows(painter, w, h)
         self._paint_ruler(painter, w)
+        if self._snap_guide_cs is not None:
+            self._paint_snap_guide(painter, h, self._snap_guide_cs)
         self._paint_playhead(painter, h)
 
     def _paint_grid(self, painter: QPainter, w: int, h: int) -> None:
@@ -208,9 +214,9 @@ class _DisplayTimelineCanvas(QWidget):
             y = raw_y - self.scroll_y_px
             if y + PAGE_HDR_H < RULER_H or y > h:
                 continue
-            is_opt = bool(self.project and self.project.is_optimized_lead_in_page(p_idx))
-            hdr_bg = QColor(34, 58, 48) if is_opt else QColor(34, 40, 52)
-            hdr_fg = QColor(135, 225, 175) if is_opt else QColor(155, 185, 225)
+            has_lead_in = bool(self.project and self.project.pages[p_idx].starts_with_marker())
+            hdr_bg = QColor(34, 58, 48) if has_lead_in else QColor(34, 40, 52)
+            hdr_fg = QColor(135, 225, 175) if has_lead_in else QColor(155, 185, 225)
             # Subtle full-row divider bar + rich Page header in left column
             painter.fillRect(0, y, LABEL_COL_W, PAGE_HDR_H, hdr_bg)
             painter.fillRect(LABEL_COL_W + 1, y, w - LABEL_COL_W, PAGE_HDR_H, QColor(hdr_bg.red(), hdr_bg.green(), hdr_bg.blue(), 65))
@@ -295,7 +301,11 @@ class _DisplayTimelineCanvas(QWidget):
                 if x_syl_start > x_disp_start:
                     lead_color = (
                         QColor(85, 130, 105)
-                        if (l_idx == first_timed_idx and self.project and self.project.is_optimized_lead_in_page(p_idx))
+                        if (
+                            l_idx == first_timed_idx
+                            and self.project
+                            and self.project.pages[p_idx].starts_with_marker()
+                        )
                         else QColor(108, 114, 126)
                     )
                     painter.fillRect(QRectF(x_disp_start, bar_y, x_syl_start - x_disp_start, bar_h), lead_color)
@@ -312,6 +322,21 @@ class _DisplayTimelineCanvas(QWidget):
             painter.fillRect(QRectF(x_disp_start - 2, bar_y - 1, 4, bar_h + 2), QColor(120, 210, 255))
             painter.fillRect(QRectF(x_disp_end - 2, bar_y - 1, 4, bar_h + 2), QColor(255, 190, 110))
             painter.restore()
+
+    def _paint_snap_guide(self, painter: QPainter, h: int, snap_cs: int) -> None:
+        x = self.cs_to_x(snap_cs)
+        if x < LABEL_COL_W:
+            return
+        painter.save()
+        pen = QPen(QColor(52, 211, 153), 1.5, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.drawLine(QLineF(x, float(RULER_H), x, float(h)))
+        badge_rect = QRectF(x + 4.0, float(RULER_H + 4), 52.0, 16.0)
+        painter.fillRect(badge_rect, QColor(16, 85, 62, 220))
+        painter.setPen(QColor(167, 243, 208))
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, "Gapless")
+        painter.restore()
 
     def _paint_playhead(self, painter: QPainter, h: int) -> None:
         x = self.cs_to_x(self.playhead_cs)
@@ -386,6 +411,50 @@ class _DisplayTimelineCanvas(QWidget):
             self._drag_line = l_idx
             self._drag_changed = False
 
+    def _snap_drag_cs(
+        self,
+        cs: int,
+        mode: str,
+        page_idx: int,
+        line_idx: int,
+        min_cs: int,
+        max_cs: Optional[int],
+    ) -> Tuple[int, Optional[int]]:
+        """Snap a dragged display handle to a gapless adjacent-page boundary when within SNAP_THRESHOLD_PX."""
+        if not self.snap_gapless_mode or self.project is None:
+            return (cs, None)
+
+        candidates: List[int] = []
+        if mode == "start":
+            primary = self.project.gapless_page_start(page_idx)
+            if primary is not None:
+                candidates.append(primary)
+            if not self.page_display_mode and page_idx > 0:
+                row_clear = self.project._prior_pages_row_clear_constraint(page_idx, line_idx)
+                if row_clear > 0 and row_clear not in candidates:
+                    candidates.append(row_clear)
+        elif mode == "end":
+            primary = self.project.gapless_page_end(page_idx)
+            if primary is not None:
+                candidates.append(primary)
+
+        x_cur = self.cs_to_x(cs)
+        best_cand: Optional[int] = None
+        best_dist: Optional[float] = None
+        for cand in candidates:
+            if cand < min_cs:
+                continue
+            if max_cs is not None and cand > max_cs:
+                continue
+            dist = abs(self.cs_to_x(cand) - x_cur)
+            if dist <= SNAP_THRESHOLD_PX and (best_dist is None or dist < best_dist):
+                best_dist = dist
+                best_cand = cand
+
+        if best_cand is not None:
+            return (best_cand, best_cand)
+        return (cs, None)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if not self.project:
             return
@@ -418,6 +487,12 @@ class _DisplayTimelineCanvas(QWidget):
         line = page.lines[self._drag_line]
 
         if self._drag_mode == "start":
+            cap_cs = (
+                page.first_syl_start
+                if self.page_display_mode
+                else (line.display_end if line.is_fixed else line.first_syl_start)
+            )
+            cs, self._snap_guide_cs = self._snap_drag_cs(cs, "start", self._drag_page, self._drag_line, 0, cap_cs)
             if self.page_display_mode:
                 clamped = min(cs, page.first_syl_start)
                 for ln in page.lines:
@@ -431,6 +506,12 @@ class _DisplayTimelineCanvas(QWidget):
             self._drag_changed = True
             self.update()
         elif self._drag_mode == "end":
+            floor_target = (
+                page.last_syl_end
+                if self.page_removal_mode
+                else (line.display_start if line.is_fixed else line.last_syl_end)
+            )
+            cs, self._snap_guide_cs = self._snap_drag_cs(cs, "end", self._drag_page, self._drag_line, floor_target, None)
             if self.page_removal_mode:
                 clamped = max(cs, page.last_syl_end)
                 for ln in page.lines:
@@ -445,6 +526,8 @@ class _DisplayTimelineCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        had_snap_guide = self._snap_guide_cs is not None
+        self._snap_guide_cs = None
         if self._drag_mode == "pan":
             self.setCursor(Qt.CursorShape.ArrowCursor)
         elif self._drag_mode in ("start", "end") and self._drag_changed:
@@ -454,6 +537,8 @@ class _DisplayTimelineCanvas(QWidget):
                 or (self._drag_mode == "end" and self.page_removal_mode)
             ) else f"P{self._drag_page + 1} L{self._drag_line + 1}"
             self.project_mutated.emit(f"Adjust {kind} ({scope})")
+        if had_snap_guide:
+            self.update()
         self._drag_mode = None
         self._drag_changed = False
 
@@ -502,6 +587,15 @@ class DisplayRemoveView(QWidget):
         self._page_rem_cb.setToolTip("Drag one right handle to move display_end for the entire page")
         self._page_rem_cb.toggled.connect(self._on_modes_changed)
         bar1.addWidget(self._page_rem_cb)
+
+        self._snap_gapless_cb = QCheckBox("Snap Gapless")
+        self._snap_gapless_cb.setChecked(self._settings.value("display_snap_gapless", True, type=bool))
+        self._snap_gapless_cb.setToolTip(
+            "When dragging Display Start or Display End handles, magnetically snap to 1 cs after the previous page "
+            "finishes (or 1 cs before the next page starts) for gapless transitions with zero overlap."
+        )
+        self._snap_gapless_cb.toggled.connect(self._on_modes_changed)
+        bar1.addWidget(self._snap_gapless_cb)
 
         self._follow_cb = QCheckBox("Follow Playhead")
         self._follow_cb.setChecked(self._settings.value("display_follow_playhead", True, type=bool))
@@ -577,10 +671,16 @@ class DisplayRemoveView(QWidget):
 
         bar2.addWidget(QLabel("Gap ≥ (cs):"))
         self._gap_spin = QSpinBox()
-        self._gap_spin.setRange(50, 2000)
+        self._gap_spin.setRange(50, 6000)
         self._gap_spin.setSingleStep(50)
-        self._gap_spin.setValue(self._settings.value("display_gap_threshold_cs", DEFAULT_GAP_THRESHOLD_CS, type=int))
+        self._gap_spin.setValue(self._settings.value("display_gap_threshold_v2_cs", DEFAULT_GAP_THRESHOLD_CS, type=int))
         self._gap_spin.setFixedWidth(70)
+        self._gap_spin.setToolTip(
+            "Audio gap threshold (default 1000 cs = 10.0s).\n"
+            "• Gaps < threshold: Optimized Windows displays the next page immediately after the previous page finishes "
+            "(even if it starts with a glyph), leaving no blank background.\n"
+            "• Gaps ≥ threshold: uses the shorter ➣➣➣ Lead-in (or standard 300 cs lead-in when no glyph)."
+        )
         self._gap_spin.valueChanged.connect(self._on_display_prefs_changed)
         bar2.addWidget(self._gap_spin)
 
@@ -597,6 +697,8 @@ class DisplayRemoveView(QWidget):
         self.canvas = _DisplayTimelineCanvas(self)
         self.canvas.page_display_mode = self._page_disp_cb.isChecked()
         self.canvas.page_removal_mode = self._page_rem_cb.isChecked()
+        self.canvas.snap_gapless_mode = self._snap_gapless_cb.isChecked()
+        self.canvas.gap_threshold_cs = self._gap_spin.value()
         self.canvas.playhead_scrubbed.connect(self.playhead_scrubbed.emit)
         self.canvas.selection_changed.connect(self._on_canvas_selection_changed)
         self.canvas.project_mutated.connect(self.project_mutated.emit)
@@ -609,6 +711,14 @@ class DisplayRemoveView(QWidget):
         root.addLayout(bar2)
         root.addWidget(self.canvas, 1)
         root.addWidget(self._hscroll)
+
+    @property
+    def optimized_lead_in_cs(self) -> int:
+        return self._opt_lead_spin.value()
+
+    @property
+    def gap_threshold_cs(self) -> int:
+        return self._gap_spin.value()
 
     def set_auto_reset_display(self, enabled: bool) -> None:
         self._auto_reset_cb.blockSignals(True)
@@ -758,15 +868,19 @@ class DisplayRemoveView(QWidget):
     def _on_modes_changed(self) -> None:
         self.canvas.page_display_mode = self._page_disp_cb.isChecked()
         self.canvas.page_removal_mode = self._page_rem_cb.isChecked()
+        self.canvas.snap_gapless_mode = self._snap_gapless_cb.isChecked()
         self._settings.setValue("display_page_display", self.canvas.page_display_mode)
         self._settings.setValue("display_page_removal", self.canvas.page_removal_mode)
+        self._settings.setValue("display_snap_gapless", self.canvas.snap_gapless_mode)
         self._settings.sync()
 
     def _on_display_prefs_changed(self) -> None:
+        self.canvas.gap_threshold_cs = self._gap_spin.value()
         self._settings.setValue("display_follow_playhead", self._follow_cb.isChecked())
         self._settings.setValue("display_opt_lead_in_cs", self._opt_lead_spin.value())
-        self._settings.setValue("display_gap_threshold_cs", self._gap_spin.value())
+        self._settings.setValue("display_gap_threshold_v2_cs", self._gap_spin.value())
         self._settings.sync()
+        self.canvas.update()
 
     def _on_hscroll(self, value: int) -> None:
         self.canvas.set_scroll_x_cs(float(value))

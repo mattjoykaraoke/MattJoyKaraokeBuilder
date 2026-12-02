@@ -138,11 +138,11 @@ class SongMinimapWidget(QWidget):
                 x1 = self.cs_to_x(page.display_end)
                 bw = max(6.0, x1 - x0)
                 is_sel = (p_idx == self.selected_page)
-                is_opt = self.project.is_optimized_lead_in_page(p_idx)
+                has_lead_in = page.starts_with_marker()
                 if is_sel:
                     fill = QColor(235, 132, 34, 150)
                     border = QColor(255, 210, 120)
-                elif is_opt:
+                elif has_lead_in:
                     fill = QColor(45, 135, 95, 115)
                     border = QColor(90, 200, 145)
                 else:

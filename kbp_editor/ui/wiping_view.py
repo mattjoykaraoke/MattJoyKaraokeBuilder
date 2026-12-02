@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..audio import AudioEngine
-from ..model import KbpProject, Line, Syllable, parse_line_to_syllables
+from ..model import DEFAULT_GAP_THRESHOLD_CS, KbpProject, Line, Syllable, parse_line_to_syllables
 from .common import (
     BORDER_NEAR_RATIO,
     BORDER_OVERFLOW_RATIO,
@@ -2091,9 +2091,10 @@ class LyricsWipingView(QWidget):
         if not self.project or not (0 <= p_idx < len(self.project.pages)):
             return
         page = self.project.pages[p_idx]
+        has_lead_in = page.starts_with_marker()
         is_opt = self.project.is_optimized_lead_in_page(p_idx)
-        bg_c = QColor(34, 58, 48) if is_opt else QColor(34, 40, 52)
-        fg_c = QColor(135, 225, 175) if is_opt else QColor(155, 185, 225)
+        bg_c = QColor(34, 58, 48) if has_lead_in else QColor(34, 40, 52)
+        fg_c = QColor(135, 225, 175) if has_lead_in else QColor(155, 185, 225)
         page_item.setBackground(0, QBrush(bg_c))
         page_item.setForeground(0, QBrush(fg_c))
 
@@ -2104,7 +2105,13 @@ class LyricsWipingView(QWidget):
         )
         tips: List[str] = []
         if is_opt:
-            tips.append("Lead-in page (starts with a lead-in glyph after ≥3.0s instrumental gap)")
+            tips.append(
+                f"Lead-in page (starts with a lead-in glyph after ≥{DEFAULT_GAP_THRESHOLD_CS / 100.0:.1f}s instrumental gap — short intro)"
+            )
+        elif has_lead_in:
+            tips.append(
+                f"Lead-in page (starts with a lead-in glyph — gapless transition for <{DEFAULT_GAP_THRESHOLD_CS / 100.0:.1f}s gap)"
+            )
 
         if over_count > 0 and not page.ignore_border_warnings:
             page_item.setText(0, "")

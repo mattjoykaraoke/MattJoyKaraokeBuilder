@@ -852,6 +852,94 @@ def test_move_line_within_and_across_pages_preserves_timestamps():
     assert [ln.full_text for ln in proj2.pages[0].lines] == ["Solo", "Next"]
 
 
+def test_optimize_windows_gapless_under_10s_and_normal_over_10s():
+    from kbp_editor.model import DEFAULT_GAP_THRESHOLD_CS
+
+    assert DEFAULT_GAP_THRESHOLD_CS == 1000
+    header = KbpHeader.parse(["HEADERV2", "Status    1"])
+
+    # Page 0: starts with glyph (first page -> short 25 cs lead-in), ends syl at 4000 -> display_end 4050
+    p0 = Page(lines=[
+        Line("C", "A", 0, 0, syllables=[Syllable("➣➣➣", 1000, 1135), Syllable("Start", 1136, 1500)]),
+        Line("C", "A", 0, 0, syllables=[Syllable("End", 3500, 4000)]),
+    ])
+    # Page 1: NO glyph, 4.5s gap (4450 - 4000 = 450 cs < 1000 cs).
+    # Standard 300 cs lead-in would start at 4150 (leaving blank 4050..4150).
+    # Gapless pulls all lines back to 4051 (prev_page.display_end + 1).
+    p1 = Page(lines=[
+        Line("C", "A", 0, 0, syllables=[Syllable("Mid1", 4450, 4700)]),
+        Line("C", "A", 0, 0, syllables=[Syllable("Mid2", 4750, 5000)]),
+    ])
+    # Page 2: WITH glyph (••), 5.0s gap (5500 - 5000 = 500 cs < 1000 cs).
+    # Must NOT shrink to 25 cs (5475); must pull gaplessly to p1.display_end + 1 = 5051.
+    p2 = Page(lines=[
+        Line("C", "A", 0, 0, syllables=[Syllable("••", 5500, 5568), Syllable("Cont1", 5569, 5800)]),
+        Line("C", "A", 0, 0, syllables=[Syllable("Cont2", 5850, 6000)]),
+    ])
+    # Page 3: fast back-to-back (< 3s gap: 6200 - 6000 = 200 cs < 1000 cs).
+    # Standard 300 cs lead-in (5900) is earlier than p2.display_end + 1 (6051),
+    # so Row 0 clears p2 Line 0 at 5850 + 1 = 5851? Wait: 5900 > 5851 so 5900!
+    p3 = Page(lines=[
+        Line("C", "A", 0, 0, syllables=[Syllable("Fast", 6200, 6400)]),
+    ])
+    # Page 4: WITH glyph (➣➣➣), >= 10s gap (7600 - 6400 = 1200 cs >= 1000 cs).
+    # Should keep the short 25 cs glyph intro (7575), leaving instrumental screen blank.
+    p4 = Page(lines=[
+        Line("C", "A", 0, 0, syllables=[Syllable("➣➣➣", 7600, 7735), Syllable("Solo", 7736, 8000)]),
+    ])
+    # Page 5: NO glyph, >= 10s gap (9200 - 8000 = 1200 cs >= 1000 cs).
+    # Should keep standard 300 cs lead-in (8900), NOT pull back to 8051.
+    p5 = Page(lines=[
+        Line("C", "A", 0, 0, syllables=[Syllable("Late", 9200, 9500)]),
+    ])
+
+    proj = KbpProject(header=header, pages=[p0, p1, p2, p3, p4, p5])
+
+    # Direct reset_windows() must NOT apply gapless pull
+    proj.reset_windows()
+    assert p1.lines[0].display_start == 4150
+    assert p2.lines[0].display_start == 5200
+
+    # optimize_windows() with default 10s threshold
+    opt_pages = proj.optimize_windows()
+    assert opt_pages == [0, 4]
+
+    # Page 0: 25 cs glyph lead-in
+    assert p0.lines[0].display_start == 975
+    assert p0.lines[1].display_start == 975
+    assert p0.display_end == 4050
+
+    # Page 1 (< 10s, no glyph): gapless start at 4051 on all lines
+    assert p1.lines[0].display_start == 4051
+    assert p1.lines[1].display_start == 4051
+    assert p1.display_end == 5050
+
+    # Page 2 (< 10s, with glyph): NOT shrunk to 25 cs; gapless start at 5051 on all lines
+    assert p2.lines[0].display_start == 5051
+    assert p2.lines[1].display_start == 5051
+    assert p2.display_end == 6050
+
+    # Page 3 (fast back-to-back): keeps standard 300 cs lead-in (5900) since p2 Row 0 clears at 5850
+    assert p3.lines[0].display_start == 5900
+    assert p3.display_end == 6450
+
+    # Page 4 (>= 10s, with glyph): short 25 cs glyph intro
+    assert p4.lines[0].display_start == 7575
+    assert p4.display_end == 8050
+
+    # Page 5 (>= 10s, no glyph): standard 300 cs lead-in (8900), not pulled to 8051
+    assert p5.lines[0].display_start == 8900
+
+    # Helper boundary checks
+    assert proj.gapless_page_start(0) is None
+    assert proj.gapless_page_start(1) == 4051
+    assert proj.gapless_page_start(2) == 5051
+    assert proj.gapless_page_end(0) == 4050
+    assert proj.gapless_page_end(1) == 5050
+    assert proj.gapless_page_end(5) is None
+
+
+
 
 
 

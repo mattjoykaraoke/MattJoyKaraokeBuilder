@@ -5,6 +5,22 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.9] - 2026-12-01
+
+### Added
+- **Snap Gapless Checkbox for Manual Window Dragging (`Display / Remove Window`):**
+  - Added a **Snap Gapless** toggle (enabled by default, persisted across sessions) that magnetically snaps dragged Display Start / Display End handles to 1 cs after the previous page finishes (or 1 cs before the next page starts) with a live dashed **`Gapless`** visual guide for zero-overlap, zero-blank transitions.
+
+### Changed
+- **Gapless `< 10s` Page Transitions in Optimized Windows:**
+  - Raised the default **Optimized Windows** audio gap threshold (`Gap ≥`) from `300 cs` (`3.0 s`) to `1000 cs` (`10.0 s`) and pulled subsequent pages with `< 10 s` gaps (including pages starting with lead-in glyphs) to start immediately after the previous page finishes (`prev_page.display_end + 1`) so there is no blank background between pages, while keeping the shorter glyph lead-in and standard lead-in behavior for `≥ 10 s` instrumental breaks.
+- **Consistent Green Lead-In Highlights for Glyph Pages:**
+  - Preserved green lead-in highlights across **Display / Remove Window** (page header and first-line lead-in bar), **Lyrics Wiping**, and the **Song Minimap** for all pages starting with a lead-in glyph, including `< 10 s` gapless-transition pages.
+
+### Fixed
+- **Prevent `Ctrl+Z` from Erasing Partial Tap Sync Progress:**
+  - Cleared stale pre-sync lyric-edit undo/redo snapshots as soon as tap-sync timings or duet line styles change, and disabled `Ctrl+Z` (with a status bar hint pointing to `Z` / `Backspace` without `Ctrl` for per-syllable undo, since `Ctrl` ends the current phrase) while syncing or when partial sync timestamps exist.
+
 ## [1.1.8] - 2026-11-30
 
 ### Added

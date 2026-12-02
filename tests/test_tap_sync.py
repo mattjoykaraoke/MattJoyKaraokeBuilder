@@ -1359,5 +1359,147 @@ def test_imported_unsynced_kbp_saves_back_to_kbp_until_synced(tmp_path, monkeypa
         app.processEvents()
 
 
+def test_ctrl_z_does_not_erase_partial_tap_sync(tmp_path, monkeypatch):
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication, QDialog
+    from kbp_editor.ui import tap_sync_view as tsv_mod
+    from kbp_editor.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        win._tabs.setCurrentWidget(win.tap_sync_view)
+        tsv = win.tap_sync_view
+        main_wav = _write_test_wav(tmp_path / "ctrl_z_guard.wav", duration_sec=10.0)
+        assert win.audio.load_main(main_wav) is True
+
+        statuses = []
+        tsv.status_message.connect(lambda msg, _ms: statuses.append(msg))
+
+        # 1) Pre-sync lyric edits (two edits, plus undo one to also populate redo stack)
+        class _FakeLyricsDialog:
+            def __init__(self, lyrics_text: str):
+                self.lyrics_text = lyrics_text
+                self.title_text = "Song"
+                self.artist_text = "Artist"
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(
+            tsv_mod,
+            "_LyricsInputDialog",
+            lambda draft, parent=None, settings=None: _FakeLyricsDialog("Hel/lo world\nSec/ond line"),
+        )
+        tsv._open_lyrics_editor()
+        assert tsv.can_undo is True
+        assert win._act_undo.isEnabled() is True
+
+        monkeypatch.setattr(
+            tsv_mod,
+            "_LyricsInputDialog",
+            lambda draft, parent=None, settings=None: _FakeLyricsDialog("Hel/lo world\nSec/ond line!\nThird line"),
+        )
+        tsv._open_lyrics_editor()
+        assert win.undo() is None  # returns None; undoes second edit so redo stack is non-empty
+        assert tsv.can_undo is True
+        assert tsv.can_redo is True
+        assert win._act_undo.isEnabled() is True
+        assert win._act_redo.isEnabled() is True
+
+        # 2) Starting sync disables MainWindow Undo; pressing Ctrl+Z while syncing shows tip and does not undo
+        tsv.draft.latency_enabled = False
+        tsv.start_syncing()
+        assert tsv.is_syncing is True
+        assert win._act_undo.isEnabled() is False
+
+        statuses.clear()
+        ev_ctrl_z = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier, "")
+        QApplication.sendEvent(tsv, ev_ctrl_z)
+        assert ev_ctrl_z.isAccepted() is True
+        assert any("Z (or Backspace)" in s for s in statuses)
+        assert tsv.draft.pages[0].lines[0].full_text == "Hello world"
+
+        # 3) Tap two syllables, then pause -> stale pre-sync undo & redo history are cleared
+        win.audio.set_position_cs(120.0, scrub_audio=False)
+        QApplication.sendEvent(
+            tsv, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ")
+        )
+        win.audio.set_position_cs(180.0, scrub_audio=False)
+        QApplication.sendEvent(
+            tsv, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ")
+        )
+        win.audio.set_position_cs(240.0, scrub_audio=False)
+        tsv.stop_syncing()
+
+        assert tsv.is_syncing is False
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs == 120
+        assert tsv.draft.pages[0].lines[0].syllables[0].end_cs == 180
+        assert tsv.draft.pages[0].lines[0].syllables[1].start_cs == 180
+        assert tsv.draft.pages[0].lines[0].syllables[1].end_cs == 240
+        assert tsv.can_undo is False
+        assert tsv.can_redo is False
+        assert win._act_undo.isEnabled() is False
+        assert win._act_redo.isEnabled() is False
+
+        # 4) Calling win.undo() or pressing Ctrl+Z while paused does NOT erase the partial sync;
+        #    plain Z (without Ctrl) undoes only the last tapped syllable
+        win.undo()
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs == 120
+        assert tsv.draft.pages[0].lines[0].syllables[1].start_cs == 180
+
+        statuses.clear()
+        ev_ctrl_z_paused = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier, "")
+        QApplication.sendEvent(tsv, ev_ctrl_z_paused)
+        assert ev_ctrl_z_paused.isAccepted() is True
+        assert any("Z (or Backspace)" in s for s in statuses)
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs == 120
+        assert tsv.draft.pages[0].lines[0].syllables[1].start_cs == 180
+
+        ev_plain_z = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.NoModifier, "z")
+        QApplication.sendEvent(tsv, ev_plain_z)
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs == 120
+        assert tsv.draft.pages[0].lines[0].syllables[1].start_cs is None
+        assert tsv.draft.pages[0].lines[0].syllables[1].end_cs is None
+
+        # 5) Editing a page while paused preserves partial sync on Undo, and tapping again clears that undo
+        class _FakePageDialog:
+            def __init__(self, page_idx, page, header, focus_line_idx=0, parent=None):
+                self.lyrics_text = "Hel/lo world!\nSec/ond line"
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(tsv_mod, "_PageLyricsEditDialog", _FakePageDialog)
+        tsv._open_page_lyrics_editor(0, 0)
+        assert tsv.draft.pages[0].lines[0].full_text == "Hello world!"
+        assert tsv.can_undo is True
+
+        win.undo()
+        assert tsv.draft.pages[0].lines[0].full_text == "Hello world"
+        assert tsv.draft.pages[0].lines[0].syllables[0].start_cs == 120
+        assert tsv.draft.pages[0].lines[0].syllables[0].end_cs == 180
+
+        # Re-apply page edit, then tap another syllable -> clears page-edit undo so Ctrl+Z cannot erase the tap
+        tsv._open_page_lyrics_editor(0, 0)
+        assert tsv.can_undo is True
+        tsv.start_syncing()
+        win.audio.set_position_cs(300.0, scrub_audio=False)
+        QApplication.sendEvent(
+            tsv, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ")
+        )
+        tsv.stop_syncing()
+        assert tsv.can_undo is False
+        assert win._act_undo.isEnabled() is False
+    finally:
+        win.tap_sync_view.mark_clean()
+        win.close()
+        app.processEvents()
+
+
+
 
 

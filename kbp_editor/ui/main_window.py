@@ -637,7 +637,10 @@ class MainWindow(QMainWindow):
         self.wiping_view.set_auto_reset_display(enabled)
         self.display_view.set_auto_reset_display(enabled)
         if enabled and self.project is not None:
-            self.project.optimize_windows()
+            self.project.optimize_windows(
+                optimized_lead_in_cs=self.display_view.optimized_lead_in_cs,
+                gap_threshold_cs=self.display_view.gap_threshold_cs,
+            )
             self._on_project_mutated("Auto Reset Display (with ➣➣➣ Optimization)")
 
     def _on_scrub_audio_toggled(self, enabled: bool) -> None:
@@ -1458,7 +1461,10 @@ class MainWindow(QMainWindow):
         if self.project.duet_mode and not label.startswith("Reset ") and not label.startswith("Disable Duet"):
             self.project.apply_duet_zone_offsets()
         if self.wiping_view.auto_reset_display_enabled and not label.startswith("Reset ") and not label.startswith("Apply Optimized"):
-            self.project.optimize_windows()
+            self.project.optimize_windows(
+                optimized_lead_in_cs=self.display_view.optimized_lead_in_cs,
+                gap_threshold_cs=self.display_view.gap_threshold_cs,
+            )
         self.history.push(label, self.project)
         self.wiping_view.canvas.invalidate_layout_cache()
         if any(k in label for k in ("Duet", "Style", "Fixed", "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ")):
