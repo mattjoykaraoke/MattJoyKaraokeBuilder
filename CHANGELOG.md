@@ -5,6 +5,14 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.10] - 2026-12-03
+
+### Fixed
+- **Exact Sample-Aligned Waveform Rendering (No Late-Song Drift):**
+  - Fixed progressive rightward waveform drift on 44.1 kHz (and other non-200-divisible sample rate) audio tracks—where flooring `samples_per_bucket` (`44100 / 200 = 220.5 → 220`) shifted waveforms up to `~0.65 s` late by 4:47 and caused 44.1 kHz / 48 kHz main and vocal stems to drift apart—by computing exact integer sample bucket boundaries with `np.maximum.reduceat`, preserving the tail of the song, and guarding scrub PCM decimation to even sample rates.
+- **Waveform End-of-Track Cutoff & Tile Resize Alignment:**
+  - Prevented the final waveform bar from repeating past the end of the audio, used exact floor/ceil bucket slicing in `draw_waveform_layer`, and rebuilt cached waveform tiles when a timeline widens past the cached tile width.
+
 ## [1.1.9] - 2026-12-01
 
 ### Added
