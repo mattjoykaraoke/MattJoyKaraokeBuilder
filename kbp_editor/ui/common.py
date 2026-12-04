@@ -219,15 +219,16 @@ def draw_waveform_layer(
     inv_px = 1.0 / max(1e-6, px_per_cs)
     scale_b = wf.buckets_per_sec / 100.0
 
+    max_cs = n / scale_b
     px_arr = np.arange(0, width, step_px, dtype=np.float64)
     t_start = scroll_left_cs + px_arr * inv_px
     t_end = scroll_left_cs + (px_arr + float(step_px)) * inv_px
-    valid = t_end > 0.0
+    valid = (t_end > 0.0) & (t_start < max_cs)
     if not np.any(valid):
         return
     px_v = px_arr[valid]
-    i0 = np.clip((t_start[valid] * scale_b).astype(np.int64), 0, n - 1)
-    i1 = np.clip((t_end[valid] * scale_b).astype(np.int64) + 1, i0 + 1, n)
+    i0 = np.clip(np.floor(t_start[valid] * scale_b).astype(np.int64), 0, n - 1)
+    i1 = np.clip(np.ceil(t_end[valid] * scale_b).astype(np.int64), i0 + 1, n)
 
     amps = np.maximum.reduceat(peaks, i0)
     amps[-1] = float(peaks[int(i0[-1]) : int(i1[-1])].max())
@@ -284,6 +285,7 @@ class WaveformTileCache:
         key = (height, round(px_per_cs, 5), id(main_wf), id(vocal_wf), self._step_px)
         need_rebuild = (
             self._tile_pm is None
+            or self._tile_pm.width() < width
             or self._tile_key != key
             or (scroll_left_cs - margin_cs) < self._tile_start_cs
             or (scroll_left_cs + span_cs + margin_cs) > (self._tile_start_cs + self._tile_span_cs)

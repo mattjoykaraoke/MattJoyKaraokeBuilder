@@ -101,22 +101,26 @@ class WaveformData:
     @classmethod
     def from_file(cls, path: str | Path, buckets_per_sec: int = 200) -> "WaveformData":
         data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        sr = max(1, int(sr))
+        buckets_per_sec = max(1, int(buckets_per_sec))
         mono_signed = data.mean(axis=1)
         mono = np.abs(mono_signed)
         total_samples = len(mono)
-        duration_sec = total_samples / max(1, sr)
+        duration_sec = total_samples / sr
         duration_cs = int(round(duration_sec * 100))
 
-        num_buckets = max(1, int(duration_sec * buckets_per_sec))
-        samples_per_bucket = max(1, total_samples // num_buckets)
-        trimmed = mono[: num_buckets * samples_per_bucket]
-        peaks = trimmed.reshape(num_buckets, samples_per_bucket).max(axis=1)
-        max_val = float(peaks.max()) if len(peaks) else 1.0
-        if max_val > 1e-6:
-            peaks = peaks / max_val
+        if total_samples == 0:
+            peaks = np.zeros(0, dtype=np.float32)
+        else:
+            num_buckets = max(1, (total_samples * buckets_per_sec + sr - 1) // sr)
+            bucket_starts = (np.arange(num_buckets, dtype=np.int64) * sr) // buckets_per_sec
+            peaks = np.maximum.reduceat(mono, bucket_starts)
+            max_val = float(peaks.max()) if len(peaks) else 1.0
+            if max_val > 1e-6:
+                peaks = peaks / max_val
 
         # Compact mono int16 PCM (~22 kHz) for <5 ms latency audio scrubbing
-        if sr >= 40000:
+        if sr >= 40000 and sr % 2 == 0:
             pcm_f = mono_signed[::2]
             scrub_sr = sr // 2
         else:
