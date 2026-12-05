@@ -306,3 +306,74 @@ def test_wiping_tree_overflow_thresholds_duet_colors_and_ignore_page(tmp_path):
         assert not item_110.text(0).startswith("✕")
     finally:
         view.close()
+
+
+def test_preview_canvas_oversized_progress_bar_renders_on_fixed_row_grid():
+    _app()
+    from kbp_editor.model import KbpHeader, KbpProject, KbpStyle, Line, Page, Syllable
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+    from kbp_editor.ui.preview_widget import PreviewCanvas
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr.margins = (0, 0, 20, 6)
+    hdr.styles["D"] = KbpStyle(
+        index=3,
+        name="PROGRESS BAR",
+        text_color_idx=1,
+        outline_color_idx=0,
+        wipe_color_idx=2,
+        wipe_outline_color_idx=3,
+        font_name="Arial Rounded MT Bold",
+        font_size=73,
+        font_style="B",
+        charset=0,
+        outline_widths=(2, 2, 2, 2),
+        shadow_offset=(0, 0),
+        wiping=0,
+        uppercase="L",
+    )
+    proj = KbpProject(
+        header=hdr,
+        pages=[
+            Page(
+                lines=[
+                    Line(
+                        align="C",
+                        style="e",
+                        display_start=100,
+                        display_end=1000,
+                        syllables=[Syllable(text="intro", start=100, end=900)],
+                    ),
+                    Line(
+                        align="C",
+                        style="D",
+                        display_start=100,
+                        display_end=1000,
+                        syllables=[Syllable(text="____", start=100, end=900)],
+                    ),
+                ]
+            )
+        ],
+    )
+
+    canvas = PreviewCanvas()
+    canvas.resize(960, 540)
+    canvas.set_project(proj)
+    canvas.set_time_cs(500.0)
+
+    w = float(canvas.width())
+    h = float(canvas.height())
+    scale = w / 1920.0
+    unwiped_pm, wiped_pm, _xs, _syl_widths, _overflow = canvas._get_line_render(
+        proj.pages[0].lines[1], 1, 2, w, h, scale, 0.0, 0.0, 1.0
+    )
+
+    for pm in (unwiped_pm, wiped_pm):
+        img = pm.toImage()
+        mid_y = img.height() // 2
+        has_lower_pixels = any(
+            img.pixelColor(x, y).alpha() > 0
+            for y in range(mid_y, img.height())
+            for x in range(0, img.width(), 4)
+        )
+        assert has_lower_pixels is True

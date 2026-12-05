@@ -5,6 +5,12 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.11] - 2026-12-05
+
+### Fixed
+- **16:9 Live Preview Row Grid Alignment (Progress Bars & Oversized Styles):**
+  - Updated `PreviewCanvas` to use the exact fixed KBP / `kbputils` row pitch (`(line_spacing + 19.0) * VIDEO_CDG_SCALE_Y`) instead of clamping `row_pitch` to each line's own font height (`fm.height() * 1.25`), fixing oversized styles such as large-font `____` progress bars being pushed off the bottom of the 1080p preview frame and aligning vertical line spacing across all pages with the rendered `.ass` video output.
+
 ## [1.1.10] - 2026-12-03
 
 ### Fixed

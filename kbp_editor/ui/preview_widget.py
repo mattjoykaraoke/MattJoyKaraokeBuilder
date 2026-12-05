@@ -223,7 +223,7 @@ class PreviewCanvas(QWidget):
 
         # Match KBS / kbputils top-anchored row grid so pages with different line counts
         # never shift vertically into each other during cross-page transitions.
-        row_pitch = max(fm.height() * 1.25, (line_spacing + 19.0) * VIDEO_CDG_SCALE_Y)
+        row_pitch = (line_spacing + 19.0) * VIDEO_CDG_SCALE_Y
         top_y = (margin_t + 12.0 + line.offset_y) * VIDEO_CDG_SCALE_Y
         baseline_y = top_y + row_idx * row_pitch + fm.ascent()
 
