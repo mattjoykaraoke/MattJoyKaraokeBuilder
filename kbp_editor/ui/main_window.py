@@ -868,7 +868,7 @@ class MainWindow(QMainWindow):
         self._tabs.setCurrentWidget(self.wiping_view)
         if proj.pages:
             self._highlight_page_button(0)
-            self._scrub_to(float(proj.pages[0].display_start))
+            self._scrub_to(0.0)
         self._sync_minimap_from_active_tab()
         self._refresh_actions()
 
@@ -1217,7 +1217,7 @@ class MainWindow(QMainWindow):
 
         if proj.pages:
             self._highlight_page_button(0)
-            self._scrub_to(float(proj.pages[0].display_start))
+            self._scrub_to(0.0)
         self._sync_minimap_from_active_tab()
         self._refresh_actions()
         msg = f"Opened {Path(path).name} ({len(proj.pages)} pages)"

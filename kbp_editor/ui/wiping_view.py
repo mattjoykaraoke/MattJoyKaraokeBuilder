@@ -3,9 +3,11 @@ from __future__ import annotations
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QRect, QSettings, Qt, QLineF, QPoint, QRectF, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, QSettings, Qt, QLineF, QPoint, QRectF, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -45,6 +48,7 @@ from .common import (
 RULER_H = 26
 HANDLE_PX = 7
 WORD_DOUBLE_CLICK_MS = 250
+STICKY_HOLD_THRESHOLD_MS = 250
 SNAP_PLAYHEAD_PX = 10.0
 DEFAULT_WIPING_PX_PER_CS = 2.4
 MAX_WIPING_PX_PER_CS = 24.0
@@ -416,6 +420,7 @@ class _WipingTimelineCanvas(QWidget):
     word_adjust_exit_requested = Signal()
     word_nudge_requested = Signal(str, int)  # edge ("left"|"right"), delta_cs
     syllable_timing_changed = Signal()
+    timing_drag_activity = Signal()
 
     def __init__(self, audio: AudioEngine, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -632,6 +637,46 @@ class _WipingTimelineCanvas(QWidget):
             if line and cnt == len(line.syllables):
                 self._drag_orig_lines[(p_i, l_i)] = (line.display_start, line.display_end)
                 self._drag_orig_styles[(p_i, l_i)] = line.style
+        self.timing_drag_activity.emit()
+
+    def _sync_drag_sticky_neighbors(self) -> None:
+        self._drag_sticky_neighbor = None
+        self._drag_sticky_left = None
+        self._drag_sticky_right = None
+        if not self.sticky_borders:
+            return
+        line = self.get_line(self._drag_page_idx, self._drag_line_idx)
+        s_idx = self._drag_syl_idx
+        if not line or not (0 <= s_idx < len(line.syllables)):
+            return
+        syl = line.syllables[s_idx]
+        if self._drag_mode == "move":
+            if s_idx > 0:
+                prev_syl = line.syllables[s_idx - 1]
+                self._drag_orig_prev_end = prev_syl.end
+                if abs(prev_syl.end - syl.start) <= 2:
+                    self._drag_sticky_left = s_idx - 1
+            if s_idx + 1 < len(line.syllables):
+                next_syl = line.syllables[s_idx + 1]
+                self._drag_orig_next_start = next_syl.start
+                if abs(next_syl.start - syl.end) <= 2:
+                    self._drag_sticky_right = s_idx + 1
+        elif self._drag_mode == "left" and s_idx > 0:
+            prev_syl = line.syllables[s_idx - 1]
+            if abs(prev_syl.end - syl.start) <= 2:
+                self._drag_sticky_neighbor = s_idx - 1
+        elif self._drag_mode == "right" and s_idx + 1 < len(line.syllables):
+            next_syl = line.syllables[s_idx + 1]
+            if abs(next_syl.start - syl.end) <= 2:
+                self._drag_sticky_neighbor = s_idx + 1
+
+    def set_sticky_borders(self, enabled: bool) -> None:
+        self.sticky_borders = bool(enabled)
+        if not self.sticky_borders:
+            self._snapped_border_cs = None
+        if self._drag_mode in ("left", "right", "move"):
+            self._sync_drag_sticky_neighbors()
+        self.update()
 
     def get_line(self, page_idx: int, line_idx: int) -> Optional[Line]:
         if not self.project:
@@ -1199,23 +1244,11 @@ class _WipingTimelineCanvas(QWidget):
         if mode == "move":
             self._drag_offset_cs = self.x_to_cs(pos.x()) - syl.start
             if s_idx > 0:
-                prev_syl = line.syllables[s_idx - 1]
-                self._drag_orig_prev_end = prev_syl.end
-                if self.sticky_borders and abs(prev_syl.end - syl.start) <= 2:
-                    self._drag_sticky_left = s_idx - 1
+                self._drag_orig_prev_end = line.syllables[s_idx - 1].end
             if s_idx + 1 < len(line.syllables):
-                next_syl = line.syllables[s_idx + 1]
-                self._drag_orig_next_start = next_syl.start
-                if self.sticky_borders and abs(next_syl.start - syl.end) <= 2:
-                    self._drag_sticky_right = s_idx + 1
-        elif mode == "left" and self.sticky_borders and s_idx > 0:
-            prev_syl = line.syllables[s_idx - 1]
-            if abs(prev_syl.end - syl.start) <= 2:
-                self._drag_sticky_neighbor = s_idx - 1
-        elif mode == "right" and self.sticky_borders and s_idx + 1 < len(line.syllables):
-            next_syl = line.syllables[s_idx + 1]
-            if abs(next_syl.start - syl.end) <= 2:
-                self._drag_sticky_neighbor = s_idx + 1
+                self._drag_orig_next_start = line.syllables[s_idx + 1].start
+        self._sync_drag_sticky_neighbors()
+        self.timing_drag_activity.emit()
         self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
@@ -1713,6 +1746,10 @@ class LyricsWipingView(QWidget):
         self._saved_px_per_cs: float = DEFAULT_WIPING_PX_PER_CS
         self._saved_scroll_x_cs: float = 0.0
         self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._sticky_key_held: bool = False
+        self._sticky_key_origin: bool = True
+        self._sticky_key_press_time: float = 0.0
+        self._sticky_key_acted_while_held: bool = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -1746,8 +1783,12 @@ class LyricsWipingView(QWidget):
 
         # Section 1: Sync & Display
         sec_sync, sync_r1, sync_r2 = _make_section("Sync & Display")
-        self._sticky_cb = QCheckBox("Sticky Borders", ribbon)
+        self._sticky_cb = QCheckBox("Sticky Borders (S)", ribbon)
         self._sticky_cb.setChecked(self._settings.value("wiping_sticky_borders", True, type=bool))
+        self._sticky_cb.setToolTip(
+            "Keep adjacent syllable borders joined while dragging.\n"
+            "Shortcut: tap S to toggle, or hold S to temporarily invert while dragging."
+        )
         self._sticky_cb.toggled.connect(self._on_sticky)
         sync_r1.addWidget(self._sticky_cb)
 
@@ -1913,6 +1954,8 @@ class LyricsWipingView(QWidget):
         self.canvas.word_adjust_exit_requested.connect(self.exit_word_adjust_mode)
         self.canvas.word_nudge_requested.connect(self._nudge_current_word)
         self.canvas.syllable_timing_changed.connect(self._refresh_word_adjust_bar)
+        self.canvas.syllable_timing_changed.connect(self._mark_sticky_key_acted)
+        self.canvas.timing_drag_activity.connect(self._mark_sticky_key_acted)
         self.project_mutated.connect(lambda _lbl: self._refresh_word_adjust_bar())
 
         self._hscroll = QScrollBar(Qt.Orientation.Horizontal, right_box)
@@ -1928,6 +1971,10 @@ class LyricsWipingView(QWidget):
 
         root.addWidget(ribbon)
         root.addWidget(splitter, 1)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     @property
     def auto_reset_display_enabled(self) -> bool:
@@ -1969,6 +2016,9 @@ class LyricsWipingView(QWidget):
                 self.canvas.selected_syl = old_syl
                 self.canvas.set_scroll_x_cs(old_scroll)
                 self._hscroll.setValue(int(old_scroll))
+            else:
+                self.canvas.set_scroll_x_cs(0.0)
+                self._hscroll.setValue(0)
             self._hscroll.blockSignals(False)
         if self._word_adjust_active:
             line = self.canvas.current_line()
@@ -2023,7 +2073,8 @@ class LyricsWipingView(QWidget):
             self._line_tree.blockSignals(False)
             self.canvas.set_line(coord[0], coord[1], center=False)
         else:
-            self.set_selection(0, 0)
+            self.set_selection(0, 0, center=False)
+            self._line_tree.verticalScrollBar().setValue(0)
 
     @staticmethod
     def _format_line_item_text(line: Line) -> str:
@@ -2334,7 +2385,12 @@ class LyricsWipingView(QWidget):
         if item is not None:
             self._line_tree.blockSignals(True)
             self._line_tree.setCurrentItem(item)
-            self._line_tree.scrollToItem(item)
+            if page_idx == 0 and line_idx == 0:
+                self._line_tree.verticalScrollBar().setValue(0)
+            else:
+                if line_idx == 0 and page_idx in self._page_item_by_idx:
+                    self._line_tree.scrollToItem(self._page_item_by_idx[page_idx])
+                self._line_tree.scrollToItem(item)
             self._line_tree.blockSignals(False)
         self.canvas.set_line(page_idx, line_idx, center=center)
         self._sync_style_combo()
@@ -2606,8 +2662,107 @@ class LyricsWipingView(QWidget):
         self._populate_line_menu(menu, p_idx, l_idx)
         menu.exec(self._line_tree.viewport().mapToGlobal(pos))
 
+    def _apply_sticky_state(self, enabled: bool, *, persist: bool) -> None:
+        self._sticky_cb.blockSignals(True)
+        self._sticky_cb.setChecked(bool(enabled))
+        self._sticky_cb.blockSignals(False)
+        self.canvas.set_sticky_borders(bool(enabled))
+        if persist:
+            self._settings.setValue("wiping_sticky_borders", bool(enabled))
+            self._settings.sync()
+
+    def _mark_sticky_key_acted(self) -> None:
+        if self._sticky_key_held:
+            self._sticky_key_acted_while_held = True
+
+    def _cancel_sticky_key_hold(self) -> None:
+        if not self._sticky_key_held:
+            return
+        origin = self._sticky_key_origin
+        self._sticky_key_held = False
+        self._sticky_key_acted_while_held = False
+        self._apply_sticky_state(origin, persist=False)
+
+    @staticmethod
+    def _is_text_input_widget(widget: Optional[QObject]) -> bool:
+        if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+            return True
+        if isinstance(widget, QComboBox) and widget.isEditable():
+            return True
+        return False
+
+    def _handle_sticky_key_press(self, event: QKeyEvent) -> bool:
+        if event.key() != Qt.Key.Key_S:
+            return False
+        mods = event.modifiers()
+        if mods & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.AltModifier
+            | Qt.KeyboardModifier.MetaModifier
+        ):
+            return False
+        if event.isAutoRepeat():
+            if self._sticky_key_held:
+                event.accept()
+                return True
+            return False
+        if self._sticky_key_held:
+            event.accept()
+            return True
+        self._sticky_key_held = True
+        self._sticky_key_origin = self._sticky_cb.isChecked()
+        self._sticky_key_press_time = time.monotonic()
+        self._sticky_key_acted_while_held = self.canvas._drag_mode in (
+            "left",
+            "right",
+            "move",
+            "group_move",
+        )
+        self._apply_sticky_state(not self._sticky_key_origin, persist=False)
+        event.accept()
+        return True
+
+    def _handle_sticky_key_release(self, event: QKeyEvent) -> bool:
+        if event.key() != Qt.Key.Key_S or not self._sticky_key_held:
+            return False
+        if event.isAutoRepeat():
+            event.accept()
+            return True
+        held_ms = (time.monotonic() - self._sticky_key_press_time) * 1000.0
+        was_hold = self._sticky_key_acted_while_held or (held_ms >= STICKY_HOLD_THRESHOLD_MS)
+        origin = self._sticky_key_origin
+        self._sticky_key_held = False
+        self._sticky_key_acted_while_held = False
+        if was_hold:
+            self._apply_sticky_state(origin, persist=False)
+        else:
+            self._apply_sticky_state(not origin, persist=True)
+        event.accept()
+        return True
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.WindowDeactivate:
+            if self._sticky_key_held and watched is self.window():
+                self._cancel_sticky_key_hold()
+            return False
+        if etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and isinstance(event, QKeyEvent):
+            if event.key() == Qt.Key.Key_S and isinstance(watched, QWidget) and self.isVisible():
+                if watched.window() is self.window():
+                    if QApplication.activeModalWidget() is None and QApplication.activePopupWidget() is None:
+                        if etype == QEvent.Type.KeyPress:
+                            if self._is_text_input_widget(watched) or self._is_text_input_widget(
+                                QApplication.focusWidget()
+                            ):
+                                return False
+                            return self._handle_sticky_key_press(event)
+                        return self._handle_sticky_key_release(event)
+        return super().eventFilter(watched, event)
+
     def _on_sticky(self, checked: bool) -> None:
-        self.canvas.sticky_borders = checked
+        self._sticky_key_held = False
+        self._sticky_key_acted_while_held = False
+        self.canvas.set_sticky_borders(checked)
         self._settings.setValue("wiping_sticky_borders", bool(checked))
         self._settings.sync()
 
@@ -3185,6 +3340,7 @@ class LyricsWipingView(QWidget):
             return
         p_idx, l_idx, s_idx, line, syl = cur
         if line.nudge_syllable_border(s_idx, edge, delta_cs, sticky=self.canvas.sticky_borders):
+            self._mark_sticky_key_acted()
             self.canvas.update()
             self._refresh_word_adjust_bar()
             edge_lbl = "Start" if edge == "left" else "End"
@@ -3194,7 +3350,20 @@ class LyricsWipingView(QWidget):
             )
             self.canvas.setFocus()
 
+    def hideEvent(self, event) -> None:
+        self._cancel_sticky_key_hold()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._cancel_sticky_key_hold()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        super().closeEvent(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._handle_sticky_key_press(event):
+            return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.toggle_word_adjust_mode()
             event.accept()
@@ -3204,3 +3373,8 @@ class LyricsWipingView(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if self._handle_sticky_key_release(event):
+            return
+        super().keyReleaseEvent(event)

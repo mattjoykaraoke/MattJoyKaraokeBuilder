@@ -746,6 +746,12 @@ class DisplayRemoveView(QWidget):
                 self.canvas.scroll_y_px = old_sy
                 self.canvas.set_scroll_x_cs(old_sx)
                 self._hscroll.setValue(int(old_sx))
+            else:
+                self.canvas.selected_page = 0
+                self.canvas.selected_line = 0
+                self.canvas.scroll_y_px = 0
+                self.canvas.set_scroll_x_cs(0.0)
+                self._hscroll.setValue(0)
             self._hscroll.blockSignals(False)
         self._sync_fixed_checkbox()
         self._sync_duet_controls()
