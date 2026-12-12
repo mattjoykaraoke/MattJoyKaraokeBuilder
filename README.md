@@ -2,7 +2,7 @@
 
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
-> **Status:** `v1.1.11` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
+> **Status:** `v1.2.0` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 
 ---
 
@@ -111,7 +111,7 @@ Manage all explicitly saved `.kbp` projects and Tap Sync drafts separately from 
   - **Freeze / Unfreeze Protection** for synced `.kbp` files, direct unsynced `LYRICSV2` `.kbp` saving, and `.kbp` style template extraction.
 - **Lyrics Wiping (`Lyrics Wiping` Tab):**
   - Instant low-latency `1.0x` PCM audio engine + `50% / 75%` slow-down speeds, dual-layer Main + Vocal Stem waveform, and optional **Scrub Audio**.
-  - **Word Adjust Mode (`Enter`)**, sticky/non-sticky border dragging, split/join syllables, **Move Line Up / Down (`Alt+Up` / `Alt+Down`)**, Fixed Text (no-wipe) support, universal lead-in glyph detection, and unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+  - **Word Adjust Mode (`Enter`)**, sticky/non-sticky border dragging (tap or hold `S` as a deadman's switch), split/join syllables, one-click blank spacer lines (`+ Blank`), **Move Line Up / Down (`Alt+Up` / `Alt+Down`)**, Fixed Text (no-wipe) support, universal lead-in glyph detection, and unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
 - **Display / Remove Window (`Display / Remove Window` Tab):**
   - Visual page/line display and removal timeline, one-click **Optimized Windows**, **Split-Screen Duet Zones**, and **Floating 16:9 Live Preview (`F9`)**.
 - **Finishing (`Finishing` Tab):**

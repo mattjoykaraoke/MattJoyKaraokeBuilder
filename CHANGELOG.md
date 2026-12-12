@@ -5,6 +5,24 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-12
+
+### Added
+- **One-Click Blank Spacer Line Before Current Line (`Lyrics Wiping`):**
+  - Added a **`+ Blank`** button in the **Lines** ribbon section and **`Add Blank Line Before`** in the line right-click menu (both sidebar navigator and timeline line header) to insert a blank `0/0` spacer line immediately before the selected line.
+  - Preserved the horizontal timeline scroll position when selecting `(blank spacer)` rows in the sidebar navigator instead of jumping to `0:00`.
+- **Spring-Loaded `S` Shortcut for Sticky Borders (`Lyrics Wiping`):**
+  - Added an `S` keyboard shortcut for **`Sticky Borders (S)`** supporting both **quick tap** (`< 250 ms` with no drag/nudge, toggling and saving the default) and **hold** (deadman's switch that temporarily inverts Sticky Borders while held and reverts on release whenever held `≥ 250 ms` or whenever a syllable drag or Word Adjust Mode border nudge occurs).
+  - Supports live mid-drag neighbor attach/detach and ignores `Ctrl+S` / `Alt+S` / `Meta+S`, text-input widgets, open dialogs/menus, and window focus loss.
+
+### Changed
+- **Exact `0 cs` Abutment for Appended Lead-In Glyphs:**
+  - Updated `Line.prepend_glyph` so appended lead-in glyphs (`➣➣➣` 135 cs, `••` 68 cs) end at `word.start` (`0 cs` gap) instead of leaving a `1 cs` gap (`word.start - 1`).
+
+### Fixed
+- **Open Synced `.kbp` Projects at Start of Track (`00:00.00`):**
+  - Reset horizontal scroll to `0` (`00:00.00`) and playhead to `0.0` (with `Page 1` visible at the top of the sidebar tree) when opening a synced `.kbp` file or building from Tap Sync, instead of centering on the midpoint of line 1 before initial window layout completed, while keeping `preserve_view=True` intact on edits and Undo/Redo.
+
 ## [1.1.11] - 2026-12-05
 
 ### Fixed
