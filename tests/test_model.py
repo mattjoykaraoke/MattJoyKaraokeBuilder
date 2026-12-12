@@ -309,18 +309,18 @@ def test_prepend_glyphs_matches_mjkcs():
     g1 = line.syllables[1]
     assert g1.text == "➣➣➣"
     assert g1.is_glyph is True
-    assert g1.end == 1135
-    assert g1.start == 1000  # 1135 - 135
+    assert g1.end == 1136
+    assert g1.start == 1001  # 1136 - 135
 
-    # Now prepend •• (68 cs) before syllable 0 (start 1000) -> 931..999, pulls display_start if needed
+    # Now prepend •• (68 cs) before syllable 0 (start 1000) -> 932..1000, pulls display_start if needed
     line.display_start = 980
     assert line.prepend_glyph(0, "••", 68)
     g2 = line.syllables[0]
     assert g2.text == "••"
     assert g2.is_glyph is True
-    assert g2.end == 999
-    assert g2.start == 931
-    assert line.display_start == 931
+    assert g2.end == 1000
+    assert g2.start == 932
+    assert line.display_start == 932
 
 
 def test_edited_appended_glyph_preserves_optimized_windows():

@@ -687,12 +687,12 @@ class Line:
     def prepend_glyph(self, syl_idx: int, glyph_str: str, duration_cs: int) -> bool:
         """
         Insert a lead-in glyph syllable (e.g. '➣➣➣' = 135 cs, '••' = 68 cs) immediately
-        before `syl_idx`, matching Matt Joy Karaoke Creation Suite's exact timing rules.
+        before `syl_idx`, abutting the syllable exactly (0 cs gap).
         """
         if not (0 <= syl_idx < len(self.syllables)) or not glyph_str:
             return False
         word = self.syllables[syl_idx]
-        glyph_end = max(0, word.start - 1)
+        glyph_end = max(0, word.start)
         glyph_start = max(0, glyph_end - max(1, int(duration_cs)))
         glyph_syl = Syllable(
             text=glyph_str,
