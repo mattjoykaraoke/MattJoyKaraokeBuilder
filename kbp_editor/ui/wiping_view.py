@@ -668,7 +668,7 @@ class _WipingTimelineCanvas(QWidget):
             if not any(p == page_idx and l == line_idx for p, l, _ in self.selected_syls):
                 self.selected_syls = {(page_idx, line_idx, self.selected_syl)}
                 self._anchor_syl = (page_idx, line_idx, self.selected_syl)
-            if center:
+            if center and not line.is_spacer:
                 mid = (line.first_syl_start + line.last_syl_end) * 0.5
                 self.center_on_cs(mid)
                 return
@@ -1797,11 +1797,27 @@ class LyricsWipingView(QWidget):
         # Section 3: Lines
         sec_lines, l_r1, l_r2 = _make_section("Lines")
         _add_btn(l_r1, "Add…", "Add a new line to the current page", self._add_line)
+        self._add_blank_btn = _add_btn(
+            l_r1,
+            "+ Blank",
+            "Insert a blank spacer line immediately before the current line",
+            self._add_blank_line_before,
+        )
         _add_btn(l_r1, "Split", "Split current line into two lines at the selected syllable", self._split_line)
         _add_btn(l_r1, "Join", "Join current line with the next line", self._join_line)
         _add_btn(l_r1, "Delete", "Delete the selected line", self._delete_line)
-        _add_btn(l_r1, "↑", "Move selected line up one slot (Alt+Up) — crosses to previous page at top", lambda: self._move_selected_line(-1))
-        _add_btn(l_r1, "↓", "Move selected line down one slot (Alt+Down) — crosses to next page at bottom", lambda: self._move_selected_line(1))
+        _add_btn(
+            l_r1,
+            "↑",
+            "Move selected line up one slot (Alt+Up) — crosses to previous page at top",
+            lambda: self._move_selected_line(-1),
+        ).setFixedWidth(28)
+        _add_btn(
+            l_r1,
+            "↓",
+            "Move selected line down one slot (Alt+Down) — crosses to next page at bottom",
+            lambda: self._move_selected_line(1),
+        ).setFixedWidth(28)
         _add_btn(l_r2, "Select", "Highlight all syllables in the current line to slide it (or drag into [B])", self._select_current_line)
         _add_btn(l_r2, "Duplicate", "Duplicate selected line right below it (keeps the same style)", self._duplicate_selected_line)
         self._style_combo = QComboBox(ribbon)
@@ -2438,6 +2454,7 @@ class LyricsWipingView(QWidget):
         menu.addSeparator()
         for label, fn in [
             ("Add Line…", self._add_line),
+            ("Add Blank Line Before", self._add_blank_line_before),
             ("Duplicate Line", self._duplicate_selected_line),
             ("Join with Next Line", self._join_line),
             ("Split Page Here", self._split_page),
@@ -2801,6 +2818,21 @@ class LyricsWipingView(QWidget):
         self.canvas.select_whole_page(new_p_idx, center=False)
         self.project_mutated.emit(f"Duplicate Page {p_idx + 1} (in place)")
 
+    def _insert_blank_line_at(self, p_idx: int, insert_idx: int) -> None:
+        if not self.project or not self.project.pages:
+            return
+        if self.project.add_blank_line(p_idx, insert_idx):
+            self.canvas.select_single(p_idx, insert_idx, 0)
+            self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=insert_idx)
+            self._sync_style_combo()
+            self.canvas.update()
+            self.project_mutated.emit(f"Add Blank Spacer Line (P{p_idx + 1} L{insert_idx + 1})")
+
+    def _add_blank_line_before(self) -> None:
+        if not self.project or not self.project.pages:
+            return
+        self._insert_blank_line_at(self.canvas.page_idx, self.canvas.line_idx)
+
     def _add_line(self) -> None:
         if not self.project or not self.project.pages:
             return
@@ -2811,10 +2843,7 @@ class LyricsWipingView(QWidget):
         insert_idx = l_idx if dlg.insert_before else l_idx + 1
 
         if dlg.is_blank_spacer:
-            if self.project.add_blank_line(p_idx, insert_idx):
-                self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=insert_idx)
-                self.canvas.update()
-                self.project_mutated.emit(f"Add Blank Spacer Line (P{p_idx + 1} L{insert_idx + 1})")
+            self._insert_blank_line_at(p_idx, insert_idx)
             return
 
         syls = dlg.syllables
