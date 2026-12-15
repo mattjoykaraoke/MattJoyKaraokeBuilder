@@ -28,21 +28,50 @@ DEFAULT_KBP_COMMENTS: Tuple[str, ...] = (
 )
 
 
+_MID_SYLLABLE_UNDERSCORE_RE = re.compile(r"(?<=[^\s_])_(?=[^\s_])")
+_INTERNAL_SYLLABLE_SPACE_RE = re.compile(r"(?<=[^\s_]) +(?=[^\s_])")
+
+
+def normalize_syllable_underscores(text: str) -> str:
+    """
+    Convert single mid-syllable KBS underscore joiners (e.g. 'llo_there', 'go_em ',
+    '(Me_tirar_da_solidão)') into spaces while preserving decorative runs like '____'
+    and 'f___ing'.
+    """
+    if "_" not in text:
+        return text
+    return _MID_SYLLABLE_UNDERSCORE_RE.sub(" ", text)
+
+
+def encode_syllable_underscores(text: str) -> str:
+    """
+    Convert internal spaces inside a syllable back into KBS underscore joiners
+    (e.g. 'llo there' -> 'llo_there', 'go em ' -> 'go_em ') while keeping trailing
+    word-separator spaces intact.
+    """
+    if " " not in text:
+        return text
+    return _INTERNAL_SYLLABLE_SPACE_RE.sub("_", text)
+
+
 def parse_line_to_syllables(raw_line: str) -> List[str]:
     """
     Parse a single KBS / Local Lyric Splitter line into KBP syllable strings.
     - Spaces separate words (trailing space attached to the last syllable of each word except the final word).
     - '/' splits a word into explicit syllables (e.g. 'ev/ery/thing' -> ['ev', 'ery', 'thing'],
       '➣➣➣/The snow' -> ['➣➣➣', 'The ', 'snow']).
+    - Single mid-syllable '_' joins adjacent words/syllables into a single tap/wipe chunk
+      (e.g. 'he/llo_there' -> ['he', 'llo there']).
     """
     words = [w for w in raw_line.strip().split(" ") if w]
     out: List[str] = []
     for w_idx, word in enumerate(words):
         parts = [p for p in word.split("/") if p]
         for p_idx, part in enumerate(parts):
+            clean_part = normalize_syllable_underscores(part)
             is_last_of_word = p_idx == len(parts) - 1
             is_last_word = w_idx == len(words) - 1
-            out.append(part + (" " if (is_last_of_word and not is_last_word) else ""))
+            out.append(clean_part + (" " if (is_last_of_word and not is_last_word) else ""))
     return out
 
 
@@ -871,6 +900,7 @@ class KbpProject:
     trailing_blank_lines: int = 0
     duet_mode: bool = False
     load_issues: List[KbpIssue] = field(default_factory=list)
+    normalized_underscore_count: int = 0
 
     @property
     def header_lines(self) -> List[str]:
@@ -991,9 +1021,22 @@ class KbpProject:
             duet_mode=detected_duet,
             load_issues=issues,
         )
+        proj.normalized_underscore_count = proj.normalize_mid_syllable_underscores()
         if auto_repair:
             proj.validate_and_repair()
         return proj
+
+    def normalize_mid_syllable_underscores(self) -> int:
+        """Replace mid-syllable KBS underscore joiners with spaces across all syllables."""
+        cleaned = 0
+        for page in self.pages:
+            for line in page.lines:
+                for syl in line.syllables:
+                    new_txt = normalize_syllable_underscores(syl.text)
+                    if new_txt != syl.text:
+                        syl.text = new_txt
+                        cleaned += 1
+        return cleaned
 
     def validate_and_repair(self) -> List[KbpIssue]:
         """

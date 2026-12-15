@@ -1500,6 +1500,78 @@ def test_ctrl_z_does_not_erase_partial_tap_sync(tmp_path, monkeypatch):
         app.processEvents()
 
 
+def test_underscore_joiner_parse_roundtrip_and_build(tmp_path):
+    assert parse_line_to_syllables("he/llo_there") == ["he", "llo there"]
+    assert parse_line_to_syllables("Pa/ro lo/go_em teu ol/har") == [
+        "Pa", "ro ", "lo", "go em ", "teu ", "ol", "har"
+    ]
+    assert parse_line_to_syllables("Me_a/bri/gar em seu ca/lor") == [
+        "Me a", "bri", "gar ", "em ", "seu ", "ca", "lor"
+    ]
+    assert parse_line_to_syllables("(Me_tirar_da solidão)") == ["(Me tirar da ", "solidão)"]
+    assert parse_line_to_syllables("(Me_tirar_da_solidão)") == ["(Me tirar da solidão)"]
+    # Decorative/progress-bar underscores and censored runs remain untouched
+    assert parse_line_to_syllables("____") == ["____"]
+    assert parse_line_to_syllables("f___ing") == ["f___ing"]
+
+    raw = (
+        "he/llo_there\n"
+        "Pa/ro lo/go_em teu ol/har\n"
+        "(Me_tirar_da_solidão)\n"
+    )
+    draft = TapSyncDraft.from_lyrics_text(raw)
+    assert [s.text for s in draft.pages[0].lines[0].syllables] == ["he", "llo there"]
+    assert draft.pages[0].lines[0].full_text == "hello there"
+    assert [s.text for s in draft.pages[0].lines[1].syllables] == [
+        "Pa", "ro ", "lo", "go em ", "teu ", "ol", "har"
+    ]
+    assert [s.text for s in draft.pages[0].lines[2].syllables] == ["(Me tirar da solidão)"]
+
+    # Round-trip back to slash/underscore guide syntax for Obtain/Enter Lyrics & Edit Page Lyrics
+    assert draft.to_lyrics_text() == (
+        "he/llo_there\n"
+        "Pa/ro lo/go_em teu ol/har\n"
+        "(Me_tirar_da_solidão)"
+    )
+
+    # Unsynced .kbp keeps underscore guides in LYRICSV2
+    unsynced_kbp = tmp_path / "unsynced_guides.kbp"
+    draft.save_unsynced_kbp(unsynced_kbp)
+    unsynced_txt = unsynced_kbp.read_text(encoding="utf-8")
+    assert "he/llo_there" in unsynced_txt
+    assert "lo/go_em " in unsynced_txt
+
+    # Add timing and verify replace_page_from_text preserves timings on lines with underscores
+    draft.pages[0].lines[0].syllables[0].start_cs = 100
+    draft.pages[0].lines[0].syllables[0].end_cs = 140
+    draft.pages[0].lines[0].syllables[1].start_cs = 140
+    draft.pages[0].lines[0].syllables[1].end_cs = 220
+    draft.replace_page_from_text(
+        0,
+        "he/llo_there\nPa/ro lo/go_em teu ol/har\n(Me_tirar_da_solidão)\n",
+    )
+    assert draft.pages[0].lines[0].syllables[0].start_cs == 100
+    assert draft.pages[0].lines[0].syllables[1].end_cs == 220
+
+    # Build synced KbpProject -> mid-syllable underscores are NOT present in PAGEV2
+    proj = draft.build_kbp_project()
+    assert proj.pages[0].lines[0].syllables[1].text == "llo there"
+    assert proj.pages[0].lines[1].syllables[3].text == "go em "
+    assert proj.pages[0].lines[2].syllables[0].text == "(Me tirar da solidão)"
+    built_bytes = proj.to_bytes().decode("utf-8")
+    assert "llo_there" not in built_bytes
+    assert "go_em" not in built_bytes
+    assert "Me_tirar" not in built_bytes
+
+    # Legacy .mjkp draft containing mid-syllable underscores is cleaned on load
+    legacy_dict = draft.to_dict()
+    legacy_dict["pages"][0]["lines"][0]["syllables"][1]["text"] = "llo_there"
+    reloaded = TapSyncDraft.from_dict(legacy_dict)
+    assert reloaded.pages[0].lines[0].syllables[1].text == "llo there"
+    assert reloaded.pages[0].lines[0].slash_text == "he/llo_there"
+
+
+
 
 
 

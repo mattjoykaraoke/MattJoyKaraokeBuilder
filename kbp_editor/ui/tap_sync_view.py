@@ -168,7 +168,8 @@ class _LyricsInputDialog(QDialog):
         hint = QLabel(
             "Enter an <b>Artist</b> and <b>Title</b> to fetch, clean, and split lyrics with "
             "<b>Local Lyric Splitter</b>, or paste/edit lyrics below using <b>/</b> for syllable splits "
-            "(e.g. <code>ev/ery/thing</code>, <code>➣➣➣/The snow</code>) and <b>blank lines</b> for page breaks:"
+            "(e.g. <code>ev/ery/thing</code>, <code>➣➣➣/The snow</code>), <b>_</b> to join adjacent words/syllables "
+            "into one tap (e.g. <code>he/llo_there</code>), and <b>blank lines</b> for page breaks:"
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -385,8 +386,8 @@ class _PageLyricsEditDialog(QDialog):
 
         layout = QVBoxLayout(self)
         hint = QLabel(
-            f"Edit lyrics for <b>Page {page_idx + 1}</b> using <b>/</b> for syllable splits "
-            "(insert a <b>blank line</b> to split into multiple pages):"
+            f"Edit lyrics for <b>Page {page_idx + 1}</b> using <b>/</b> for syllable splits and "
+            "<b>_</b> to join words/syllables into one tap (insert a <b>blank line</b> to split into multiple pages):"
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)

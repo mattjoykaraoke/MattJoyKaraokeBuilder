@@ -19,7 +19,9 @@ from .model import (
     Page,
     SEPARATOR,
     Syllable,
+    encode_syllable_underscores,
     extract_kbp_header_lines,
+    normalize_syllable_underscores,
     parse_line_to_syllables,
     read_kbp_text,
 )
@@ -170,7 +172,7 @@ class TapSyllable:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TapSyllable":
         return cls(
-            text=str(data.get("text", "")),
+            text=normalize_syllable_underscores(str(data.get("text", ""))),
             start_cs=int(data["start_cs"]) if data.get("start_cs") is not None else None,
             end_cs=int(data["end_cs"]) if data.get("end_cs") is not None else None,
         )
@@ -188,10 +190,10 @@ class TapLine:
 
     @property
     def slash_text(self) -> str:
-        """Reconstruct KBS slash-delimited text for editing."""
+        """Reconstruct KBS slash/underscore-delimited text for editing."""
         out: List[str] = []
         for i, s in enumerate(self.syllables):
-            out.append(s.text)
+            out.append(encode_syllable_underscores(s.text))
             if i + 1 < len(self.syllables) and not s.text.endswith(" "):
                 out.append("/")
         return "".join(out)
@@ -789,7 +791,13 @@ class TapSyncDraft:
                         end = t_line.syllables[i + 1].start_cs
                     else:
                         end = start + max(10, default_tail_cs)
-                    syls.append(Syllable(text=ts.text, start=max(0, start), end=max(start + 1, end)))
+                    syls.append(
+                        Syllable(
+                            text=normalize_syllable_underscores(ts.text),
+                            start=max(0, start),
+                            end=max(start + 1, end),
+                        )
+                    )
                     cursor_cs = end
 
                 built_lines.append(

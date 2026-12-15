@@ -189,3 +189,42 @@ def test_finishing_view_convert_invokes_save_callback_first(tmp_path: Path):
         assert view._last_ass_path == expected_ass
     finally:
         view.close()
+
+
+def test_ass_export_strips_mid_syllable_underscores_and_preserves_progress_bars(tmp_path: Path):
+    kbp_path = tmp_path / "dirty_underscores.kbp"
+    kbp_path.write_bytes(
+        "\r\n".join([
+            *DEFAULT_KBP_HEADER_LINES,
+            "-----------------------------",
+            "PAGEV2",
+            "C/A/100/500/0/0/0",
+            "go_em /        120/180/0",
+            "(Me_tirar_da_solidão)/ 180/320/0",
+            "",
+            "C/A/100/500/0/0/0",
+            "____/          100/500/0",
+            "",
+            "-----------------------------",
+            "",
+        ]).encode("utf-8")
+    )
+
+    out_ass_file = tmp_path / "from_file.ass"
+    convert_kbp_file_to_ass(kbp_path, out_ass_file)
+    file_text = out_ass_file.read_text(encoding="utf_8_sig")
+    assert "go em " in file_text
+    assert "(Me tirar da solidão)" in file_text
+    assert "____" in file_text
+    assert "go_em" not in file_text
+    assert "Me_tirar" not in file_text
+
+    # Also guard convert_project_to_ass even if an uncleaned Syllable was constructed in memory
+    proj = _make_valid_kbp_project()
+    proj.pages[0].lines[0].syllables[0].text = "he_llo "
+    out_ass_proj = tmp_path / "from_proj.ass"
+    convert_project_to_ass(proj, out_ass_proj)
+    proj_text = out_ass_proj.read_text(encoding="utf_8_sig")
+    assert "he llo " in proj_text
+    assert "he_llo" not in proj_text
+

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from .model import KbpProject, read_kbp_text, suggest_project_filename
+from .model import KbpProject, normalize_syllable_underscores, read_kbp_text, suggest_project_filename
 
 OVERFLOW_NO_WRAP = "no_wrap"
 OVERFLOW_EVEN_SPLIT = "even_split"
@@ -111,6 +111,12 @@ def project_to_kbpfile(project: KbpProject):
 
 def _write_ass_document(kbp_file, output_path: str | Path, options: AssExportOptions) -> Path:
     kbputils = _import_kbputils()
+    for page in getattr(kbp_file, "pages", ()):
+        for line in getattr(page, "lines", ()):
+            for idx, syl in enumerate(line.syllables):
+                cleaned = normalize_syllable_underscores(syl.syllable)
+                if cleaned != syl.syllable:
+                    line.syllables[idx] = syl._replace(syllable=cleaned)
     overflow_val = _resolve_overflow(kbputils, options.overflow)
     converter = kbputils.AssConverter(
         kbp_file,

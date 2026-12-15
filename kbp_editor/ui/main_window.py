@@ -1158,12 +1158,13 @@ class MainWindow(QMainWindow):
             self.tap_sync_view.stop_syncing()
 
         flushed_gaps = proj.flush_one_cs_gaps()
+        cleaned_underscores = proj.normalized_underscore_count
 
         self.project = proj
         self.history.reset(proj, label=f"Open {Path(path).name}")
 
         bak_path: Optional[Path] = None
-        if proj.load_issues or flushed_gaps > 0:
+        if proj.load_issues or flushed_gaps > 0 or cleaned_underscores > 0:
             try:
                 bak_path = KbpProject.create_backup(Path(path))
             except Exception:
@@ -1221,14 +1222,22 @@ class MainWindow(QMainWindow):
         self._sync_minimap_from_active_tab()
         self._refresh_actions()
         msg = f"Opened {Path(path).name} ({len(proj.pages)} pages)"
+        bak_info = f", backup: {bak_path.name}" if bak_path is not None else ""
         if flushed_gaps > 0:
-            bak_info = f", backup: {bak_path.name}" if bak_path is not None else ""
             msg += f" — flushed {flushed_gaps} × 1 cs gap{'s' if flushed_gaps != 1 else ''}{bak_info}"
+        if cleaned_underscores > 0:
+            u_bak = bak_info if flushed_gaps == 0 else ""
+            msg += (
+                f" — cleaned {cleaned_underscores} mid-syllable underscore"
+                f"{'s' if cleaned_underscores != 1 else ''}{u_bak}"
+            )
         if vocal_loaded and loaded_vocal_path:
             msg += f" — vocal stem: {Path(loaded_vocal_path).name}"
         if not audio_loaded:
             msg += " — main audio missing/unreadable (click 'Load Main Audio…')"
-        self.statusBar().showMessage(msg, 7000 if (flushed_gaps > 0 or not audio_loaded) else 4000)
+        self.statusBar().showMessage(
+            msg, 7000 if (flushed_gaps > 0 or cleaned_underscores > 0 or not audio_loaded) else 4000
+        )
 
         if proj.load_issues:
             self._show_repair_warning(Path(path), proj.load_issues, bak_path)

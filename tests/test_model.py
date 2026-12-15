@@ -939,6 +939,66 @@ def test_optimize_windows_gapless_under_10s_and_normal_over_10s():
     assert proj.gapless_page_end(5) is None
 
 
+def test_kbp_load_cleans_mid_syllable_underscores_but_preserves_progress_bars(tmp_path):
+    kbp_path = tmp_path / "synced_underscores.kbp"
+    kbp_path.write_bytes(
+        "\r\n".join([
+            "-----------------------------",
+            "KARAOKE BUILDER STUDIO",
+            "HEADERV2",
+            "'Palette Colours (0-15)",
+            "  055,FFF,000,E70,940",
+            "  Style00,Default,1,2,3,4",
+            "    Arial,12,B,0",
+            "    2,2,2,2,0,0,0,L",
+            "  StyleEnd",
+            "Status    1",
+            "Title     Underscore Song",
+            "Artist    Test Band",
+            "-----------------------------",
+            "PAGEV2",
+            "C/A/100/500/0/0/0",
+            "lo/            120/150/0",
+            "go_em /        150/190/0",
+            "Que_eu /       190/240/0",
+            "(Me_tirar_da_solidão)/ 240/350/0",
+            "",
+            "C/D/100/500/0/0/0",
+            "____/          100/500/0",
+            "",
+            "-----------------------------",
+            "",
+        ]).encode("utf-8")
+    )
+
+    proj = KbpProject.load(kbp_path)
+    assert proj.normalized_underscore_count == 3
+    assert proj.load_issues == []
+
+    line0 = proj.pages[0].lines[0]
+    assert [s.text for s in line0.syllables] == [
+        "lo",
+        "go em ",
+        "Que eu ",
+        "(Me tirar da solidão)",
+    ]
+    assert line0.full_text == "logo em Que eu (Me tirar da solidão)"
+    # Progress bar underscores are preserved verbatim
+    assert proj.pages[0].lines[1].syllables[0].text == "____"
+
+    saved_path = tmp_path / "cleaned.kbp"
+    proj.save(saved_path)
+    saved_text = saved_path.read_text(encoding="utf-8")
+    assert "go em /" in saved_text
+    assert "Que eu /" in saved_text
+    assert "(Me tirar da solidão)/" in saved_text
+    assert "____/" in saved_text
+    assert "go_em" not in saved_text
+    assert "Que_eu" not in saved_text
+    assert "Me_tirar" not in saved_text
+
+
+
 
 
 

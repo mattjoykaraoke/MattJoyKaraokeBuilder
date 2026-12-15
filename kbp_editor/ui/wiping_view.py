@@ -32,7 +32,14 @@ from PySide6.QtWidgets import (
 )
 
 from ..audio import AudioEngine
-from ..model import DEFAULT_GAP_THRESHOLD_CS, KbpProject, Line, Syllable, parse_line_to_syllables
+from ..model import (
+    DEFAULT_GAP_THRESHOLD_CS,
+    KbpProject,
+    Line,
+    Syllable,
+    normalize_syllable_underscores,
+    parse_line_to_syllables,
+)
 from .common import (
     BORDER_NEAR_RATIO,
     BORDER_OVERFLOW_RATIO,
@@ -64,7 +71,10 @@ class AddWordDialog(QDialog):
         self._playhead_cs = int(round(playhead_cs))
 
         layout = QVBoxLayout(self)
-        hint = QLabel("Enter words (use <b>/</b> to split into syllables, e.g. <code>to/mor/row night</code>):")
+        hint = QLabel(
+            "Enter words (use <b>/</b> to split syllables and <b>_</b> to join words into one chunk, "
+            "e.g. <code>to/mor/row night</code> or <code>he/llo_there</code>):"
+        )
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -138,7 +148,7 @@ class EditSyllableDialog(QDialog):
 
     @property
     def new_text(self) -> str:
-        base = self._text_edit.text().rstrip(" ")
+        base = normalize_syllable_underscores(self._text_edit.text().rstrip(" "))
         return base + (" " if self._space_cb.isChecked() else "")
 
 
@@ -152,7 +162,10 @@ class AddLineDialog(QDialog):
         self._playhead_cs = int(round(playhead_cs))
 
         layout = QVBoxLayout(self)
-        hint = QLabel("Enter line lyrics (use <b>/</b> to split syllables, e.g. <code>to/mor/row night</code>):")
+        hint = QLabel(
+            "Enter line lyrics (use <b>/</b> to split syllables and <b>_</b> to join words, "
+            "e.g. <code>to/mor/row night</code> or <code>he/llo_there</code>):"
+        )
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -247,7 +260,7 @@ class AddPageDialog(QDialog):
         self._playhead_cs = int(round(playhead_cs))
 
         layout = QVBoxLayout(self)
-        hint = QLabel("Enter one lyric line per row (use <b>/</b> to split syllables):")
+        hint = QLabel("Enter one lyric line per row (use <b>/</b> to split syllables and <b>_</b> to join words):")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
