@@ -2,7 +2,7 @@
 
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
-> **Status:** `v1.2.0` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
+> **Status:** `v1.2.1` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 
 ---
 
@@ -35,7 +35,7 @@ Once syllables are synced, they dim to **grey** so you can track your progress a
 ### 3. Obtain / Enter Lyrics — Built-in Local Lyric Splitter Hook
 ![Obtain / Enter Lyrics with Local Lyric Splitter](docs/screenshots/lyrics_input_lls.png)
 
-Click **Obtain / Enter Lyrics…** in Tap Sync to enter an **Artist** and **Title** and click **Use Local Lyric Splitter**—the app invokes [Local Lyric Splitter](https://github.com/mattjoykaraoke/LocalLyricSplitter) silently in the background to fetch, clean, and syllable-split the lyrics (`il/lu/mi/nate`, `ev/ery/thing`), loading them directly into your draft. You can also paste or hand-edit slash-delimited lyrics with blank lines for page breaks.
+Click **Obtain / Enter Lyrics…** in Tap Sync to enter an **Artist** and **Title** and click **Use Local Lyric Splitter**—the app invokes [Local Lyric Splitter](https://github.com/mattjoykaraoke/LocalLyricSplitter) silently in the background to fetch, clean, and syllable-split the lyrics (`il/lu/mi/nate`, `ev/ery/thing`), loading them directly into your draft. You can also paste or hand-edit slash-delimited lyrics with `_` to join words into one tap (`he/llo_there`) and blank lines for page breaks.
 
 ### 4. Tap Sync — 2-Pass Duet Mode (`[A]` Singer 1, `[B]` Singer 2 & `[C]` Together)
 ![Tap Sync Duet Mode](docs/screenshots/tap_sync_duet.png)
@@ -45,7 +45,7 @@ Toggle **Duet Mode** for overlapping duets and call-and-response tracks. Assign 
 ### 5. Lyrics Wiping — Precision Manual Syllable & Word Alignment
 ![Lyrics Wiping](docs/screenshots/lyrics_wiping.png)
 
-Fine-tune syllable starts, ends, and borders on a smooth 120 fps dual-layer waveform (`50% / 75% / 100%` playback speeds with low-latency `1.0x` PCM audio and optional **Scrub Audio**). Drag syllables directly, enter **Word Adjust Mode (`Enter`)**, split/join syllables, append lead-in glyphs (`>>>`, `••`), move lines up or down across pages (`Alt+Up` / `Alt+Down`), and organize overlapping singers onto concurrent `[A]`–`[D]` tracks.
+Fine-tune syllable starts, ends, and borders on a smooth 120 fps dual-layer waveform (`50% / 75% / 100%` playback speeds with low-latency `1.0x` PCM audio and optional **Scrub Audio**). Drag syllables directly, enter **Word Adjust Mode (`Enter`)**, split/join syllables, append lead-in glyphs (`>>>`, `••`), move lines up or down across pages (`Alt+Up` / `Alt+Down`), multi-select lines in the sidebar (`Ctrl+Click` / `Shift+Click`) to batch-assign styles or Fixed Text, and organize overlapping singers onto concurrent `[A]`–`[D]` tracks.
 
 ### 6. Display / Remove Window & Split-Screen Duet Zones
 ![Display / Remove Window](docs/screenshots/display_remove.png)
@@ -111,7 +111,7 @@ Manage all explicitly saved `.kbp` projects and Tap Sync drafts separately from 
   - **Freeze / Unfreeze Protection** for synced `.kbp` files, direct unsynced `LYRICSV2` `.kbp` saving, and `.kbp` style template extraction.
 - **Lyrics Wiping (`Lyrics Wiping` Tab):**
   - Instant low-latency `1.0x` PCM audio engine + `50% / 75%` slow-down speeds, dual-layer Main + Vocal Stem waveform, and optional **Scrub Audio**.
-  - **Word Adjust Mode (`Enter`)**, sticky/non-sticky border dragging (tap or hold `S` as a deadman's switch), split/join syllables, one-click blank spacer lines (`+ Blank`), **Move Line Up / Down (`Alt+Up` / `Alt+Down`)**, Fixed Text (no-wipe) support, universal lead-in glyph detection, and unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+  - **Word Adjust Mode (`Enter`)**, sticky/non-sticky border dragging (tap or hold `S` as a deadman's switch), split/join syllables, one-click blank spacer lines (`+ Blank`), **Move Line Up / Down (`Alt+Up` / `Alt+Down`)**, sidebar multi-select batch styling (`Ctrl+Click` / `Shift+Click`), Fixed Text (no-wipe) support, universal lead-in glyph detection, and unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
 - **Display / Remove Window (`Display / Remove Window` Tab):**
   - Visual page/line display and removal timeline, one-click **Optimized Windows**, **Split-Screen Duet Zones**, and **Floating 16:9 Live Preview (`F9`)**.
 - **Finishing (`Finishing` Tab):**

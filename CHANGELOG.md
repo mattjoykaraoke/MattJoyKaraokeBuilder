@@ -5,6 +5,17 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-15
+
+### Added
+- **Multi-Select Line Styling in Lyrics Wiping Sidebar (`Lyrics Wiping`):**
+  - Enabled `Ctrl+Click`, `Shift+Click`, and drag multi-selection in the **Lyrics Wiping** left-hand lyrics panel so you can batch-assign track styles (`[A]`–`[F]`) or toggle **Fixed Text (No Wipe)** across multiple lines at once (including across pages, automatically skipping blank spacer lines).
+  - Synced sidebar multi-selection with the timeline canvas and ribbon **Style** dropdown (displaying `Mixed` when selected lines have differing styles, applying any picked style to all selected lines, and preserving multi-selection across edits and Undo/Redo).
+  - Preserved multi-selection when right-clicking a selected line in the sidebar to show **`Set Line Style (N Lines)`** and **`Fixed Text (No Wipe) (N Lines)`**, while right-clicking an unselected line collapses to that single line's menu.
+- **KBS Underscore Joiner (`_`) Support (`Tap Sync`, `Lyrics Wiping` & `.ass` Export):**
+  - Added support for single mid-syllable underscore joiners (e.g. `he/llo_there`) to combine adjacent words/syllables into a single tap/wipe chunk across Tap Sync lyric input/page editing and Lyrics Wiping add/edit dialogs, while preserving decorative underscore runs like `____` and `f___ing`.
+  - Automatically normalizes mid-syllable underscores when opening `.kbp` files (with automatic `.bak` backup and status bar reporting), building from Tap Sync, and exporting to `.ass`, and encodes internal spaces back to `_` when editing page lyrics in Tap Sync.
+
 ## [1.2.0] - 2026-12-12
 
 ### Added
