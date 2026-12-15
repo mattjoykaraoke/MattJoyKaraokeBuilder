@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from PySide6.QtCore import QEvent, QObject, QRect, QSettings, Qt, QLineF, QPoint, QRectF, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
@@ -611,6 +612,39 @@ class _WipingTimelineCanvas(QWidget):
             return
         self.update()
 
+    def select_lines(
+        self,
+        coords: List[Tuple[int, int]],
+        *,
+        primary: Optional[Tuple[int, int]] = None,
+        center: bool = False,
+    ) -> None:
+        if not self.project or not coords:
+            return
+        syls: Set[Tuple[int, int, int]] = set()
+        first_valid: Optional[Tuple[int, int]] = None
+        for p_i, l_i in coords:
+            line = self.get_line(p_i, l_i)
+            if line is None:
+                continue
+            if first_valid is None:
+                first_valid = (p_i, l_i)
+            for s_i in range(len(line.syllables)):
+                syls.add((p_i, l_i, s_i))
+        if first_valid is None:
+            return
+        anchor_coord = primary if (primary in coords and self.get_line(*primary) is not None) else first_valid
+        self.page_idx, self.line_idx = anchor_coord
+        self.selected_syl = 0
+        self.selected_syls = syls
+        self._anchor_syl = (self.page_idx, self.line_idx, 0) if syls else None
+        anchor_line = self.current_line()
+        if center and anchor_line and not anchor_line.is_spacer:
+            mid = (anchor_line.first_syl_start + anchor_line.last_syl_end) * 0.5
+            self.center_on_cs(mid)
+            return
+        self.update()
+
     def _select_range_to(self, target: Tuple[int, int, int]) -> None:
         flat = self._flat_syllable_coords()
         if not flat or target not in flat:
@@ -723,7 +757,9 @@ class _WipingTimelineCanvas(QWidget):
         line = self.current_line()
         if line:
             self.selected_syl = min(self.selected_syl, max(0, len(line.syllables) - 1))
-            if not any(p == page_idx and l == line_idx for p, l, _ in self.selected_syls):
+            has_this_line = any(p == page_idx and l == line_idx for p, l, _ in self.selected_syls)
+            has_other_line = any(p != page_idx or l != line_idx for p, l, _ in self.selected_syls)
+            if not has_this_line or has_other_line:
                 self.selected_syls = {(page_idx, line_idx, self.selected_syl)}
                 self._anchor_syl = (page_idx, line_idx, self.selected_syl)
             if center and not line.is_spacer:
@@ -1205,6 +1241,7 @@ class _WipingTimelineCanvas(QWidget):
                     nxt = next(iter(self.selected_syls))
                     self.page_idx, self.line_idx, self.selected_syl = nxt
                     self._anchor_syl = nxt
+                    self.line_clicked.emit(self.page_idx, self.line_idx)
                 else:
                     self.selected_syl = -1
                     self._anchor_syl = None
@@ -1217,23 +1254,27 @@ class _WipingTimelineCanvas(QWidget):
             self.update()
             return
 
-        if (p_idx, l_idx) != (self.page_idx, self.line_idx):
-            self.page_idx = p_idx
-            self.line_idx = l_idx
-            self.line_clicked.emit(p_idx, l_idx)
-
+        prev_lines = {(p, l) for p, l, _ in self.selected_syls}
+        line_changed = (p_idx, l_idx) != (self.page_idx, self.line_idx)
+        self.page_idx = p_idx
+        self.line_idx = l_idx
         self.selected_syl = s_idx
-        self.syllable_selected.emit(s_idx)
 
         if mode == "move":
             if shift:
                 self._select_range_to(coord)
+                if line_changed or {(p, l) for p, l, _ in self.selected_syls} != prev_lines:
+                    self.line_clicked.emit(p_idx, l_idx)
+                self.syllable_selected.emit(s_idx)
                 self.update()
                 return
             if coord in self.selected_syls and len(self.selected_syls) > 1:
                 # Keep multi-selection active so user can drag the entire highlighted group
                 self._drag_collapse_target = coord
                 self._begin_group_drag(self.x_to_cs(pos.x()), f"Move {len(self.selected_syls)} Syllables")
+                if line_changed:
+                    self.line_clicked.emit(p_idx, l_idx)
+                self.syllable_selected.emit(s_idx)
                 self.update()
                 return
             self.selected_syls = {coord}
@@ -1241,6 +1282,10 @@ class _WipingTimelineCanvas(QWidget):
         else:
             self.selected_syls = {coord}
             self._anchor_syl = coord
+
+        if line_changed or {(p, l) for p, l, _ in self.selected_syls} != prev_lines:
+            self.line_clicked.emit(p_idx, l_idx)
+        self.syllable_selected.emit(s_idx)
 
         self._drag_mode = mode
         self._drag_page_idx = p_idx
@@ -1581,6 +1626,7 @@ class _WipingTimelineCanvas(QWidget):
                 # Plain click on an already-selected syllable without dragging collapses selection to it
                 self.selected_syls = {self._drag_collapse_target}
                 self._anchor_syl = self._drag_collapse_target
+                self.line_clicked.emit(self.page_idx, self.line_idx)
                 self.update()
         elif self._drag_mode in ("left", "right", "move") and self._drag_changed:
             line = self.get_line(self._drag_page_idx, self._drag_line_idx)
@@ -1876,10 +1922,11 @@ class LyricsWipingView(QWidget):
         _add_btn(l_r2, "Duplicate", "Duplicate selected line right below it (keeps the same style)", self._duplicate_selected_line)
         self._style_combo = QComboBox(ribbon)
         self._style_combo.setFixedWidth(92)
+        self._style_combo.setPlaceholderText("Mixed")
         self._style_combo.setToolTip("Set style ([A]–[F]) for selected line(s)")
         for letter in ("A", "B", "C", "D", "E", "F"):
             self._style_combo.addItem(f"Style [{letter}]", letter)
-        self._style_combo.currentIndexChanged.connect(self._on_style_combo_changed)
+        self._style_combo.activated.connect(self._on_style_combo_changed)
         l_r2.addWidget(self._style_combo)
         self._fixed_btn = QPushButton("Fixed", ribbon)
         self._fixed_btn.setCheckable(True)
@@ -1932,12 +1979,13 @@ class LyricsWipingView(QWidget):
         self._line_tree.setIndentation(10)
         self._line_tree.setMinimumWidth(220)
         self._line_tree.setMaximumWidth(360)
+        self._line_tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._line_tree.setStyleSheet(
             "QTreeWidget { background-color: #191c22; border: 1px solid #2e3440; font-size: 12px; }"
             "QTreeWidget::item { padding: 3px 4px; }"
             "QTreeWidget::item:selected { background-color: #2b5b84; color: #ffffff; }"
         )
-        self._line_tree.currentItemChanged.connect(self._on_tree_item_changed)
+        self._line_tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
         self._line_tree.itemClicked.connect(self._on_tree_item_clicked)
         self._line_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
         self._line_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -2013,11 +2061,19 @@ class LyricsWipingView(QWidget):
         old_line = self.canvas.line_idx
         old_syl = self.canvas.selected_syl
         old_scroll = self.canvas.scroll_x_cs
+        old_selected_lines = self._selected_tree_line_coords() if preserve_view else []
+        old_tree_scroll = self._line_tree.verticalScrollBar().value() if preserve_view else 0
 
         self.project = project
         self.canvas.project = project
         self.canvas.invalidate_layout_cache()
-        self._rebuild_tree(preserve_view=preserve_view, target_page=old_page, target_line=old_line)
+        self._rebuild_tree(
+            preserve_view=preserve_view,
+            target_page=old_page,
+            target_line=old_line,
+            selected_lines=old_selected_lines,
+            tree_scroll=old_tree_scroll,
+        )
         self._refresh_style_combo_items()
 
         if project:
@@ -2026,7 +2082,8 @@ class LyricsWipingView(QWidget):
             self._hscroll.setRange(0, max_cs)
             self._hscroll.setPageStep(int(self.canvas.view_span_cs()))
             if preserve_view:
-                self.canvas.selected_syl = old_syl
+                if len(old_selected_lines) <= 1:
+                    self.canvas.selected_syl = old_syl
                 self.canvas.set_scroll_x_cs(old_scroll)
                 self._hscroll.setValue(int(old_scroll))
             else:
@@ -2041,7 +2098,14 @@ class LyricsWipingView(QWidget):
                 self._refresh_word_adjust_bar()
         self.canvas.update()
 
-    def _rebuild_tree(self, preserve_view: bool = False, target_page: int = 0, target_line: int = 0) -> None:
+    def _rebuild_tree(
+        self,
+        preserve_view: bool = False,
+        target_page: int = 0,
+        target_line: int = 0,
+        selected_lines: Optional[List[Tuple[int, int]]] = None,
+        tree_scroll: Optional[int] = None,
+    ) -> None:
         self._line_tree.blockSignals(True)
         self._line_tree.clear()
         self._item_by_coord.clear()
@@ -2080,11 +2144,27 @@ class LyricsWipingView(QWidget):
                 # Pick nearest valid line
                 coords = list(self._item_by_coord.keys())
                 coord = coords[min(len(coords) - 1, max(0, target_page))]
-            item = self._item_by_coord[coord]
-            self._line_tree.blockSignals(True)
-            self._line_tree.setCurrentItem(item)
-            self._line_tree.blockSignals(False)
-            self.canvas.set_line(coord[0], coord[1], center=False)
+            valid_selected = [c for c in (selected_lines or []) if c in self._item_by_coord]
+            if len(valid_selected) > 1:
+                primary = coord if coord in valid_selected else valid_selected[0]
+                self._line_tree.blockSignals(True)
+                self._line_tree.clearSelection()
+                self._line_tree.setCurrentItem(self._item_by_coord[primary])
+                for c in valid_selected:
+                    self._item_by_coord[c].setSelected(True)
+                if tree_scroll is not None:
+                    self._line_tree.verticalScrollBar().setValue(tree_scroll)
+                self._line_tree.blockSignals(False)
+                self.canvas.select_lines(valid_selected, primary=primary, center=False)
+            else:
+                item = self._item_by_coord[coord]
+                self._line_tree.blockSignals(True)
+                self._line_tree.clearSelection()
+                self._line_tree.setCurrentItem(item)
+                if tree_scroll is not None:
+                    self._line_tree.verticalScrollBar().setValue(tree_scroll)
+                self._line_tree.blockSignals(False)
+                self.canvas.set_line(coord[0], coord[1], center=False)
         else:
             self.set_selection(0, 0, center=False)
             self._line_tree.verticalScrollBar().setValue(0)
@@ -2220,6 +2300,8 @@ class LyricsWipingView(QWidget):
         if not self.project or not (0 <= p_idx < len(self.project.pages)):
             return
         self.canvas.select_whole_page(p_idx, center=True)
+        self._sync_tree_from_canvas(scroll_to_current=False)
+        self._sync_style_combo()
         self.selection_changed.emit(p_idx, 0)
 
     def _on_page_header_context_menu(self, p_idx: int, global_pos: QPoint) -> None:
@@ -2295,48 +2377,108 @@ class LyricsWipingView(QWidget):
         self._style_combo.blockSignals(False)
         self._sync_style_combo()
 
+    def _selected_tree_line_coords(self) -> List[Tuple[int, int]]:
+        coords: Set[Tuple[int, int]] = set()
+        for item in self._line_tree.selectedItems():
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if data and data[1] >= 0:
+                coords.add((int(data[0]), int(data[1])))
+        return sorted(coords)
+
+    def _target_line_coords(self) -> Set[Tuple[int, int]]:
+        tree_coords = set(self._selected_tree_line_coords())
+        canvas_coords = {(p, l) for p, l, _ in self.canvas.selected_syls}
+        if len(tree_coords) > 1:
+            return tree_coords
+        if len(canvas_coords) > 1:
+            return canvas_coords
+        if tree_coords:
+            return tree_coords
+        if canvas_coords:
+            return canvas_coords
+        if self.canvas.current_line() is not None:
+            return {(self.canvas.page_idx, self.canvas.line_idx)}
+        return set()
+
+    def _sync_tree_from_canvas(self, scroll_to_current: bool = True) -> None:
+        canvas_lines = {(p, l) for p, l, _ in self.canvas.selected_syls}
+        primary_coord = (self.canvas.page_idx, self.canvas.line_idx)
+        if not canvas_lines and primary_coord in self._item_by_coord:
+            canvas_lines = {primary_coord}
+        primary_item = self._item_by_coord.get(primary_coord)
+        if primary_item is None and canvas_lines:
+            for c in sorted(canvas_lines):
+                if c in self._item_by_coord:
+                    primary_item = self._item_by_coord[c]
+                    break
+        self._line_tree.blockSignals(True)
+        self._line_tree.clearSelection()
+        if primary_item is not None:
+            self._line_tree.setCurrentItem(primary_item)
+        for c in sorted(canvas_lines):
+            item = self._item_by_coord.get(c)
+            if item is not None:
+                item.setSelected(True)
+        if scroll_to_current and primary_item is not None:
+            self._line_tree.scrollToItem(primary_item)
+        self._line_tree.blockSignals(False)
+
     def _sync_style_combo(self) -> None:
-        line = self.canvas.current_line()
-        if not line:
+        target_lines = sorted(self._target_line_coords())
+        lines = [
+            ln
+            for p_i, l_i in target_lines
+            if (ln := self.canvas.get_line(p_i, l_i)) is not None
+        ]
+        if not lines:
             self._fixed_btn.blockSignals(True)
             self._fixed_btn.setEnabled(False)
             self._fixed_btn.setChecked(False)
             self._fixed_btn.blockSignals(False)
             return
-        idx = self._style_combo.findData(line.style.upper())
-        if idx >= 0:
-            self._style_combo.blockSignals(True)
-            self._style_combo.setCurrentIndex(idx)
-            self._style_combo.blockSignals(False)
+        non_spacers = [ln for ln in lines if not ln.is_spacer]
+        style_source = non_spacers or lines
+        styles = {(ln.style or "A").upper() for ln in style_source}
+        self._style_combo.blockSignals(True)
+        if len(styles) == 1:
+            idx = self._style_combo.findData(next(iter(styles)))
+            if idx >= 0:
+                self._style_combo.setCurrentIndex(idx)
+        else:
+            self._style_combo.setCurrentIndex(-1)
+        self._style_combo.blockSignals(False)
         self._fixed_btn.blockSignals(True)
-        self._fixed_btn.setEnabled(not line.is_spacer)
-        self._fixed_btn.setChecked(line.is_fixed)
+        self._fixed_btn.setEnabled(bool(non_spacers))
+        self._fixed_btn.setChecked(bool(non_spacers) and all(ln.is_fixed for ln in non_spacers))
         self._fixed_btn.blockSignals(False)
 
     def _on_fixed_btn_toggled(self, checked: bool) -> None:
         if not self.project:
             return
-        target_lines: Set[Tuple[int, int]] = {(p, l) for p, l, _ in self.canvas.selected_syls}
+        target_lines = sorted(self._target_line_coords())
         if not target_lines:
-            target_lines = {(self.canvas.page_idx, self.canvas.line_idx)}
+            return
+        eligible_coords: List[Tuple[int, int]] = []
         changed = False
         for p_i, l_i in target_lines:
             ln = self.canvas.get_line(p_i, l_i)
-            if ln and not ln.is_spacer and ln.is_fixed != checked:
-                ln.set_fixed(checked)
-                changed = True
+            if ln and not ln.is_spacer:
+                eligible_coords.append((p_i, l_i))
+                if ln.is_fixed != checked:
+                    ln.set_fixed(checked)
+                    changed = True
         if changed:
-            for p_i, l_i in target_lines:
+            for p_i, l_i in eligible_coords:
                 self._update_tree_line(p_i, l_i)
             self._sync_style_combo()
             self.canvas.invalidate_layout_cache()
             self.canvas.update()
             state = "ON" if checked else "OFF"
-            lbl = (
-                f"Fixed Text {state} ({len(target_lines)} lines)"
-                if len(target_lines) > 1
-                else f"Fixed Text {state} (P{self.canvas.page_idx + 1} L{self.canvas.line_idx + 1})"
-            )
+            if len(eligible_coords) > 1:
+                lbl = f"Fixed Text {state} ({len(eligible_coords)} lines)"
+            else:
+                p0, l0 = eligible_coords[0]
+                lbl = f"Fixed Text {state} (P{p0 + 1} L{l0 + 1})"
             self.project_mutated.emit(lbl)
 
     def _on_style_combo_changed(self, idx: int) -> None:
@@ -2351,30 +2493,31 @@ class LyricsWipingView(QWidget):
         if not self.project:
             return
         letter = letter.upper()
-        # Apply to all lines in multi-selection (or the current line if single/empty)
-        target_lines: Set[Tuple[int, int]] = {(p, l) for p, l, _ in self.canvas.selected_syls}
+        target_lines = sorted(self._target_line_coords())
         if not target_lines:
-            target_lines = {(self.canvas.page_idx, self.canvas.line_idx)}
+            return
+        styled_coords: List[Tuple[int, int]] = []
         changed = False
         for p_i, l_i in target_lines:
             ln = self.canvas.get_line(p_i, l_i)
-            if not ln:
+            if not ln or ln.is_spacer:
                 continue
+            styled_coords.append((p_i, l_i))
             target_style = letter.lower() if ln.is_fixed else letter
             if ln.style != target_style:
                 ln.style = target_style
                 changed = True
         if changed:
-            for p_i, l_i in target_lines:
+            for p_i, l_i in styled_coords:
                 self._update_tree_line(p_i, l_i)
             self._sync_style_combo()
             self.canvas.invalidate_layout_cache()
             self.canvas.update()
-            lbl = (
-                f"Set {len(target_lines)} Lines to Style [{letter}]"
-                if len(target_lines) > 1
-                else f"Set Line Style → [{letter}] (P{self.canvas.page_idx + 1} L{self.canvas.line_idx + 1})"
-            )
+            if len(styled_coords) > 1:
+                lbl = f"Set {len(styled_coords)} Lines to Style [{letter}]"
+            else:
+                p0, l0 = styled_coords[0]
+                lbl = f"Set Line Style → [{letter}] (P{p0 + 1} L{l0 + 1})"
             self.project_mutated.emit(lbl)
 
     def _on_canvas_styles_changed(self) -> None:
@@ -2383,12 +2526,7 @@ class LyricsWipingView(QWidget):
         self._sync_style_combo()
 
     def _on_canvas_line_clicked(self, page_idx: int, line_idx: int) -> None:
-        item = self._item_by_coord.get((page_idx, line_idx))
-        if item is not None:
-            self._line_tree.blockSignals(True)
-            self._line_tree.setCurrentItem(item)
-            self._line_tree.scrollToItem(item)
-            self._line_tree.blockSignals(False)
+        self._sync_tree_from_canvas(scroll_to_current=True)
         self._sync_style_combo()
         self._refresh_word_adjust_bar()
         self.selection_changed.emit(page_idx, line_idx)
@@ -2397,6 +2535,7 @@ class LyricsWipingView(QWidget):
         item = self._item_by_coord.get((page_idx, line_idx))
         if item is not None:
             self._line_tree.blockSignals(True)
+            self._line_tree.clearSelection()
             self._line_tree.setCurrentItem(item)
             if page_idx == 0 and line_idx == 0:
                 self._line_tree.verticalScrollBar().setValue(0)
@@ -2453,19 +2592,27 @@ class LyricsWipingView(QWidget):
     def _on_hscroll(self, value: int) -> None:
         self.canvas.set_scroll_x_cs(float(value))
 
-    def _on_tree_item_changed(self, current: Optional[QTreeWidgetItem], _prev: Optional[QTreeWidgetItem]) -> None:
-        if current is None:
+    def _on_tree_selection_changed(self) -> None:
+        selected_coords = self._selected_tree_line_coords()
+        if not selected_coords:
+            self._sync_style_combo()
             return
-        data = current.data(0, Qt.ItemDataRole.UserRole)
-        if data is None:
+        if len(selected_coords) == 1:
+            p_idx, l_idx = selected_coords[0]
+            self.canvas.set_line(p_idx, l_idx, center=True)
+            self._sync_style_combo()
+            self._refresh_word_adjust_bar()
+            self.selection_changed.emit(p_idx, l_idx)
             return
-        p_idx, l_idx = data
-        if l_idx < 0:
-            return
-        self.canvas.set_line(p_idx, l_idx, center=True)
+        cur = self._line_tree.currentItem()
+        cur_data = cur.data(0, Qt.ItemDataRole.UserRole) if cur is not None else None
+        primary: Optional[Tuple[int, int]] = None
+        if cur_data and cur_data[1] >= 0 and (int(cur_data[0]), int(cur_data[1])) in selected_coords:
+            primary = (int(cur_data[0]), int(cur_data[1]))
+        self.canvas.select_lines(selected_coords, primary=primary, center=False)
         self._sync_style_combo()
         self._refresh_word_adjust_bar()
-        self.selection_changed.emit(p_idx, l_idx)
+        self.selection_changed.emit(self.canvas.page_idx, self.canvas.line_idx)
 
     def _on_tree_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
@@ -2475,6 +2622,8 @@ class LyricsWipingView(QWidget):
         if l_idx < 0:
             # Clicking a Page header selects the entire page for sliding!
             self.canvas.select_whole_page(p_idx, center=True)
+            self._sync_tree_from_canvas(scroll_to_current=False)
+            self._sync_style_combo()
             self.selection_changed.emit(p_idx, 0)
 
     def _on_tree_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
@@ -2483,23 +2632,41 @@ class LyricsWipingView(QWidget):
             self._play_current_line()
 
     def _add_style_submenu(self, menu: QMenu, cur_ln: Optional[Line]) -> None:
-        style_menu = menu.addMenu("Set Line Style")
-        cur_st = cur_ln.style.upper() if cur_ln else "A"
+        lines = [
+            ln
+            for p_i, l_i in sorted(self._target_line_coords())
+            if (ln := self.canvas.get_line(p_i, l_i)) is not None and not ln.is_spacer
+        ]
+        if not lines and cur_ln is not None and not cur_ln.is_spacer:
+            lines = [cur_ln]
+        styles = {(ln.style or "A").upper() for ln in lines}
+        cur_st = next(iter(styles)) if len(styles) == 1 else ""
+        menu_title = f"Set Line Style ({len(lines)} Lines)" if len(lines) > 1 else "Set Line Style"
+        style_menu = menu.addMenu(menu_title)
         for i in range(self._style_combo.count()):
             st_letter = str(self._style_combo.itemData(i))
-            st_label = self._style_combo.itemText(i)
+            st_label = self._style_combo.itemText(i).replace("&", "&&")
             act_st = QAction(st_label, self)
             act_st.setCheckable(True)
             act_st.setChecked(st_letter == cur_st)
             act_st.triggered.connect(lambda _chk=False, lt=st_letter: self._set_selected_lines_style(lt))
             style_menu.addAction(act_st)
 
-        act_fixed = QAction("Fixed Text (No Wipe)", self)
+        fixed_title = (
+            f"Fixed Text (No Wipe) ({len(lines)} Lines)"
+            if len(lines) > 1
+            else "Fixed Text (No Wipe)"
+        )
+        act_fixed = QAction(fixed_title, self)
         act_fixed.setCheckable(True)
-        act_fixed.setEnabled(cur_ln is not None and not cur_ln.is_spacer)
-        act_fixed.setChecked(bool(cur_ln and cur_ln.is_fixed))
+        act_fixed.setEnabled(bool(lines))
+        act_fixed.setChecked(bool(lines) and all(ln.is_fixed for ln in lines))
         act_fixed.triggered.connect(lambda chk=False: self._on_fixed_btn_toggled(bool(chk)))
         menu.addAction(act_fixed)
+
+    def _populate_multi_line_menu(self, menu: QMenu, coords: List[Tuple[int, int]]) -> None:
+        first_ln = self.canvas.get_line(*coords[0]) if coords else None
+        self._add_style_submenu(menu, first_ln)
 
     def _next_page_duplicate_style(self, p_idx: int) -> str:
         if self.project and 0 <= p_idx < len(self.project.pages):
@@ -2668,6 +2835,12 @@ class LyricsWipingView(QWidget):
         if l_idx < 0:
             self.set_selection(p_idx, 0, center=False)
             self._populate_page_menu(menu, p_idx, center_on_select=True)
+            menu.exec(self._line_tree.viewport().mapToGlobal(pos))
+            return
+
+        selected_coords = self._selected_tree_line_coords()
+        if (p_idx, l_idx) in selected_coords and len(selected_coords) > 1:
+            self._populate_multi_line_menu(menu, selected_coords)
             menu.exec(self._line_tree.viewport().mapToGlobal(pos))
             return
 
@@ -2946,9 +3119,13 @@ class LyricsWipingView(QWidget):
 
     def _select_current_line(self) -> None:
         self.canvas.select_whole_line(self.canvas.page_idx, self.canvas.line_idx, center=False)
+        self._sync_tree_from_canvas(scroll_to_current=False)
+        self._sync_style_combo()
 
     def _select_current_page(self) -> None:
         self.canvas.select_whole_page(self.canvas.page_idx, center=False)
+        self._sync_tree_from_canvas(scroll_to_current=False)
+        self._sync_style_combo()
 
     def _duplicate_selected_line(self) -> None:
         if not self.project:
