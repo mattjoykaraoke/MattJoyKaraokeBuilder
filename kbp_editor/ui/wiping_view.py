@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from ..audio import AudioEngine
 from ..model import (
     DEFAULT_GAP_THRESHOLD_CS,
+    KbpHeader,
     KbpProject,
     Line,
     Syllable,
@@ -155,10 +156,35 @@ class EditSyllableDialog(QDialog):
         return base + (" " if self._space_cb.isChecked() else "")
 
 
+def _populate_dialog_style_combo(
+    combo: QComboBox,
+    header: Optional[KbpHeader],
+    base_letters: Tuple[str, ...],
+) -> None:
+    letters = list(base_letters)
+    if header is not None:
+        for k in sorted(header.styles.keys()):
+            ku = k.upper()
+            if ku not in letters:
+                letters.append(ku)
+    for lt in letters:
+        name = ""
+        if header is not None and lt in header.styles:
+            name = header.styles[lt].name.strip()
+        label = f"[{lt}] {name}" if name else lt
+        combo.addItem(label, lt)
+
+
 class AddLineDialog(QDialog):
     """Dialog to insert a new synced line onto the current page."""
 
-    def __init__(self, playhead_cs: float, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        playhead_cs: float,
+        parent: Optional[QWidget] = None,
+        *,
+        header: Optional[KbpHeader] = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Add Line")
         self.setMinimumWidth(400)
@@ -185,7 +211,7 @@ class AddLineDialog(QDialog):
             f"At Playhead ({self._playhead_cs} cs)",
         ])
         self._style_combo = QComboBox()
-        self._style_combo.addItems(["A", "B", "C", "D", "E", "F"])
+        _populate_dialog_style_combo(self._style_combo, header, ("A", "B", "C", "D", "E", "F"))
         self._fixed_cb = QCheckBox("Fixed Text (No Wipe)")
         self._fixed_cb.setToolTip("Creates a KBP Fixed Text line (lowercase style letter) that stays on screen without wiping")
         self._blank_cb = QCheckBox("Blank Spacer Line (vertical gap)")
@@ -245,7 +271,7 @@ class AddLineDialog(QDialog):
 
     @property
     def style_letter(self) -> str:
-        letter = self._style_combo.currentText()
+        letter = str(self._style_combo.currentData() or self._style_combo.currentText())
         return letter.lower() if self._fixed_cb.isChecked() else letter.upper()
 
     @property
@@ -256,7 +282,13 @@ class AddLineDialog(QDialog):
 class AddPageDialog(QDialog):
     """Dialog to insert a new page with one or more lines of lyrics."""
 
-    def __init__(self, playhead_cs: float, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        playhead_cs: float,
+        parent: Optional[QWidget] = None,
+        *,
+        header: Optional[KbpHeader] = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Add Page")
         self.setMinimumWidth(420)
@@ -278,7 +310,7 @@ class AddPageDialog(QDialog):
             f"At Playhead ({self._playhead_cs} cs)",
         ])
         self._style_combo = QComboBox()
-        self._style_combo.addItems(["A", "B", "C"])
+        _populate_dialog_style_combo(self._style_combo, header, ("A", "B", "C", "D", "E", "F"))
         self._dur_spin = QSpinBox()
         self._dur_spin.setRange(5, 300)
         self._dur_spin.setValue(30)
@@ -311,7 +343,7 @@ class AddPageDialog(QDialog):
 
     @property
     def style_letter(self) -> str:
-        return self._style_combo.currentText()
+        return str(self._style_combo.currentData() or self._style_combo.currentText())
 
     @property
     def duration_cs(self) -> int:
@@ -1014,7 +1046,14 @@ class _WipingTimelineCanvas(QWidget):
             painter.drawText(st_badge, Qt.AlignmentFlag.AlignCenter, f"[{st}]")
 
             if not track_sublanes[st]:
-                hint_txt = f"Drag any line down here to move it to [{st}] (concurrent track/second style)" if st == "B" else f"[{st}] track"
+                st_obj = self.project.header.styles.get(st) if self.project else None
+                st_name = st_obj.name.strip() if st_obj else ""
+                st_disp = f"[{st}] {st_name}" if st_name else f"[{st}]"
+                hint_txt = (
+                    f"Drag any line down here to move it to {st_disp} (concurrent track/second style)"
+                    if st == "B"
+                    else f"{st_disp} track"
+                )
                 painter.setFont(QFont("Segoe UI", 8))
                 painter.setPen(QColor(lbl_c.red(), lbl_c.green(), lbl_c.blue(), 95))
                 painter.drawText(QRectF(34.0, y_top, float(w - 40), band_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hint_txt)
@@ -1925,6 +1964,7 @@ class LyricsWipingView(QWidget):
         _add_btn(l_r2, "Duplicate", "Duplicate selected line right below it (keeps the same style)", self._duplicate_selected_line)
         self._style_combo = QComboBox(ribbon)
         self._style_combo.setFixedWidth(92)
+        self._style_combo.view().setMinimumWidth(180)
         self._style_combo.setPlaceholderText("Mixed")
         self._style_combo.setToolTip("Set style ([A]–[F]) for selected line(s)")
         for letter in ("A", "B", "C", "D", "E", "F"):
@@ -1990,7 +2030,7 @@ class LyricsWipingView(QWidget):
         self._settings_btn.setFixedSize(40, 40)
         self._settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._settings_btn.setStyleSheet("QPushButton { font-size: 16px; padding: 0px; }")
-        self._settings_btn.setToolTip("Project Settings (Top Margin & Line Spacing…)")
+        self._settings_btn.setToolTip("Project Settings (Margins, Line Spacing & Style Names…)")
         self._settings_btn.setEnabled(False)
         self._settings_btn.clicked.connect(self._open_project_settings)
         settings_btn_row.addWidget(self._settings_btn)
@@ -3244,7 +3284,7 @@ class LyricsWipingView(QWidget):
     def _add_line(self) -> None:
         if not self.project or not self.project.pages:
             return
-        dlg = AddLineDialog(self.canvas.playhead_cs, self)
+        dlg = AddLineDialog(self.canvas.playhead_cs, self, header=self.project.header)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         p_idx, l_idx = self.canvas.page_idx, self.canvas.line_idx
@@ -3284,7 +3324,7 @@ class LyricsWipingView(QWidget):
     def _add_page(self) -> None:
         if not self.project:
             return
-        dlg = AddPageDialog(self.canvas.playhead_cs, self)
+        dlg = AddPageDialog(self.canvas.playhead_cs, self, header=self.project.header)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         p_idx = self.canvas.page_idx
@@ -3598,21 +3638,61 @@ class LyricsWipingView(QWidget):
             self.project.header.set_margins(*new_m)
             self.margins_preview_changed.emit()
 
+        style_line_counts: Dict[str, int] = {}
+        for pg in self.project.pages:
+            for ln in pg.lines:
+                if ln.is_spacer or not ln.style:
+                    continue
+                st_u = ln.style.strip().upper()
+                style_line_counts[st_u] = style_line_counts.get(st_u, 0) + 1
+
         dlg = ProjectSettingsDialog(
             self.project.header,
             parent=self,
             on_live_margins_changed=_on_live_margins,
+            duet_mode=bool(self.project.duet_mode),
+            used_styles=style_line_counts.keys(),
+            style_line_counts=style_line_counts,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             new_m = dlg.margins()
-            if new_m != orig_margins:
+            margins_changed = new_m != orig_margins
+            if margins_changed:
                 self.project.header.set_margins(*new_m)
-                self.project_mutated.emit(
-                    f"Update Margins (Top {new_m[2]}, Spacing {new_m[3]})"
-                )
             else:
                 self.project.header.set_margins(*orig_margins)
                 self.margins_preview_changed.emit()
+
+            removed, reassigned_count = self.project.remove_styles(dlg.removed_styles())
+            renamed = self.project.header.set_style_names(dlg.style_names(), create_if_missing=True)
+            if removed or renamed:
+                if reassigned_count > 0:
+                    for p_i, l_i in list(self._item_by_coord.keys()):
+                        self._update_tree_line(p_i, l_i)
+                    self.canvas.invalidate_layout_cache()
+                self._refresh_style_combo_items()
+                self.canvas.update()
+
+            if margins_changed and (renamed or removed):
+                self.project_mutated.emit("Update Project Settings (Margins, Styles)")
+            elif margins_changed:
+                self.project_mutated.emit(
+                    f"Update Margins (Top {new_m[2]}, Spacing {new_m[3]})"
+                )
+            elif renamed and removed:
+                self.project_mutated.emit("Update Project Settings (Styles)")
+            elif removed:
+                if len(removed) == 1:
+                    lbl = f"Remove Style [{removed[0]}]"
+                else:
+                    lbl = f"Remove Styles ({', '.join(f'[{lt}]' for lt in removed)})"
+                self.project_mutated.emit(lbl)
+            elif renamed:
+                if len(renamed) == 1:
+                    lbl = f"Rename Style [{renamed[0]}]"
+                else:
+                    lbl = f"Rename Styles ({', '.join(f'[{lt}]' for lt in renamed)})"
+                self.project_mutated.emit(lbl)
         else:
             self.project.header.set_margins(*orig_margins)
             self.margins_preview_changed.emit()

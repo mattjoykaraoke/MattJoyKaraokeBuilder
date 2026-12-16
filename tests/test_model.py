@@ -1080,9 +1080,227 @@ def test_header_set_margins_inserts_section_when_missing(tmp_path):
     assert reloaded.header.margins == (1, 3, 2, 0)
 
 
+def test_header_set_style_names_round_trip_and_ass_export(tmp_path):
+    from kbp_editor.ass_export import convert_project_to_ass
+    from kbp_editor.model import KbpHeader, KbpProject, Line, Page, Syllable, sanitize_style_name
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+
+    assert sanitize_style_name("  Lead, Vocal\n1  ") == "Lead Vocal 1"
+    assert sanitize_style_name(" , \r\n ") == ""
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    assert hdr.set_style_name("A", "Default") is False  # unchanged
+    assert hdr.set_style_name("A", "  ,  ") is False  # empty after sanitize
+    assert hdr.set_style_name("Z", "Missing") is False  # undefined style
+
+    assert hdr.set_style_name("a", "  Lead, Singer  ") is True
+    assert hdr.styles["A"].name == "Lead Singer"
+    assert "  Style00,Lead Singer,1,2,3,4" in hdr.raw_lines
+
+    changed = hdr.set_style_names({
+        "A": "Lead Singer",  # unchanged
+        "B": "Backup\nVox",
+        "C": "Crowd",
+    })
+    assert changed == ["B", "C"]
+    assert "  Style01,Backup Vox,5,6,7,8" in hdr.raw_lines
+    assert "  Style02,Crowd,9,10,11,12" in hdr.raw_lines
+
+    proj = KbpProject(
+        header=hdr,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "A", 100, 300, syllables=[Syllable("One", 120, 200)]),
+                    Line("C", "B", 300, 500, syllables=[Syllable("Two", 320, 400)]),
+                ]
+            )
+        ],
+    )
+    saved_kbp = tmp_path / "renamed_styles.kbp"
+    proj.save(saved_kbp)
+    reloaded = KbpProject.load(saved_kbp)
+    assert reloaded.header.styles["A"].name == "Lead Singer"
+    assert reloaded.header.styles["B"].name == "Backup Vox"
+    assert reloaded.header.styles["C"].name == "Crowd"
+
+    out_ass = tmp_path / "renamed_styles.ass"
+    convert_project_to_ass(reloaded, out_ass)
+    ass_txt = out_ass.read_text(encoding="utf_8_sig")
+    assert "Style: Style01_Lead Singer," in ass_txt
+    assert "Style: Style02_Backup Vox," in ass_txt
+    assert "Dialogue: 0,0:00:00.80,0:00:02.80,Style01_Lead Singer," in ass_txt
+    assert "Dialogue: 0,0:00:02.80,0:00:04.80,Style02_Backup Vox," in ass_txt
 
 
+def test_header_create_new_styles_e_f_g_round_trip_and_ass_export(tmp_path):
+    from kbp_editor.ass_export import convert_project_to_ass
+    from kbp_editor.model import KbpHeader, KbpProject, Line, Page, Syllable
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
 
+    # Use a minimal 5-color palette to verify color index clamping
+    raw = [
+        "-----------------------------",
+        "KARAOKE BUILDER STUDIO",
+        "HEADERV2",
+        "'Palette Colours (0-15)",
+        "  055,FFF,000,E70,940",
+        "  Style00,Default,1,2,3,4",
+        "    Arial,12,B,0",
+        "    2,2,2,2,0,0,0,L",
+        "",
+        "  StyleEnd",
+        "'Margins : L,R,T,Line Spacing",
+        "  2,2,7,12",
+    ]
+    hdr_small = KbpHeader.parse(raw)
+    assert hdr_small.set_style_name("Z", "Invalid", create_if_missing=True) is False
+    assert hdr_small.set_style_name("E", "Backing", create_if_missing=False) is False
+    assert hdr_small.set_style_name("E", "Backing", create_if_missing=True) is True
+    assert hdr_small.styles["E"].index == 4
+    assert all(
+        0 <= idx < 5
+        for idx in (
+            hdr_small.styles["E"].text_color_idx,
+            hdr_small.styles["E"].outline_color_idx,
+            hdr_small.styles["E"].wipe_color_idx,
+            hdr_small.styles["E"].wipe_outline_color_idx,
+        )
+    )
+
+    # Full default header: out-of-order creation (F then E, then G) preserves ascending Style04..Style06
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    changed = hdr.set_style_names({"F": "Choir", "E": "Backing", "G": "Bridge"}, create_if_missing=True)
+    assert changed == ["E", "F", "G"]
+    style_lines = [ln.strip() for ln in hdr.raw_lines if ln.strip().startswith("Style") and "," in ln]
+    assert [ln.split(",")[0] for ln in style_lines] == [
+        "Style00",
+        "Style01",
+        "Style02",
+        "Style03",
+        "Style04",
+        "Style05",
+        "Style06",
+    ]
+    assert hdr.raw_lines.index("  Style04,Backing,1,2,3,4") < hdr.raw_lines.index("  Style05,Choir,1,2,3,4")
+    assert hdr.raw_lines.index("  Style06,Bridge,1,2,3,4") < hdr.raw_lines.index("  StyleEnd")
+
+    proj = KbpProject(
+        header=hdr,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "E", 100, 300, syllables=[Syllable("Back", 120, 200)]),
+                    Line("C", "F", 300, 500, syllables=[Syllable("Choir", 320, 400)]),
+                    Line("C", "G", 500, 700, syllables=[Syllable("Bridge", 520, 600)]),
+                ]
+            )
+        ],
+    )
+    saved_kbp = tmp_path / "created_styles.kbp"
+    proj.save(saved_kbp)
+    reloaded = KbpProject.load(saved_kbp)
+    assert reloaded.header.styles["E"].name == "Backing"
+    assert reloaded.header.styles["F"].name == "Choir"
+    assert reloaded.header.styles["G"].name == "Bridge"
+
+    out_ass = tmp_path / "created_styles.ass"
+    convert_project_to_ass(reloaded, out_ass)
+    ass_txt = out_ass.read_text(encoding="utf_8_sig")
+    assert "Style: Style05_Backing," in ass_txt
+    assert "Style: Style06_Choir," in ass_txt
+    assert "Style: Style07_Bridge," in ass_txt
+    assert "Dialogue: 0,0:00:00.80,0:00:02.80,Style05_Backing," in ass_txt
+    assert "Dialogue: 0,0:00:02.80,0:00:04.80,Style06_Choir," in ass_txt
+    assert "Dialogue: 0,0:00:04.80,0:00:06.80,Style07_Bridge," in ass_txt
+
+
+def test_project_remove_styles_moves_lines_up_and_exports_ass(tmp_path):
+    from kbp_editor.ass_export import convert_project_to_ass
+    from kbp_editor.model import (
+        KbpHeader,
+        KbpProject,
+        Line,
+        Page,
+        Syllable,
+        next_available_style_up,
+    )
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+
+    assert next_available_style_up("E", ["A", "B", "C", "D"]) == "D"
+    assert next_available_style_up("E", ["A", "C"]) == "C"
+    assert next_available_style_up("B", ["A", "D"]) == "A"
+    assert next_available_style_up("B", ["D"]) == "D"
+    assert next_available_style_up("C", []) == "A"
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr.set_style_name("E", "Backing", create_if_missing=True)
+    assert hdr.remove_style("A") is False
+    assert hdr.remove_style("Z") is False
+    assert hdr.remove_style("D") is True
+    assert "D" not in hdr.styles
+    assert all(not ln.strip().startswith("Style03,") for ln in hdr.raw_lines)
+    assert hdr.remove_style("D") is False
+
+    # Re-build project with A..E and both timed E and fixed e lines
+    hdr2 = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr2.set_style_name("E", "Backing", create_if_missing=True)
+    proj = KbpProject(
+        header=hdr2,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "A", 100, 300, syllables=[Syllable("Lead", 120, 200)]),
+                    Line("C", "D", 300, 500, syllables=[Syllable("Other", 320, 400)]),
+                    Line("C", "E", 500, 700, syllables=[Syllable("Back", 520, 600)]),
+                    Line("C", "e", 500, 700, syllables=[Syllable("Tag", 500, 500)]),
+                ]
+            )
+        ],
+    )
+
+    affected, reassigned = proj.remove_styles(["E"])
+    assert affected == ["E"]
+    assert reassigned == 2
+    assert "E" not in proj.header.styles
+    assert proj.pages[0].lines[2].style == "D"
+    assert proj.pages[0].lines[3].style == "d"
+    assert proj.pages[0].lines[3].is_fixed is True
+
+    # Cascading removal of D (and E) moves D lines up to C
+    hdr3 = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr3.set_style_name("E", "Backing", create_if_missing=True)
+    proj2 = KbpProject(
+        header=hdr3,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "A", 100, 300, syllables=[Syllable("Lead", 120, 200)]),
+                    Line("C", "D", 300, 500, syllables=[Syllable("Other", 320, 400)]),
+                    Line("C", "E", 500, 700, syllables=[Syllable("Back", 520, 600)]),
+                ]
+            )
+        ],
+    )
+    affected2, reassigned2 = proj2.remove_styles(["D", "E"])
+    assert affected2 == ["D", "E"]
+    assert reassigned2 == 2
+    assert set(proj2.header.styles.keys()) == {"A", "B", "C"}
+    assert proj2.pages[0].lines[1].style == "C"
+    assert proj2.pages[0].lines[2].style == "C"
+
+    saved_kbp = tmp_path / "removed_styles.kbp"
+    proj2.save(saved_kbp)
+    reloaded = KbpProject.load(saved_kbp)
+    assert set(reloaded.header.styles.keys()) == {"A", "B", "C"}
+
+    out_ass = tmp_path / "removed_styles.ass"
+    convert_project_to_ass(reloaded, out_ass)
+    ass_txt = out_ass.read_text(encoding="utf_8_sig")
+    assert "Style04_" not in ass_txt
+    assert "Style05_" not in ass_txt
+    assert "Dialogue: 0,0:00:02.80,0:00:04.80,Style03_Female," in ass_txt
+    assert "Dialogue: 0,0:00:04.80,0:00:06.80,Style03_Female," in ass_txt
 
 
 

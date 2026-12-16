@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 
 SEPARATOR = "-----------------------------"
@@ -27,6 +27,19 @@ DEFAULT_KBP_COMMENTS: Tuple[str, ...] = (
     "Hacked by Matt Joy",
     "github.com/mattjoykaraoke",
 )
+DEFAULT_KBP_STYLE_NAMES: Dict[str, str] = {
+    "A": "Default",
+    "B": "Male",
+    "C": "Female",
+    "D": "Other",
+}
+DUET_KBP_STYLE_NAMES: Dict[str, str] = {
+    "A": "Singer 1",
+    "B": "Singer 2",
+    "C": "Together",
+    "D": "Label",
+}
+MAX_KBP_STYLES = 20  # KBP supports Style00..Style19 (A..T)
 
 
 _MID_SYLLABLE_UNDERSCORE_RE = re.compile(r"(?<=[^\s_])_(?=[^\s_])")
@@ -156,6 +169,24 @@ def style_letter_to_index(letter: str) -> int:
     if not letter:
         return 0
     return max(0, ord(letter[0].upper()) - ord("A"))
+
+
+def next_available_style_up(letter: str, available: Sequence[str]) -> str:
+    """Return the highest-index style in `available` above (lower index than) `letter`, falling back to lowest available or 'A'."""
+    avail_sorted = sorted(
+        {str(lt).strip().upper() for lt in available if str(lt).strip()},
+        key=style_letter_to_index,
+    )
+    if not avail_sorted:
+        return "A"
+    target_idx = style_letter_to_index((letter or "A").strip().upper())
+    above = [lt for lt in avail_sorted if style_letter_to_index(lt) < target_idx]
+    return above[-1] if above else avail_sorted[0]
+
+
+def sanitize_style_name(name: str) -> str:
+    """Sanitize a KBP/ASS style name by removing commas/newlines and trimming whitespace."""
+    return str(name).replace("\r", " ").replace("\n", " ").replace(",", "").strip()
 
 
 @dataclass
@@ -444,6 +475,165 @@ class KbpHeader:
     def reset_margins(self) -> None:
         """Reset KBP margins to the default KBS values `(2, 2, 7, 12)`."""
         self.set_margins(*DEFAULT_KBP_MARGINS)
+
+    def _insert_style_block_in_raw_lines(self, style: KbpStyle) -> None:
+        """Insert a 3-line KBS style block into `raw_lines` in ascending index order."""
+        ow = style.outline_widths
+        sh = style.shadow_offset
+        block = [
+            f"  Style{style.index:02d},{style.name},{style.text_color_idx},{style.outline_color_idx},{style.wipe_color_idx},{style.wipe_outline_color_idx}",
+            f"    {style.font_name},{style.font_size},{style.font_style},{style.charset}",
+            f"    {ow[0]},{ow[1]},{ow[2]},{ow[3]},{sh[0]},{sh[1]},{style.wiping},{style.uppercase}",
+            "",
+        ]
+
+        insert_at: Optional[int] = None
+        style_end_idx: Optional[int] = None
+        for i, line in enumerate(self.raw_lines):
+            stripped = line.strip()
+            if stripped == "StyleEnd":
+                if style_end_idx is None:
+                    style_end_idx = i
+                continue
+            if stripped.startswith("Style") and "," in stripped:
+                first_tok = stripped.split(",", 1)[0].strip()
+                if first_tok.startswith("Style"):
+                    try:
+                        s_idx = int(first_tok[5:])
+                    except ValueError:
+                        continue
+                    if s_idx > style.index:
+                        insert_at = i
+                        break
+
+        if insert_at is None:
+            insert_at = style_end_idx
+
+        if insert_at is not None:
+            if insert_at > 0 and self.raw_lines[insert_at - 1].strip():
+                block.insert(0, "")
+            self.raw_lines[insert_at:insert_at] = block
+            return
+
+        for anchor in ("'Margins", "'Other:", "'--- Track Information ---"):
+            for i, line in enumerate(self.raw_lines):
+                if line.strip().startswith(anchor):
+                    full_block = list(block) + ["  StyleEnd", ""]
+                    if i > 0 and self.raw_lines[i - 1].strip():
+                        full_block.insert(0, "")
+                    self.raw_lines[i:i] = full_block
+                    return
+
+        if self.raw_lines and self.raw_lines[-1].strip():
+            block.insert(0, "")
+        self.raw_lines.extend(block + ["  StyleEnd"])
+
+    def set_style_name(
+        self,
+        letter: str,
+        name: str,
+        *,
+        create_if_missing: bool = False,
+    ) -> bool:
+        """Update (or optionally create) a style's display name in both `styles` and `raw_lines`."""
+        key = (letter or "").strip().upper()
+        cleaned = sanitize_style_name(name)
+        if not cleaned:
+            return False
+
+        style = self.styles.get(key)
+        if style is None:
+            if not create_if_missing or not (len(key) == 1 and "A" <= key <= "T"):
+                return False
+            s_idx = style_letter_to_index(key)
+            if not (0 <= s_idx < MAX_KBP_STYLES):
+                return False
+            base = self.get_style("A")
+            max_pal = len(self.palette) - 1
+
+            def _clamp_pal(idx: int) -> int:
+                return max(0, min(max_pal, int(idx))) if max_pal >= 0 else max(0, int(idx))
+
+            new_style = KbpStyle(
+                index=s_idx,
+                name=cleaned,
+                text_color_idx=_clamp_pal(base.text_color_idx),
+                outline_color_idx=_clamp_pal(base.outline_color_idx),
+                wipe_color_idx=_clamp_pal(base.wipe_color_idx),
+                wipe_outline_color_idx=_clamp_pal(base.wipe_outline_color_idx),
+                font_name=base.font_name,
+                font_size=base.font_size,
+                font_style=base.font_style,
+                charset=base.charset,
+                outline_widths=tuple(base.outline_widths),
+                shadow_offset=tuple(base.shadow_offset),
+                wiping=base.wiping,
+                uppercase=base.uppercase,
+            )
+            self.styles[key] = new_style
+            self._insert_style_block_in_raw_lines(new_style)
+            return True
+
+        if style.name == cleaned:
+            return False
+        style.name = cleaned
+        for i, line in enumerate(self.raw_lines):
+            stripped = line.strip()
+            if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
+                raw_parts = line.split(",")
+                if len(raw_parts) >= 6:
+                    try:
+                        s_idx = int(raw_parts[0].strip()[5:])
+                    except ValueError:
+                        continue
+                    if s_idx == style.index:
+                        raw_parts[1] = cleaned
+                        self.raw_lines[i] = ",".join(raw_parts)
+                        break
+        return True
+
+    def set_style_names(
+        self,
+        names: Dict[str, str],
+        *,
+        create_if_missing: bool = False,
+    ) -> List[str]:
+        """Update multiple style names and return sorted uppercase letters that changed."""
+        changed: List[str] = []
+        for letter in sorted(names.keys()):
+            if self.set_style_name(letter, names[letter], create_if_missing=create_if_missing):
+                changed.append((letter or "").strip().upper())
+        return changed
+
+    def remove_style(self, letter: str) -> bool:
+        """Remove a style (other than base style 'A') from `styles` and `raw_lines`."""
+        key = (letter or "").strip().upper()
+        if key == "A" or key not in self.styles:
+            return False
+        style = self.styles.pop(key)
+        for i, line in enumerate(self.raw_lines):
+            stripped = line.strip()
+            if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
+                first_tok = stripped.split(",", 1)[0].strip()
+                if first_tok.startswith("Style"):
+                    try:
+                        s_idx = int(first_tok[5:])
+                    except ValueError:
+                        continue
+                    if s_idx == style.index:
+                        end = i + 1
+                        while (
+                            end < len(self.raw_lines)
+                            and end < i + 3
+                            and self.raw_lines[end].strip()
+                            and not self.raw_lines[end].strip().startswith("Style")
+                        ):
+                            end += 1
+                        if end < len(self.raw_lines) and not self.raw_lines[end].strip():
+                            end += 1
+                        del self.raw_lines[i:end]
+                        break
+        return True
 
 
 @dataclass
@@ -1343,6 +1533,45 @@ class KbpProject:
         cur_line.display_start = min(cur_line.display_start, next_line.display_start)
         cur_line.display_end = max(cur_line.display_end, next_line.display_end)
         return True
+
+    def remove_styles(self, letters: Sequence[str]) -> Tuple[List[str], int]:
+        """
+        Remove the given style letters (never 'A') from `header` and move any lines using
+        them up to the next available remaining style (preserving fixed-text casing).
+        Returns `(affected_style_letters, reassigned_non_spacer_line_count)`.
+        """
+        remove_set = {
+            str(lt).strip().upper()
+            for lt in letters
+            if str(lt).strip() and str(lt).strip().upper() != "A"
+        }
+        if not remove_set:
+            return ([], 0)
+
+        removed_from_header: Set[str] = set()
+        for lt in sorted(remove_set, key=style_letter_to_index):
+            if self.header.remove_style(lt):
+                removed_from_header.add(lt)
+
+        remaining = sorted(
+            {k.upper() for k in self.header.styles.keys()} - remove_set,
+            key=style_letter_to_index,
+        ) or ["A"]
+
+        reassigned_from: Set[str] = set()
+        reassigned_count = 0
+        for page in self.pages:
+            for ln in page.lines:
+                orig_upper = (ln.style or "A").strip().upper()
+                if orig_upper in remove_set:
+                    target = next_available_style_up(orig_upper, remaining)
+                    ln.style = target.lower() if ln.is_fixed else target
+                    reassigned_from.add(orig_upper)
+                    if not ln.is_spacer:
+                        reassigned_count += 1
+
+        affected = sorted(removed_from_header | reassigned_from, key=style_letter_to_index)
+        return (affected, reassigned_count)
 
     def pick_duplicate_style(self, lines: Sequence[Line]) -> str:
         """Pick the next style letter after the highest style in ``lines`` (A→B→C→D→E→F→A)."""

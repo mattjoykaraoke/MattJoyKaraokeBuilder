@@ -1480,6 +1480,9 @@ class MainWindow(QMainWindow):
             and not label.startswith("Reset ")
             and not label.startswith("Apply Optimized")
             and not label.startswith("Update Margins")
+            and not label.startswith("Rename Style")
+            and not label.startswith("Remove Style")
+            and not label.startswith("Update Project Settings")
         ):
             self.project.optimize_windows(
                 optimized_lead_in_cs=self.display_view.optimized_lead_in_cs,

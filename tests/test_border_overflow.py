@@ -561,3 +561,441 @@ def test_wiping_settings_dialog_vertical_warnings_and_undo_redo(monkeypatch):
     finally:
         view.close()
 
+
+def test_wiping_settings_dialog_rename_styles_validation_and_undo_redo(monkeypatch):
+    _app()
+    from PySide6.QtWidgets import QDialog
+    from kbp_editor.audio import AudioEngine
+    from kbp_editor.history import HistoryManager
+    from kbp_editor.model import (
+        DEFAULT_KBP_STYLE_NAMES,
+        DUET_KBP_STYLE_NAMES,
+        KbpHeader,
+        KbpProject,
+        Line,
+        Page,
+        Syllable,
+    )
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES, DUET_KBP_HEADER_LINES
+    from kbp_editor.ui import wiping_view as wv_mod
+    from kbp_editor.ui.project_settings_dialog import ProjectSettingsDialog
+    from kbp_editor.ui.wiping_view import AddLineDialog, AddPageDialog, LyricsWipingView
+
+    raw_header = list(DEFAULT_KBP_HEADER_LINES)
+    style_end_idx = raw_header.index("  StyleEnd")
+    raw_header[style_end_idx:style_end_idx] = [
+        "  Style04,Imported Custom,1,2,3,4",
+        "    Arial,12,B,0",
+        "    2,2,2,2,0,0,0,L",
+        "",
+    ]
+    for i, ln in enumerate(raw_header):
+        if "Style00,Default," in ln:
+            raw_header[i] = ln.replace("Default", "Imported Lead")
+        elif "Style01,Male," in ln:
+            raw_header[i] = ln.replace("Male", "Imported Guest")
+
+    hdr = KbpHeader.parse(raw_header)
+    proj = KbpProject(
+        header=hdr,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "A", 100, 400, syllables=[Syllable("Hello", 120, 300)]),
+                    Line("C", "B", 100, 500, syllables=[Syllable("World", 320, 450)]),
+                ]
+            )
+        ],
+    )
+
+    audio = AudioEngine()
+    view = LyricsWipingView(audio)
+    try:
+        view.set_project(proj)
+        assert view._style_combo.itemText(0) == "[A] Imported Lead"
+        assert view._style_combo.itemText(1) == "[B] Imported Guest"
+        assert view._style_combo.itemText(4) == "[E] Imported Custom"
+
+        mutated_labels: List[str] = []
+        view.project_mutated.connect(lambda lbl: mutated_labels.append(lbl))
+
+        # 1) Validation, comma sanitization, Reset Defaults (preserves E), and Cancel
+        def _fake_exec_cancel(self_dlg: ProjectSettingsDialog):
+            assert list(self_dlg._style_name_edits.keys()) == ["A", "B", "C", "D", "E"]
+            assert self_dlg._ok_btn.isEnabled() is True
+
+            self_dlg._style_name_edits["A"].setText("   ")
+            assert self_dlg._ok_btn.isEnabled() is False
+            assert self_dlg._styles_error_lbl.isHidden() is False
+
+            self_dlg._style_name_edits["A"].setText("Main, Singer")
+            assert self_dlg._ok_btn.isEnabled() is True
+            assert self_dlg._styles_error_lbl.isHidden() is True
+            assert self_dlg.style_names()["A"] == "Main Singer"
+
+            self_dlg._reset_styles_btn.click()
+            for lt, def_name in DEFAULT_KBP_STYLE_NAMES.items():
+                assert self_dlg.style_names()[lt] == def_name
+            assert self_dlg.style_names()["E"] == "Imported Custom"
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_cancel)
+        view._settings_btn.click()
+        assert proj.header.styles["A"].name == "Imported Lead"
+        assert proj.header.styles["E"].name == "Imported Custom"
+        assert mutated_labels == []
+
+        # 2) Single style rename + HistoryManager undo/redo
+        history = HistoryManager(proj)
+
+        def _fake_exec_rename_one(self_dlg: ProjectSettingsDialog):
+            self_dlg._style_name_edits["A"].setText("Taylor")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_rename_one)
+        view._settings_btn.click()
+        assert proj.header.styles["A"].name == "Taylor"
+        assert view._style_combo.itemText(0) == "[A] Taylor"
+        assert mutated_labels[-1] == "Rename Style [A]"
+        history.push(mutated_labels[-1], proj)
+
+        # 3) Multi-style rename
+        def _fake_exec_rename_multi(self_dlg: ProjectSettingsDialog):
+            self_dlg._style_name_edits["B"].setText("Ed Sheeran")
+            self_dlg._style_name_edits["E"].setText("Harmony")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_rename_multi)
+        view._settings_btn.click()
+        assert proj.header.styles["B"].name == "Ed Sheeran"
+        assert proj.header.styles["E"].name == "Harmony"
+        assert view._style_combo.itemText(1) == "[B] Ed Sheeran"
+        assert view._style_combo.itemText(4) == "[E] Harmony"
+        assert mutated_labels[-1] == "Rename Styles ([B], [E])"
+        history.push(mutated_labels[-1], proj)
+
+        # 4) Combined margins + style rename
+        def _fake_exec_both(self_dlg: ProjectSettingsDialog):
+            self_dlg._top_spin.setValue(4)
+            self_dlg._style_name_edits["C"].setText("Chorus")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_both)
+        view._settings_btn.click()
+        assert proj.header.margins == (2, 2, 4, 12)
+        assert proj.header.styles["C"].name == "Chorus"
+        assert mutated_labels[-1] == "Update Project Settings (Margins, Styles)"
+        history.push(mutated_labels[-1], proj)
+
+        # Undo all the way back to original imported names
+        undone1 = history.undo()
+        assert undone1 is not None and undone1.header.styles["C"].name == "Female"
+        undone2 = history.undo()
+        assert undone2 is not None and undone2.header.styles["B"].name == "Imported Guest"
+        undone3 = history.undo()
+        assert undone3 is not None and undone3.header.styles["A"].name == "Imported Lead"
+        view.set_project(undone3, preserve_view=True)
+        assert view._style_combo.itemText(0) == "[A] Imported Lead"
+
+        redone = history.redo()
+        assert redone is not None and redone.header.styles["A"].name == "Taylor"
+
+        # 5) AddLineDialog & AddPageDialog display renamed styles while returning style letter
+        add_line_dlg = AddLineDialog(0.0, header=proj.header)
+        try:
+            assert add_line_dlg._style_combo.itemText(0) == "[A] Taylor"
+            assert add_line_dlg._style_combo.itemText(1) == "[B] Ed Sheeran"
+            add_line_dlg._style_combo.setCurrentIndex(1)
+            assert add_line_dlg.style_letter == "B"
+            add_line_dlg._fixed_cb.setChecked(True)
+            assert add_line_dlg.style_letter == "b"
+        finally:
+            add_line_dlg.close()
+
+        add_page_dlg = AddPageDialog(0.0, header=proj.header)
+        try:
+            assert add_page_dlg._style_combo.itemText(0) == "[A] Taylor"
+            assert add_page_dlg._style_combo.itemText(2) == "[C] Chorus"
+            add_page_dlg._style_combo.setCurrentIndex(2)
+            assert add_page_dlg.style_letter == "C"
+        finally:
+            add_page_dlg.close()
+
+        # 6) Duet mode Reset Defaults uses DUET_KBP_STYLE_NAMES
+        duet_hdr = KbpHeader.parse(DUET_KBP_HEADER_LINES)
+        duet_hdr.set_style_names({"A": "Custom 1", "B": "Custom 2"})
+        duet_dlg = ProjectSettingsDialog(duet_hdr, duet_mode=True)
+        try:
+            assert duet_dlg._reset_styles_btn.isEnabled() is True
+            duet_dlg._reset_styles_btn.click()
+            for lt, def_name in DUET_KBP_STYLE_NAMES.items():
+                assert duet_dlg.style_names()[lt] == def_name
+            assert duet_dlg._reset_styles_btn.isEnabled() is False
+        finally:
+            duet_dlg.close()
+    finally:
+        view.close()
+
+
+def test_wiping_settings_dialog_define_style_e_and_add_style_g(monkeypatch, tmp_path):
+    _app()
+    from PySide6.QtWidgets import QDialog
+    from kbp_editor.ass_export import convert_project_to_ass
+    from kbp_editor.audio import AudioEngine
+    from kbp_editor.history import HistoryManager
+    from kbp_editor.model import KbpHeader, KbpProject, Line, Page, Syllable
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+    from kbp_editor.ui import wiping_view as wv_mod
+    from kbp_editor.ui.project_settings_dialog import ProjectSettingsDialog
+    from kbp_editor.ui.wiping_view import LyricsWipingView
+
+    # Standard A..D header with a line assigned to [E]
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    assert set(hdr.styles.keys()) == {"A", "B", "C", "D"}
+    proj = KbpProject(
+        header=hdr,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "A", 100, 400, syllables=[Syllable("Lead", 120, 300)]),
+                    Line("C", "E", 100, 500, syllables=[Syllable("Backing", 320, 450)]),
+                ]
+            )
+        ],
+    )
+
+    audio = AudioEngine()
+    view = LyricsWipingView(audio)
+    try:
+        view.set_project(proj)
+        mutated_labels: List[str] = []
+        view.project_mutated.connect(lambda lbl: mutated_labels.append(lbl))
+
+        # 1) Leaving [E] (and newly added [F]) blank does not disable OK or mutate the header
+        def _fake_exec_unchanged(self_dlg: ProjectSettingsDialog):
+            assert list(self_dlg._style_name_edits.keys()) == ["A", "B", "C", "D", "E"]
+            assert "Used in project" in self_dlg._style_name_edits["E"].placeholderText()
+            self_dlg._add_style_btn.click()
+            assert "F" in self_dlg._style_name_edits
+            assert "Optional" in self_dlg._style_name_edits["F"].placeholderText()
+            assert self_dlg._ok_btn.isEnabled() is True
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_unchanged)
+        view._settings_btn.click()
+        assert set(proj.header.styles.keys()) == {"A", "B", "C", "D"}
+        assert mutated_labels == []
+
+        # 2) Define [E], click + Add Style twice to add [F] and [G], name [G], and verify persistence + ASS + undo/redo
+        history = HistoryManager(proj)
+
+        def _fake_exec_add_eg(self_dlg: ProjectSettingsDialog):
+            self_dlg._style_name_edits["E"].setText("Harmony")
+            self_dlg._add_style_btn.click()
+            self_dlg._add_style_btn.click()
+            assert "G" in self_dlg._style_name_edits
+            self_dlg._style_name_edits["G"].setText("Guitar Solo")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_add_eg)
+        view._settings_btn.click()
+
+        assert "E" in proj.header.styles and proj.header.styles["E"].name == "Harmony"
+        assert "G" in proj.header.styles and proj.header.styles["G"].name == "Guitar Solo"
+        assert "F" not in proj.header.styles
+        assert "  Style04,Harmony,1,2,3,4" in proj.header.raw_lines
+        assert "  Style06,Guitar Solo,1,2,3,4" in proj.header.raw_lines
+        assert view._style_combo.itemText(4) == "[E] Harmony"
+        assert view._style_combo.itemText(6) == "[G] Guitar Solo"
+        assert mutated_labels[-1] == "Rename Styles ([E], [G])"
+
+        history.push(mutated_labels[-1], proj)
+
+        out_ass = tmp_path / "style_eg.ass"
+        convert_project_to_ass(proj, out_ass)
+        ass_txt = out_ass.read_text(encoding="utf_8_sig")
+        assert "Style: Style05_Harmony," in ass_txt
+        assert "Style: Style07_Guitar Solo," in ass_txt
+        assert "Dialogue: 0,0:00:00.80,0:00:04.80,Style05_Harmony," in ass_txt
+
+        undone = history.undo()
+        assert undone is not None
+        assert set(undone.header.styles.keys()) == {"A", "B", "C", "D"}
+        redone = history.redo()
+        assert redone is not None
+        assert redone.header.styles["E"].name == "Harmony"
+        assert redone.header.styles["G"].name == "Guitar Solo"
+    finally:
+        view.close()
+
+
+def test_wiping_settings_dialog_remove_style_warns_and_moves_lines_up(monkeypatch):
+    _app()
+    from PySide6.QtWidgets import QDialog, QMessageBox
+    from kbp_editor.audio import AudioEngine
+    from kbp_editor.history import HistoryManager
+    from kbp_editor.model import KbpHeader, KbpProject, Line, Page, Syllable
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+    from kbp_editor.ui import project_settings_dialog as psd_mod
+    from kbp_editor.ui import wiping_view as wv_mod
+    from kbp_editor.ui.project_settings_dialog import ProjectSettingsDialog
+    from kbp_editor.ui.wiping_view import LyricsWipingView
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr.set_style_name("E", "Backing", create_if_missing=True)
+    proj = KbpProject(
+        header=hdr,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "A", 100, 300, syllables=[Syllable("Lead", 120, 200)]),
+                    Line("C", "E", 300, 500, syllables=[Syllable("Back", 320, 400)]),
+                    Line("C", "e", 300, 500, syllables=[Syllable("Tag", 300, 300)]),
+                ]
+            )
+        ],
+    )
+
+    audio = AudioEngine()
+    view = LyricsWipingView(audio)
+    try:
+        view.set_project(proj)
+        mutated_labels: List[str] = []
+        view.project_mutated.connect(lambda lbl: mutated_labels.append(lbl))
+
+        warnings_seen: List[str] = []
+        warning_reply = QMessageBox.StandardButton.Cancel
+
+        def _fake_warning(_parent, _title, text, *_args, **_kwargs):
+            warnings_seen.append(text)
+            return warning_reply
+
+        monkeypatch.setattr(psd_mod.QMessageBox, "warning", _fake_warning)
+
+        # 1) [A] cannot be removed; unused [D] removes without warning; [E] warns and Cancel keeps [E]
+        def _fake_exec_unused_and_cancel(self_dlg: ProjectSettingsDialog):
+            assert self_dlg._style_remove_btns["A"].isEnabled() is False
+            self_dlg._style_remove_btns["D"].click()
+            assert "D" not in self_dlg._style_name_edits
+            assert warnings_seen == []
+
+            self_dlg._style_remove_btns["E"].click()
+            assert len(warnings_seen) == 1
+            assert "2 lines" in warnings_seen[0]
+            assert "[E]" in warnings_seen[0]
+            assert "[C]" in warnings_seen[0]  # D was already removed, so next up is C
+            assert "E" in self_dlg._style_name_edits
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_unused_and_cancel)
+        history = HistoryManager(proj)
+        view._settings_btn.click()
+        assert "D" not in proj.header.styles
+        assert "E" in proj.header.styles
+        assert proj.pages[0].lines[1].style == "E"
+        assert mutated_labels[-1] == "Remove Style [D]"
+        history.push(mutated_labels[-1], proj)
+
+        # 2) Confirm warning on [E] -> removes [E], moves E->C and e->c, updates combo & tree, and supports undo/redo
+        warning_reply = QMessageBox.StandardButton.Yes
+        warnings_seen.clear()
+
+        def _fake_exec_confirm_e(self_dlg: ProjectSettingsDialog):
+            self_dlg._style_remove_btns["E"].click()
+            assert len(warnings_seen) == 1
+            assert "2 lines" in warnings_seen[0]
+            assert "[C]" in warnings_seen[0]
+            assert "E" not in self_dlg._style_name_edits
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_confirm_e)
+        view._settings_btn.click()
+
+        assert "E" not in proj.header.styles
+        assert proj.pages[0].lines[1].style == "C"
+        assert proj.pages[0].lines[2].style == "c"
+        assert proj.pages[0].lines[2].is_fixed is True
+        assert view._style_combo.itemText(4) == "Style [E]"
+        assert "[C]" in view._item_by_coord[(0, 1)].text(0)
+        assert mutated_labels[-1] == "Remove Style [E]"
+        history.push(mutated_labels[-1], proj)
+
+        undone = history.undo()
+        assert undone is not None
+        assert "E" in undone.header.styles
+        assert undone.pages[0].lines[1].style == "E"
+        assert undone.pages[0].lines[2].style == "e"
+        redone = history.redo()
+        assert redone is not None
+        assert "E" not in redone.header.styles
+        assert redone.pages[0].lines[1].style == "C"
+
+        # 3) Removing an undefined-but-used [E] also warns and moves its line up to [D]
+        hdr_undef = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+        proj_undef = KbpProject(
+            header=hdr_undef,
+            pages=[
+                Page(
+                    lines=[
+                        Line("C", "A", 100, 300, syllables=[Syllable("Lead", 120, 200)]),
+                        Line("C", "E", 300, 500, syllables=[Syllable("Orphan", 320, 400)]),
+                    ]
+                )
+            ],
+        )
+        view.set_project(proj_undef)
+        warnings_seen.clear()
+
+        def _fake_exec_undef_e(self_dlg: ProjectSettingsDialog):
+            assert "E" in self_dlg._style_name_edits
+            self_dlg._style_remove_btns["E"].click()
+            assert len(warnings_seen) == 1
+            assert "1 line" in warnings_seen[0]
+            assert "[D]" in warnings_seen[0]
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_undef_e)
+        view._settings_btn.click()
+        assert proj_undef.pages[0].lines[1].style == "D"
+        assert mutated_labels[-1] == "Remove Style [E]"
+    finally:
+        view.close()
+
+
+def test_project_settings_dialog_add_remove_style_no_overlap():
+    app = _app()
+    from kbp_editor.model import KbpHeader
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+    from kbp_editor.ui.project_settings_dialog import ProjectSettingsDialog
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    dlg = ProjectSettingsDialog(hdr)
+    try:
+        dlg.show()
+        app.processEvents()
+        init_scroll_h = dlg._styles_scroll.height()
+        assert dlg._styles_scroll.geometry().bottom() < dlg._add_style_btn.geometry().top()
+        assert dlg._styles_scroll.geometry().bottom() < dlg._reset_styles_btn.geometry().top()
+
+        for expected_letter in ("E", "F", "G", "H"):
+            dlg._add_style_btn.click()
+            app.processEvents()
+            assert expected_letter in dlg._style_name_edits
+            assert dlg._style_row_widgets[expected_letter].height() >= 20
+            if len(dlg._style_name_edits) <= 6:
+                assert dlg._styles_grid_container.height() <= dlg._styles_scroll.height()
+            assert dlg._styles_scroll.geometry().bottom() < dlg._add_style_btn.geometry().top()
+            assert dlg._styles_scroll.geometry().bottom() < dlg._reset_styles_btn.geometry().top()
+
+        for lt in ("H", "G", "F", "E"):
+            dlg._style_remove_btns[lt].click()
+            app.processEvents()
+            assert lt not in dlg._style_name_edits
+            assert dlg._styles_scroll.geometry().bottom() < dlg._add_style_btn.geometry().top()
+            assert dlg._styles_scroll.geometry().bottom() < dlg._reset_styles_btn.geometry().top()
+
+        assert dlg._styles_scroll.height() == init_scroll_h
+    finally:
+        dlg.close()
+
+
