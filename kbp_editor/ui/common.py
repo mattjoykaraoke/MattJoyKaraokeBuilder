@@ -17,6 +17,9 @@ VIDEO_LOGICAL_W = 1920.0
 VIDEO_LOGICAL_H = 1080.0
 VIDEO_CDG_SCALE_X = VIDEO_LOGICAL_W / 300.0
 VIDEO_CDG_SCALE_Y = VIDEO_LOGICAL_H / 216.0
+VIDEO_CDG_BORDER_X = 6.0
+VIDEO_CDG_BORDER_Y = 12.0
+VIDEO_CDG_LINE_HEIGHT = 19.0
 VIDEO_ASS_SCALE = min(VIDEO_CDG_SCALE_X, VIDEO_CDG_SCALE_Y)
 VIDEO_ASS_FONT_FACTOR = 1.4
 BORDER_NEAR_RATIO = 0.95
@@ -28,8 +31,8 @@ _FONT_HEIGHT_RATIO_CACHE: Dict[Tuple[str, bool, bool], float] = {}
 def video_safe_bounds(header: KbpHeader) -> Tuple[float, float, float]:
     """Return `(safe_x_left, safe_x_right, usable_w)` in 1920x1080 16:9 logical coordinates."""
     margin_l, margin_r, _margin_t, _line_spacing = header.margins
-    safe_x_left = (6.0 + margin_l) * VIDEO_CDG_SCALE_X
-    safe_x_right = VIDEO_LOGICAL_W - (6.0 + margin_r) * VIDEO_CDG_SCALE_X
+    safe_x_left = (VIDEO_CDG_BORDER_X + margin_l) * VIDEO_CDG_SCALE_X
+    safe_x_right = VIDEO_LOGICAL_W - (VIDEO_CDG_BORDER_X + margin_r) * VIDEO_CDG_SCALE_X
     usable_w = max(200.0, safe_x_right - safe_x_left)
     return safe_x_left, safe_x_right, usable_w
 
@@ -37,6 +40,21 @@ def video_safe_bounds(header: KbpHeader) -> Tuple[float, float, float]:
 def video_usable_width(header: KbpHeader) -> float:
     """Return the usable 16:9 (1920x1080) horizontal safe width matching `kbputils` margins."""
     return video_safe_bounds(header)[2]
+
+
+def video_vertical_safe_bounds(header: KbpHeader) -> Tuple[float, float, float]:
+    """Return `(safe_y_top, safe_y_bottom, usable_h)` in 1920x1080 16:9 logical coordinates."""
+    _margin_l, _margin_r, margin_t, _line_spacing = header.margins
+    safe_y_top = (VIDEO_CDG_BORDER_Y + margin_t) * VIDEO_CDG_SCALE_Y
+    safe_y_bottom = VIDEO_LOGICAL_H - VIDEO_CDG_BORDER_Y * VIDEO_CDG_SCALE_Y
+    usable_h = max(0.0, safe_y_bottom - safe_y_top)
+    return safe_y_top, safe_y_bottom, usable_h
+
+
+def video_row_pitch(header: KbpHeader) -> float:
+    """Return vertical distance between consecutive rows in 1920x1080 logical pixels."""
+    _margin_l, _margin_r, _margin_t, line_spacing = header.margins
+    return (line_spacing + VIDEO_CDG_LINE_HEIGHT) * VIDEO_CDG_SCALE_Y
 
 
 def video_ass_fontsize(style: KbpStyle) -> float:
@@ -88,6 +106,43 @@ def measure_line_16_9(text: str, header: KbpHeader, style_letter: str = "A") -> 
     fm = QFontMetricsF(font)
     disp = text.upper() if style.uppercase == "U" else text
     return fm.horizontalAdvance(disp), usable_w, style
+
+
+def line_vertical_bounds_16_9(
+    row_idx: int,
+    header: KbpHeader,
+    style_letter: str = "A",
+    offset_y: int = 0,
+) -> Tuple[float, float, bool]:
+    """
+    Compute `(line_top, line_bottom, is_v_overflow)` in 1920x1080 16:9 logical pixels
+    matching `kbputils.AssConverter.get_pos(..., border=True)`.
+    """
+    _margin_l, _margin_r, margin_t, _line_spacing = header.margins
+    _safe_y_top, safe_y_bottom, _usable_h = video_vertical_safe_bounds(header)
+    row_pitch = video_row_pitch(header)
+    style = header.get_style((style_letter or "A").upper())
+    font = make_video_font(style, scale=1.0)
+    line_h = QFontMetricsF(font).height()
+    line_top = (VIDEO_CDG_BORDER_Y + margin_t + offset_y) * VIDEO_CDG_SCALE_Y + row_idx * row_pitch
+    line_bottom = line_top + line_h
+    cdg_top_border = VIDEO_CDG_BORDER_Y * VIDEO_CDG_SCALE_Y
+    is_v_overflow = (line_top < cdg_top_border - 0.5) or (line_bottom > safe_y_bottom + 0.5)
+    return line_top, line_bottom, is_v_overflow
+
+
+def max_lines_per_page_16_9(header: KbpHeader, style_letter: str = "A") -> int:
+    """Return the maximum number of lines (`offset_y=0`) that fit vertically in the 16:9 safe box."""
+    safe_y_top, safe_y_bottom, _usable_h = video_vertical_safe_bounds(header)
+    cdg_top_border = VIDEO_CDG_BORDER_Y * VIDEO_CDG_SCALE_Y
+    style = header.get_style((style_letter or "A").upper())
+    line_h = QFontMetricsF(make_video_font(style, scale=1.0)).height()
+    if safe_y_top < cdg_top_border - 0.5 or (safe_y_top + line_h) > (safe_y_bottom + 0.5):
+        return 0
+    row_pitch = video_row_pitch(header)
+    if row_pitch <= 0:
+        return 1
+    return max(0, 1 + int((safe_y_bottom + 0.5 - (safe_y_top + line_h)) // row_pitch))
 
 
 def repo_root() -> Path:

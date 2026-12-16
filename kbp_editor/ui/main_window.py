@@ -626,8 +626,14 @@ class MainWindow(QMainWindow):
         self.wiping_view.play_word_requested.connect(self.audio.play_range)
         self.wiping_view.word_adjust_mode_changed.connect(self._on_word_adjust_mode_changed)
         self.wiping_view.border_warnings_changed.connect(self._on_border_warnings_changed)
+        self.wiping_view.margins_preview_changed.connect(self._on_margins_preview_changed)
 
     def _on_border_warnings_changed(self) -> None:
+        if self.preview_win.isVisible():
+            self.preview_win.canvas.update()
+
+    def _on_margins_preview_changed(self) -> None:
+        self.preview_win.canvas.invalidate_cache()
         if self.preview_win.isVisible():
             self.preview_win.canvas.update()
 
@@ -1469,14 +1475,19 @@ class MainWindow(QMainWindow):
             return
         if self.project.duet_mode and not label.startswith("Reset ") and not label.startswith("Disable Duet"):
             self.project.apply_duet_zone_offsets()
-        if self.wiping_view.auto_reset_display_enabled and not label.startswith("Reset ") and not label.startswith("Apply Optimized"):
+        if (
+            self.wiping_view.auto_reset_display_enabled
+            and not label.startswith("Reset ")
+            and not label.startswith("Apply Optimized")
+            and not label.startswith("Update Margins")
+        ):
             self.project.optimize_windows(
                 optimized_lead_in_cs=self.display_view.optimized_lead_in_cs,
                 gap_threshold_cs=self.display_view.gap_threshold_cs,
             )
         self.history.push(label, self.project)
         self.wiping_view.canvas.invalidate_layout_cache()
-        if any(k in label for k in ("Duet", "Style", "Fixed", "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ")):
+        if any(k in label for k in ("Duet", "Style", "Fixed", "Margins", "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ")):
             self.preview_win.canvas.invalidate_cache()
             self.wiping_view.set_project(self.project, preserve_view=True)
             self._rebuild_page_buttons()

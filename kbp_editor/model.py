@@ -22,6 +22,7 @@ def is_non_alnum_glyph_text(text: str) -> bool:
     if not stripped:
         return False
     return not any(ch.isalnum() for ch in stripped)
+DEFAULT_KBP_MARGINS: Tuple[int, int, int, int] = (2, 2, 7, 12)  # L, R, T, Line Spacing
 DEFAULT_KBP_COMMENTS: Tuple[str, ...] = (
     "Hacked by Matt Joy",
     "github.com/mattjoykaraoke",
@@ -192,7 +193,7 @@ class KbpHeader:
     raw_lines: List[str]
     palette: List[Tuple[int, int, int]] = field(default_factory=list)
     styles: Dict[str, KbpStyle] = field(default_factory=dict)
-    margins: Tuple[int, int, int, int] = (2, 2, 7, 12)  # L, R, T, Line Spacing
+    margins: Tuple[int, int, int, int] = DEFAULT_KBP_MARGINS  # L, R, T, Line Spacing
     border_color_idx: int = 0
     detail_level: int = 2
     title: str = ""
@@ -405,6 +406,44 @@ class KbpHeader:
         """Populate the default KBS Comments block if no comments are currently set."""
         if not self.comments:
             self.set_comments(default_lines)
+
+    def set_margins(self, left: int, right: int, top: int, spacing: int) -> None:
+        """Update KBP margins (L, R, T, Line Spacing) in both `margins` and `raw_lines`."""
+        vals = (int(left), int(right), int(top), int(spacing))
+        self.margins = vals
+        formatted = f"{vals[0]},{vals[1]},{vals[2]},{vals[3]}"
+
+        for i, line in enumerate(self.raw_lines):
+            if line.strip().startswith("'Margins"):
+                if i + 1 < len(self.raw_lines):
+                    next_line = self.raw_lines[i + 1]
+                    pad_len = len(next_line) - len(next_line.lstrip(" \t"))
+                    indent = next_line[:pad_len] if pad_len > 0 else "  "
+                    self.raw_lines[i + 1] = f"{indent}{formatted}"
+                else:
+                    self.raw_lines.append(f"  {formatted}")
+                return
+
+        block = ["'Margins : L,R,T,Line Spacing", f"  {formatted}", ""]
+        for anchor in ("'Other:", "'--- Track Information ---"):
+            for i, line in enumerate(self.raw_lines):
+                if line.strip().startswith(anchor):
+                    self.raw_lines[i:i] = block
+                    return
+        for i, line in enumerate(self.raw_lines):
+            if line.strip() == "StyleEnd":
+                insert_at = i + 1
+                while insert_at < len(self.raw_lines) and not self.raw_lines[insert_at].strip():
+                    insert_at += 1
+                self.raw_lines[insert_at:insert_at] = block
+                return
+        if self.raw_lines and self.raw_lines[-1].strip():
+            self.raw_lines.append("")
+        self.raw_lines.extend(block[:-1])
+
+    def reset_margins(self) -> None:
+        """Reset KBP margins to the default KBS values `(2, 2, 7, 12)`."""
+        self.set_margins(*DEFAULT_KBP_MARGINS)
 
 
 @dataclass

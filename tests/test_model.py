@@ -998,6 +998,89 @@ def test_kbp_load_cleans_mid_syllable_underscores_but_preserves_progress_bars(tm
     assert "Me_tirar" not in saved_text
 
 
+def test_header_set_margins_round_trip_and_ass_export(tmp_path):
+    from kbp_editor.ass_export import convert_project_to_ass
+    from kbp_editor.model import DEFAULT_KBP_MARGINS, KbpHeader, KbpProject, Line, Page, Syllable
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    assert hdr.margins == DEFAULT_KBP_MARGINS
+
+    hdr.set_margins(4, 5, 1, 0)
+    assert hdr.margins == (4, 5, 1, 0)
+    assert "  4,5,1,0" in hdr.raw_lines
+
+    proj = KbpProject(
+        header=hdr,
+        pages=[
+            Page(
+                lines=[
+                    Line("L", "A", 100, 500, syllables=[Syllable("Row ", 120, 200), Syllable("One", 200, 280)]),
+                    Line("L", "A", 100, 500, syllables=[Syllable("Row ", 300, 380), Syllable("Two", 380, 460)]),
+                ]
+            )
+        ],
+    )
+    saved_kbp = tmp_path / "custom_margins.kbp"
+    proj.save(saved_kbp)
+    reloaded = KbpProject.load(saved_kbp)
+    assert reloaded.header.margins == (4, 5, 1, 0)
+
+    # Export to .ass with custom margins vs defaults and verify kbputils respects them
+    custom_ass = tmp_path / "custom.ass"
+    convert_project_to_ass(reloaded, custom_ass)
+    custom_txt = custom_ass.read_text(encoding="utf_8_sig")
+    # Row 0 L: x=(6+4)*6.4=64, y=(12+1)*5=65; Row 1 L: y=(12+1+19+0)*5=160
+    assert r"\pos(64,65)" in custom_txt
+    assert r"\pos(64,160)" in custom_txt
+
+    reloaded.header.reset_margins()
+    assert reloaded.header.margins == DEFAULT_KBP_MARGINS
+    default_ass = tmp_path / "default.ass"
+    convert_project_to_ass(reloaded, default_ass)
+    default_txt = default_ass.read_text(encoding="utf_8_sig")
+    # Row 0 L: x=(6+2)*6.4=51.2->51, y=(12+7)*5=95; Row 1 L: y=(12+7+19+12)*5=250
+    assert r"\pos(51,95)" in default_txt
+    assert r"\pos(51,250)" in default_txt
+
+
+def test_header_set_margins_inserts_section_when_missing(tmp_path):
+    from kbp_editor.model import KbpHeader, KbpProject, Line, Page, Syllable
+
+    raw_no_margins = [
+        "-----------------------------",
+        "KARAOKE BUILDER STUDIO",
+        "HEADERV2",
+        "'Palette Colours (0-15)",
+        "  055,FFF,000,E70,940",
+        "  Style00,Default,1,2,3,4",
+        "    Arial,12,B,0",
+        "    2,2,2,2,0,0,0,L",
+        "  StyleEnd",
+        "'Other: Border Colour,Detail Level",
+        "  0,2",
+        "Status    1",
+        "Title     No Margins",
+        "Artist    Test",
+        "-----------------------------",
+    ]
+    hdr = KbpHeader.parse(raw_no_margins)
+    hdr.set_margins(1, 3, 2, 0)
+    assert hdr.margins == (1, 3, 2, 0)
+    assert "'Margins : L,R,T,Line Spacing" in hdr.raw_lines
+    assert "  1,3,2,0" in hdr.raw_lines
+
+    proj = KbpProject(
+        header=hdr,
+        pages=[Page(lines=[Line("C", "A", 100, 300, syllables=[Syllable("Test", 120, 200)])])],
+    )
+    out = tmp_path / "inserted_margins.kbp"
+    proj.save(out)
+    reloaded = KbpProject.load(out)
+    assert reloaded.header.margins == (1, 3, 2, 0)
+
+
+
 
 
 

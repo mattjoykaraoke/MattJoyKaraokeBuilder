@@ -46,11 +46,13 @@ from .common import (
     BORDER_OVERFLOW_RATIO,
     WaveformTileCache,
     format_time_cs,
+    line_vertical_bounds_16_9,
     make_ribbon_divider,
     make_ribbon_section,
     measure_line_16_9,
     style_palette,
 )
+from .project_settings_dialog import ProjectSettingsDialog
 
 
 RULER_H = 26
@@ -1794,6 +1796,7 @@ class LyricsWipingView(QWidget):
     viewport_changed = Signal(float, float)
     auto_reset_display_changed = Signal(bool)
     border_warnings_changed = Signal()
+    margins_preview_changed = Signal()
 
     def __init__(self, audio: AudioEngine, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1968,6 +1971,31 @@ class LyricsWipingView(QWidget):
             lambda: self._prepend_glyph("••", 68),
         )
         ribbon_layout.addLayout(sec_glyphs)
+        ribbon_layout.addWidget(_make_divider())
+
+        # Section 6: Settings (extensible project settings pop-up)
+        sec_settings = QVBoxLayout()
+        sec_settings.setContentsMargins(0, 0, 0, 0)
+        sec_settings.setSpacing(3)
+        settings_title = QLabel("Settings", ribbon)
+        settings_title.setProperty("class", "secTitle")
+        settings_title.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: bold;")
+        settings_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sec_settings.addWidget(settings_title)
+
+        settings_btn_row = QHBoxLayout()
+        settings_btn_row.setContentsMargins(0, 0, 0, 0)
+        settings_btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._settings_btn = QPushButton("⚙", ribbon)
+        self._settings_btn.setFixedSize(40, 40)
+        self._settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._settings_btn.setStyleSheet("QPushButton { font-size: 16px; padding: 0px; }")
+        self._settings_btn.setToolTip("Project Settings (Top Margin & Line Spacing…)")
+        self._settings_btn.setEnabled(False)
+        self._settings_btn.clicked.connect(self._open_project_settings)
+        settings_btn_row.addWidget(self._settings_btn)
+        sec_settings.addLayout(settings_btn_row, 1)
+        ribbon_layout.addLayout(sec_settings)
         ribbon_layout.addStretch()
 
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -2065,6 +2093,7 @@ class LyricsWipingView(QWidget):
         old_tree_scroll = self._line_tree.verticalScrollBar().value() if preserve_view else 0
 
         self.project = project
+        self._settings_btn.setEnabled(project is not None)
         self.canvas.project = project
         self.canvas.invalidate_layout_cache()
         self._rebuild_tree(
@@ -2128,6 +2157,7 @@ class LyricsWipingView(QWidget):
                         child,
                         line,
                         ignored=bool(page.ignore_border_warnings),
+                        row_idx=l_idx,
                     )
                     page_item.addChild(child)
                     self._item_by_coord[(p_idx, l_idx)] = child
@@ -2190,21 +2220,37 @@ class LyricsWipingView(QWidget):
         else:
             item.setForeground(0, QBrush(QColor(232, 236, 244)))
 
-    def _line_border_info(self, line: Line, ignored: bool = False) -> Tuple[str, int, str]:
+    def _line_border_details(
+        self, line: Line, ignored: bool = False, row_idx: Optional[int] = None
+    ) -> Tuple[str, int, str, bool, bool]:
         if line.is_spacer or not self.project:
-            return "ok", 0, ""
+            return "ok", 0, "", False, False
         line_w, usable_w, style_used = measure_line_16_9(line.full_text, self.project.header, line.style)
         ratio = line_w / usable_w if usable_w > 0 else 0.0
         pct = int(round(ratio * 100))
         font_desc = f"{style_used.font_name} {style_used.font_size}pt"
+        is_h_over = ratio > BORDER_OVERFLOW_RATIO
+        is_v_over = False
+        if row_idx is not None:
+            _, _, is_v_over = line_vertical_bounds_16_9(
+                row_idx, self.project.header, line.style, offset_y=line.offset_y
+            )
         if ignored:
             status = "ignored"
-        elif ratio > BORDER_OVERFLOW_RATIO:
+        elif is_h_over or is_v_over:
             status = "over"
         elif ratio >= BORDER_NEAR_RATIO:
             status = "near"
         else:
             status = "ok"
+        return status, pct, font_desc, is_h_over, is_v_over
+
+    def _line_border_info(
+        self, line: Line, ignored: bool = False, row_idx: Optional[int] = None
+    ) -> Tuple[str, int, str]:
+        status, pct, font_desc, _is_h_over, _is_v_over = self._line_border_details(
+            line, ignored=ignored, row_idx=row_idx
+        )
         return status, pct, font_desc
 
     def _apply_line_item_presentation(
@@ -2212,9 +2258,12 @@ class LyricsWipingView(QWidget):
         item: QTreeWidgetItem,
         line: Line,
         ignored: bool = False,
+        row_idx: Optional[int] = None,
     ) -> None:
         base_text = self._format_line_item_text(line)
-        status, pct, font_desc = self._line_border_info(line, ignored=ignored)
+        status, pct, font_desc, is_h_over, is_v_over = self._line_border_details(
+            line, ignored=ignored, row_idx=row_idx
+        )
         is_style_a = (line.style or "A").upper() == "A"
 
         if status == "over":
@@ -2224,7 +2273,19 @@ class LyricsWipingView(QWidget):
                 item.setForeground(0, QBrush(QColor(254, 202, 202)))
             else:
                 self._style_line_item(item, line)
-            item.setToolTip(0, f"16:9 width: {pct}% ({font_desc}) — Exceeds 16:9 border!")
+            if is_h_over and is_v_over and row_idx is not None:
+                tip = (
+                    f"16:9 width: {pct}% ({font_desc}) — Exceeds 16:9 horizontal & vertical border "
+                    f"(line {row_idx + 1} outside safe height)!"
+                )
+            elif is_v_over and not is_h_over and row_idx is not None:
+                tip = (
+                    f"16:9 width: {pct}% ({font_desc}) — Exceeds 16:9 vertical border "
+                    f"(line {row_idx + 1} outside safe height)!"
+                )
+            else:
+                tip = f"16:9 width: {pct}% ({font_desc}) — Exceeds 16:9 border!"
+            item.setToolTip(0, tip)
         elif status == "near":
             item.setText(0, f"⚠ {base_text}")
             item.setBackground(0, QBrush(QColor(120, 53, 15, 92)))
@@ -2239,7 +2300,7 @@ class LyricsWipingView(QWidget):
             self._style_line_item(item, line)
             if line.is_spacer:
                 item.setToolTip(0, "")
-            elif status == "ignored" and pct >= int(round(BORDER_NEAR_RATIO * 100)):
+            elif status == "ignored" and (pct >= int(round(BORDER_NEAR_RATIO * 100)) or is_v_over):
                 item.setToolTip(
                     0,
                     f"16:9 width: {pct}% ({font_desc}) — Border warnings ignored for this page (right-click page header to restore)",
@@ -2260,8 +2321,8 @@ class LyricsWipingView(QWidget):
 
         over_count = sum(
             1
-            for ln in page.lines
-            if not ln.is_spacer and self._line_border_info(ln, ignored=False)[0] == "over"
+            for idx, ln in enumerate(page.lines)
+            if not ln.is_spacer and self._line_border_info(ln, ignored=False, row_idx=idx)[0] == "over"
         )
         tips: List[str] = []
         if is_opt:
@@ -2336,6 +2397,7 @@ class LyricsWipingView(QWidget):
                     item,
                     line,
                     ignored=bool(page.ignore_border_warnings),
+                    row_idx=l_idx,
                 )
         self.border_warnings_changed.emit()
 
@@ -2355,6 +2417,7 @@ class LyricsWipingView(QWidget):
             item,
             line,
             ignored=bool(page.ignore_border_warnings),
+            row_idx=l_idx,
         )
         parent = item.parent() or self._page_item_by_idx.get(p_idx)
         if parent is not None:
@@ -2749,8 +2812,8 @@ class LyricsWipingView(QWidget):
                 act_restore.triggered.connect(lambda: self._set_page_ignore_border_warnings(p_idx, False))
                 menu.addAction(act_restore)
             elif any(
-                not ln.is_spacer and self._line_border_info(ln, ignored=False)[0] in ("over", "near")
-                for ln in page.lines
+                not ln.is_spacer and self._line_border_info(ln, ignored=False, row_idx=idx)[0] in ("over", "near")
+                for idx, ln in enumerate(page.lines)
             ):
                 menu.addSeparator()
                 act_ignore = QAction(f"Ignore Border Warnings for Page {p_idx + 1}", self)
@@ -3523,6 +3586,36 @@ class LyricsWipingView(QWidget):
             self._focus_word_in_viewport(line.syllables[s_idx])
         self._refresh_word_adjust_bar()
         self.canvas.setFocus()
+
+    def _open_project_settings(self) -> None:
+        if not self.project:
+            return
+        orig_margins = self.project.header.margins
+
+        def _on_live_margins(new_m: Tuple[int, int, int, int]) -> None:
+            if not self.project:
+                return
+            self.project.header.set_margins(*new_m)
+            self.margins_preview_changed.emit()
+
+        dlg = ProjectSettingsDialog(
+            self.project.header,
+            parent=self,
+            on_live_margins_changed=_on_live_margins,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_m = dlg.margins()
+            if new_m != orig_margins:
+                self.project.header.set_margins(*new_m)
+                self.project_mutated.emit(
+                    f"Update Margins (Top {new_m[2]}, Spacing {new_m[3]})"
+                )
+            else:
+                self.project.header.set_margins(*orig_margins)
+                self.margins_preview_changed.emit()
+        else:
+            self.project.header.set_margins(*orig_margins)
+            self.margins_preview_changed.emit()
 
     def _nudge_current_word(self, edge: str, delta_cs: int) -> None:
         cur = self._current_syllable()

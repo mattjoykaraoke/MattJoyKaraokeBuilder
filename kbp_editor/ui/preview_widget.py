@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QPushButton, QWidget
 from ..model import KbpProject, Line
 from .common import (
     FALLBACK_PREVIEW_WIPES,
+    VIDEO_CDG_BORDER_Y,
     VIDEO_CDG_SCALE_X,
     VIDEO_CDG_SCALE_Y,
     VIDEO_LOGICAL_H,
@@ -27,7 +28,9 @@ from .common import (
     format_time_cs,
     make_video_font,
     video_ass_outline,
+    video_row_pitch,
     video_safe_bounds,
+    video_vertical_safe_bounds,
 )
 
 
@@ -60,6 +63,7 @@ class PreviewCanvas(QWidget):
         self._hud_rect_w: QRectF = QRectF()
         # Cache rendered (unwiped_pm, wiped_pm, x_start_widget, syl_widths_widget, is_overflow) per line
         self._line_cache: Dict[Tuple, Tuple[QPixmap, QPixmap, float, List[float], bool]] = {}
+        self._line_overflow_flags: Dict[Tuple, Tuple[bool, bool, bool]] = {}
         self._hud_font = QFont("Consolas")
         self._hud_font.setPixelSize(28)
         self.setMinimumSize(320, 180)
@@ -78,11 +82,13 @@ class PreviewCanvas(QWidget):
 
     def invalidate_cache(self) -> None:
         self._line_cache.clear()
+        self._line_overflow_flags.clear()
         self.update()
 
     def set_project(self, project: Optional[KbpProject]) -> None:
         self._project = project
         self._line_cache.clear()
+        self._line_overflow_flags.clear()
         self.update()
 
     def set_static_page(
@@ -99,6 +105,7 @@ class PreviewCanvas(QWidget):
 
     def resizeEvent(self, event) -> None:
         self._line_cache.clear()
+        self._line_overflow_flags.clear()
         super().resizeEvent(event)
 
     def set_time_cs(self, cs: float) -> None:
@@ -194,13 +201,16 @@ class PreviewCanvas(QWidget):
         )
         cached = self._line_cache.get(key)
         if cached is not None:
+            self._last_render_flags = self._line_overflow_flags.get(key, (cached[4], False, False))
             return cached
 
         if len(self._line_cache) >= 64:
             self._line_cache.clear()
+            self._line_overflow_flags.clear()
 
-        margin_l, margin_r, margin_t, line_spacing = header.margins
+        margin_l, margin_r, margin_t, _line_spacing = header.margins
         safe_x_left, safe_x_right, usable_w = video_safe_bounds(header)
+        _safe_y_top, safe_y_bottom, _usable_h = video_vertical_safe_bounds(header)
 
         font = make_video_font(style, scale=1.0)
         fm = QFontMetricsF(font)
@@ -215,7 +225,7 @@ class PreviewCanvas(QWidget):
             x_start = (LOGICAL_W - total_text_w) * 0.5
         x_start += line.offset_x * VIDEO_CDG_SCALE_X
         x_end = x_start + total_text_w
-        is_overflow = (
+        is_h_overflow = (
             (total_text_w > usable_w)
             or (x_start < safe_x_left - 0.5)
             or (x_end > safe_x_right + 0.5)
@@ -223,9 +233,14 @@ class PreviewCanvas(QWidget):
 
         # Match KBS / kbputils top-anchored row grid so pages with different line counts
         # never shift vertically into each other during cross-page transitions.
-        row_pitch = (line_spacing + 19.0) * VIDEO_CDG_SCALE_Y
-        top_y = (margin_t + 12.0 + line.offset_y) * VIDEO_CDG_SCALE_Y
-        baseline_y = top_y + row_idx * row_pitch + fm.ascent()
+        row_pitch = video_row_pitch(header)
+        top_y = (VIDEO_CDG_BORDER_Y + margin_t + line.offset_y) * VIDEO_CDG_SCALE_Y + row_idx * row_pitch
+        baseline_y = top_y + fm.ascent()
+        line_bottom = top_y + fm.height()
+        cdg_top_border = VIDEO_CDG_BORDER_Y * VIDEO_CDG_SCALE_Y
+        is_v_top = top_y < cdg_top_border - 0.5
+        is_v_bot = line_bottom > safe_y_bottom + 0.5
+        is_overflow = is_h_overflow or is_v_top or is_v_bot
 
         text_path = QPainterPath()
         text_path.addText(x_start, baseline_y, font, full_text)
@@ -263,6 +278,9 @@ class PreviewCanvas(QWidget):
 
         result = (unwiped_pm, wiped_pm, x_start_w, syl_widths_w, is_overflow)
         self._line_cache[key] = result
+        flags = (is_h_overflow, is_v_top, is_v_bot)
+        self._line_overflow_flags[key] = flags
+        self._last_render_flags = flags
         return result
 
     def _format_hud_text(self, page_num: Optional[int], any_overflow: bool) -> Tuple[str, bool]:
@@ -308,32 +326,63 @@ class PreviewCanvas(QWidget):
 
         page_num, active_lines = self._active_lines_at(self._time_cs)
         rendered_lines: List[Tuple[Line, QPixmap, QPixmap, float, List[float], bool, bool]] = []
-        any_overflow = False
+        any_h_overflow = False
+        any_v_overflow_top = False
+        any_v_overflow_bottom = False
         if active_proj and active_lines:
             for row_idx, total_rows, line, page_ignored in active_lines:
                 unwiped_pm, wiped_pm, x_start_w, syl_widths_w, is_overflow = self._get_line_render(
                     line, row_idx, total_rows, w, h, scale, offset_x, offset_y, dpr
                 )
-                if is_overflow and not page_ignored:
-                    any_overflow = True
+                h_over, v_top, v_bot = getattr(self, "_last_render_flags", (is_overflow, False, False))
+                if not page_ignored:
+                    if h_over:
+                        any_h_overflow = True
+                    if v_top:
+                        any_v_overflow_top = True
+                    if v_bot:
+                        any_v_overflow_bottom = True
                 rendered_lines.append((line, unwiped_pm, wiped_pm, x_start_w, syl_widths_w, is_overflow, page_ignored))
+        any_overflow = any_h_overflow or any_v_overflow_top or any_v_overflow_bottom
+        any_v_overflow = any_v_overflow_top or any_v_overflow_bottom
 
         if self._show_border_guides and active_proj is not None:
             safe_x_left, safe_x_right, _ = video_safe_bounds(active_proj.header)
+            safe_y_top, safe_y_bottom, _ = video_vertical_safe_bounds(active_proj.header)
             painter.save()
             painter.translate(offset_x, offset_y)
             painter.scale(scale, scale)
             painter.setClipRect(QRectF(0.0, 0.0, LOGICAL_W, LOGICAL_H))
-            if any_overflow:
-                danger_c = QColor(239, 68, 68, 36)
+
+            danger_c = QColor(239, 68, 68, 36)
+            if any_h_overflow:
                 painter.fillRect(QRectF(0.0, 0.0, safe_x_left, LOGICAL_H), danger_c)
                 painter.fillRect(QRectF(safe_x_right, 0.0, LOGICAL_W - safe_x_right, LOGICAL_H), danger_c)
-                guide_pen = QPen(QColor(248, 113, 113, 200), 3.0, Qt.PenStyle.DashLine)
-            else:
-                guide_pen = QPen(QColor(255, 255, 255, 58), 2.0, Qt.PenStyle.DashLine)
-            painter.setPen(guide_pen)
+            if any_v_overflow_top or any_v_overflow_bottom:
+                band_x = safe_x_left if any_h_overflow else 0.0
+                band_w = (safe_x_right - safe_x_left) if any_h_overflow else LOGICAL_W
+                if any_v_overflow_top:
+                    painter.fillRect(QRectF(band_x, 0.0, band_w, safe_y_top), danger_c)
+                if any_v_overflow_bottom:
+                    painter.fillRect(QRectF(band_x, safe_y_bottom, band_w, LOGICAL_H - safe_y_bottom), danger_c)
+
+            h_guide_pen = (
+                QPen(QColor(248, 113, 113, 200), 3.0, Qt.PenStyle.DashLine)
+                if any_h_overflow
+                else QPen(QColor(255, 255, 255, 58), 2.0, Qt.PenStyle.DashLine)
+            )
+            painter.setPen(h_guide_pen)
             painter.drawLine(int(round(safe_x_left)), 0, int(round(safe_x_left)), int(LOGICAL_H))
             painter.drawLine(int(round(safe_x_right)), 0, int(round(safe_x_right)), int(LOGICAL_H))
+
+            v_guide_pen = (
+                QPen(QColor(248, 113, 113, 200), 3.0, Qt.PenStyle.DashLine)
+                if any_v_overflow
+                else QPen(QColor(255, 255, 255, 58), 2.0, Qt.PenStyle.DashLine)
+            )
+            painter.setPen(v_guide_pen)
+            painter.drawLine(0, int(round(safe_y_top)), int(LOGICAL_W), int(round(safe_y_top)))
+            painter.drawLine(0, int(round(safe_y_bottom)), int(LOGICAL_W), int(round(safe_y_bottom)))
             painter.restore()
 
         for line, unwiped_pm, wiped_pm, x_start_w, syl_widths_w, _is_overflow, _page_ignored in rendered_lines:

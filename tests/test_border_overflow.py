@@ -377,3 +377,187 @@ def test_preview_canvas_oversized_progress_bar_renders_on_fixed_row_grid():
             for x in range(0, img.width(), 4)
         )
         assert has_lower_pixels is True
+
+
+def test_vertical_safe_bounds_and_capacity_with_margins():
+    _app()
+    from kbp_editor.model import DEFAULT_KBP_MARGINS, KbpHeader
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+    from kbp_editor.ui.common import (
+        line_vertical_bounds_16_9,
+        max_lines_per_page_16_9,
+        video_vertical_safe_bounds,
+    )
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    assert hdr.margins == DEFAULT_KBP_MARGINS
+
+    safe_top, safe_bot, usable_h = video_vertical_safe_bounds(hdr)
+    assert safe_top == 95.0
+    assert safe_bot == 1020.0
+    assert usable_h == 925.0
+
+    # Default (2, 2, 7, 12) Arial 12pt -> exactly 6 lines fit (rows 0..5); row 6 overflows
+    assert max_lines_per_page_16_9(hdr, "A") == 6
+    assert line_vertical_bounds_16_9(5, hdr, "A")[2] is False
+    assert line_vertical_bounds_16_9(6, hdr, "A")[2] is True
+
+    # Zero spacing (2, 2, 7, 0) -> fits 9 lines; row 6 now fits cleanly
+    hdr.set_margins(2, 2, 7, 0)
+    assert max_lines_per_page_16_9(hdr, "A") >= 9
+    assert line_vertical_bounds_16_9(6, hdr, "A")[2] is False
+
+    # Zero top & zero spacing (2, 2, 0, 0) -> fits 10 lines
+    hdr.set_margins(2, 2, 0, 0)
+    assert max_lines_per_page_16_9(hdr, "A") == 10
+    assert line_vertical_bounds_16_9(9, hdr, "A")[2] is False
+    assert line_vertical_bounds_16_9(10, hdr, "A")[2] is True
+
+
+def test_page_lyrics_edit_dialog_warns_on_vertical_overflow():
+    _app()
+    from kbp_editor.model import KbpHeader
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES, TapLine, TapPage, TapSyllable
+    from kbp_editor.ui.tap_sync_view import _PageLyricsEditDialog
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    lines = [TapLine(syllables=[TapSyllable(text=f"Line {i}")]) for i in range(1, 14)]
+    dlg = _PageLyricsEditDialog(0, TapPage(lines=lines), hdr)
+    try:
+        # 13 short lines on 1 page -> fits horizontally, overflows vertically (>6 lines)
+        assert "✕" in dlg._fit_label.text()
+        assert "Vertical overflow" in dlg._fit_label.text()
+        assert "max 6 fit" in dlg._fit_label.text()
+        assert not dlg._fit_note_label.isHidden()
+
+        # Splitting into <= 6 lines per page using blank lines clears the vertical warning
+        chunked = "\n".join(f"Line {i}" for i in range(1, 6)) + "\n\n" + "\n".join(f"Line {i}" for i in range(6, 11))
+        dlg._text_edit.setPlainText(chunked)
+        assert dlg._fit_label.text().startswith("✓ ")
+        assert dlg._fit_note_label.isHidden()
+    finally:
+        dlg.close()
+
+    # With spacing=0, 8 lines fit cleanly on a single page
+    hdr.set_margins(2, 2, 7, 0)
+    eight_lines = [TapLine(syllables=[TapSyllable(text=f"Line {i}")]) for i in range(1, 9)]
+    dlg_compact = _PageLyricsEditDialog(0, TapPage(lines=eight_lines), hdr)
+    try:
+        assert dlg_compact._fit_label.text().startswith("✓ ")
+        assert dlg_compact._fit_note_label.isHidden()
+    finally:
+        dlg_compact.close()
+
+
+def test_preview_canvas_vertical_overflow_and_margin_updates():
+    _app()
+    from PySide6.QtGui import QImage
+    from kbp_editor.ui.preview_widget import PreviewCanvas
+
+    # 7 short lines: fits horizontally, overflows vertically with default margins (max 6)
+    proj = _make_project_with_lines([("A", f"Short {i}") for i in range(1, 8)])
+    canvas = PreviewCanvas()
+    canvas.resize(960, 540)
+    canvas.set_project(proj)
+    canvas.set_time_cs(200.0)
+
+    w, h = float(canvas.width()), float(canvas.height())
+    scale = w / 1920.0
+    _pm5, _pm5w, x5, _sw5, over5 = canvas._get_line_render(proj.pages[0].lines[5], 5, 7, w, h, scale, 0.0, 0.0, 1.0)
+    _pm6, _pm6w, x6, _sw6, over6 = canvas._get_line_render(proj.pages[0].lines[6], 6, 7, w, h, scale, 0.0, 0.0, 1.0)
+    assert over5 is False
+    assert over6 is True
+
+    img = QImage(960, 540, QImage.Format.Format_ARGB32)
+    canvas.render(img)
+    assert "OVERFLOW" in canvas._format_hud_text(1, True)[0]
+
+    # Set spacing=0 and left=10, alignment L -> clears vertical overflow and shifts left X
+    proj.pages[0].lines[6].align = "L"
+    proj.header.set_margins(10, 2, 7, 0)
+    canvas.invalidate_cache()
+    _pm6_new, _pm6w_new, x6_new, _sw6_new, over6_new = canvas._get_line_render(
+        proj.pages[0].lines[6], 6, 7, w, h, scale, 0.0, 0.0, 1.0
+    )
+    assert over6_new is False
+    assert x6_new == pytest.approx((6.0 + 10.0) * (1920.0 / 300.0) * scale, abs=0.5)
+
+
+def test_wiping_settings_dialog_vertical_warnings_and_undo_redo(monkeypatch):
+    _app()
+    from PySide6.QtWidgets import QDialog
+    from kbp_editor.audio import AudioEngine
+    from kbp_editor.history import HistoryManager
+    from kbp_editor.model import DEFAULT_KBP_MARGINS
+    from kbp_editor.ui import wiping_view as wv_mod
+    from kbp_editor.ui.project_settings_dialog import ProjectSettingsDialog
+    from kbp_editor.ui.wiping_view import LyricsWipingView, _PageHeaderWidget
+
+    # 7 short lines -> row 6 (index 6) exceeds vertical bounding box under defaults
+    proj = _make_project_with_lines([("A", f"Short {i}") for i in range(1, 8)])
+    audio = AudioEngine()
+    view = LyricsWipingView(audio)
+    try:
+        assert view._settings_btn.isEnabled() is False
+        view.set_project(proj)
+        assert view._settings_btn.isEnabled() is True
+
+        # Row 5 fits, Row 6 shows vertical overflow warning and page header shows "1 over border"
+        assert not view._item_by_coord[(0, 5)].text(0).startswith("✕")
+        assert view._item_by_coord[(0, 6)].text(0).startswith("✕ ")
+        assert "vertical border" in view._item_by_coord[(0, 6)].toolTip(0)
+        hdr_w = view._line_tree.itemWidget(view._page_item_by_idx[0], 0)
+        assert isinstance(hdr_w, _PageHeaderWidget)
+        assert hdr_w.overflow_btn.text() == "1 over border"
+
+        # 1) Dialog live preview & Cancel reverts margins
+        live_events: List[bool] = []
+        mutated_labels: List[str] = []
+        view.margins_preview_changed.connect(lambda: live_events.append(True))
+        view.project_mutated.connect(lambda lbl: mutated_labels.append(lbl))
+
+        def _fake_exec_cancel(self_dlg: ProjectSettingsDialog):
+            assert not hasattr(self_dlg, "_left_spin")
+            assert not hasattr(self_dlg, "_right_spin")
+            self_dlg._spacing_spin.setValue(0)
+            assert proj.header.margins == (2, 2, 7, 0)
+            self_dlg._reset_margins_btn.click()
+            assert self_dlg.margins() == DEFAULT_KBP_MARGINS
+            self_dlg._spacing_spin.setValue(0)
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_cancel)
+        view._settings_btn.click()
+        assert proj.header.margins == DEFAULT_KBP_MARGINS
+        assert len(live_events) >= 3
+        assert mutated_labels == []
+
+        # 2) Dialog Accept commits Top/Spacing while preserving custom L/R margins, integrates with HistoryManager, and clears vertical warning
+        proj.header.set_margins(5, 6, 7, 12)
+        history = HistoryManager(proj)
+
+        def _fake_exec_accept(self_dlg: ProjectSettingsDialog):
+            self_dlg._top_spin.setValue(4)
+            self_dlg._spacing_spin.setValue(0)
+            assert self_dlg.margins() == (5, 6, 4, 0)
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_exec_accept)
+        view._settings_btn.click()
+        assert proj.header.margins == (5, 6, 4, 0)
+        assert mutated_labels == ["Update Margins (Top 4, Spacing 0)"]
+
+        history.push(mutated_labels[-1], proj)
+        view.set_project(proj, preserve_view=True)
+        assert not view._item_by_coord[(0, 6)].text(0).startswith("✕")
+        assert view._line_tree.itemWidget(view._page_item_by_idx[0], 0) is None
+
+        # Undo restores previous margins (including preserved L/R) and vertical warning
+        undone = history.undo()
+        assert undone is not None
+        assert undone.header.margins == (5, 6, 7, 12)
+        view.set_project(undone, preserve_view=True)
+        assert view._item_by_coord[(0, 6)].text(0).startswith("✕ ")
+    finally:
+        view.close()
+

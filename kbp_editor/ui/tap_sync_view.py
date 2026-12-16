@@ -63,9 +63,11 @@ from .common import (
     VIDEO_LOGICAL_W,
     WaveformTileCache,
     format_time_cs,
+    line_vertical_bounds_16_9,
     make_ribbon_divider,
     make_ribbon_section,
     make_video_font,
+    max_lines_per_page_16_9,
     measure_line_16_9,
     video_usable_width,
 )
@@ -443,17 +445,25 @@ class _PageLyricsEditDialog(QDialog):
         non_empty_count = 0
         style_used = self._header.get_style((self._default_style or "A").upper())
 
+        chunks: List[List[str]] = []
+        cur_chunk: List[str] = []
         for idx, raw in enumerate(raw_lines):
             stripped = raw.strip()
             if not stripped:
+                if cur_chunk:
+                    chunks.append(cur_chunk)
+                    cur_chunk = []
                 continue
             non_empty_count += 1
+            cur_chunk.append(stripped)
             rendered = "".join(parse_line_to_syllables(stripped))
             line_w, usable_w, style_used = _measure_line_16_9(rendered, self._header, self._default_style)
             ratio = line_w / usable_w if usable_w > 0 else 0.0
             if ratio > max_ratio:
                 max_ratio = ratio
                 max_line_num = idx + 1
+        if cur_chunk:
+            chunks.append(cur_chunk)
 
         font_desc = f"{style_used.font_name} {style_used.font_size}pt"
         if non_empty_count == 0:
@@ -462,14 +472,68 @@ class _PageLyricsEditDialog(QDialog):
             self._fit_note_label.hide()
             return
 
+        max_fit_lines = max_lines_per_page_16_9(self._header, self._default_style)
+        v_over_chunks: List[Tuple[int, int]] = []
+        worst_chunk_idx = 0
+        worst_chunk_len = 0
+        for c_idx, chunk in enumerate(chunks):
+            if len(chunk) > worst_chunk_len:
+                worst_chunk_len = len(chunk)
+                worst_chunk_idx = c_idx
+            has_v_over = any(
+                line_vertical_bounds_16_9(r_idx, self._header, self._default_style)[2]
+                for r_idx in range(len(chunk))
+            )
+            if has_v_over:
+                v_over_chunks.append((c_idx, len(chunk)))
+
         pct = int(round(max_ratio * 100))
-        if max_ratio > _BORDER_OVERFLOW_RATIO:
+        is_h_over = max_ratio > _BORDER_OVERFLOW_RATIO
+        is_h_near = max_ratio >= _BORDER_NEAR_RATIO
+        is_v_over = len(v_over_chunks) > 0
+
+        if is_h_over and is_v_over:
+            chunk_desc = f"Split page {worst_chunk_idx + 1}" if len(chunks) > 1 else "Page"
+            self._fit_label.setStyleSheet("font-size: 11px; color: #fca5a5; font-weight: bold;")
+            self._fit_label.setText(
+                f"✕ Line {max_line_num} exceeds 16:9 border ({pct}% — {font_desc}) "
+                f"& {chunk_desc} has {worst_chunk_len} lines (max {max_fit_lines} fit vertically)"
+            )
+            self._fit_note_label.setText(
+                "Insert a blank line to split pages, adjust font size in ChromaLyric, "
+                "or reduce Top/Line Spacing in Lyrics Wiping Settings (⚙)."
+            )
+            self._fit_note_label.show()
+        elif is_v_over:
+            self._fit_label.setStyleSheet("font-size: 11px; color: #fca5a5; font-weight: bold;")
+            if len(chunks) > 1:
+                msg = (
+                    f"✕ Vertical overflow: Split page {worst_chunk_idx + 1} has {worst_chunk_len} lines "
+                    f"(max {max_fit_lines} fit — {font_desc}) — insert a blank line to split further"
+                )
+            else:
+                msg = (
+                    f"✕ Vertical overflow: {worst_chunk_len} lines exceed 16:9 bounding box "
+                    f"(max {max_fit_lines} fit — {font_desc}) — insert a blank line to split pages"
+                )
+            if is_h_near:
+                msg += f" · Line {max_line_num} also close to width border ({pct}%)"
+            self._fit_label.setText(msg)
+            self._fit_note_label.setText(
+                "Insert a blank line to split into multiple pages, or reduce Top / Line Spacing "
+                "in Lyrics Wiping Settings (⚙) to fit more lines."
+            )
+            self._fit_note_label.show()
+        elif is_h_over:
             self._fit_label.setStyleSheet("font-size: 11px; color: #fca5a5; font-weight: bold;")
             self._fit_label.setText(
                 f"✕ Line {max_line_num} exceeds 16:9 border ({pct}% — {font_desc}) — consider splitting"
             )
+            self._fit_note_label.setText(
+                "You can adjust font size later in ChromaLyric to fit if you don't want to break the line."
+            )
             self._fit_note_label.show()
-        elif max_ratio >= _BORDER_NEAR_RATIO:
+        elif is_h_near:
             self._fit_label.setStyleSheet("font-size: 11px; color: #fcd34d; font-weight: bold;")
             self._fit_label.setText(
                 f"⚠ Line {max_line_num} is close to 16:9 border ({pct}% — {font_desc})"
@@ -477,10 +541,16 @@ class _PageLyricsEditDialog(QDialog):
             self._fit_note_label.hide()
         else:
             self._fit_label.setStyleSheet("font-size: 11px; color: #86efac;")
-            self._fit_label.setText(
-                f"✓ All {non_empty_count} line{'s' if non_empty_count != 1 else ''} fit 16:9 border "
-                f"(widest: Line {max_line_num} at {pct}% — {font_desc})"
-            )
+            if len(chunks) > 1:
+                self._fit_label.setText(
+                    f"✓ All {non_empty_count} lines across {len(chunks)} pages fit 16:9 border "
+                    f"(widest: Line {max_line_num} at {pct}% · tallest: {worst_chunk_len}/{max_fit_lines} lines — {font_desc})"
+                )
+            else:
+                self._fit_label.setText(
+                    f"✓ All {non_empty_count} line{'s' if non_empty_count != 1 else ''} fit 16:9 border "
+                    f"(widest: Line {max_line_num} at {pct}% · {non_empty_count}/{max_fit_lines} lines tall — {font_desc})"
+                )
             self._fit_note_label.hide()
 
     @property
@@ -2445,18 +2515,36 @@ class TapSyncView(QWidget):
         hdr_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
         header = self.draft.resolve_header()
         for p_idx, page in enumerate(self.draft.pages):
-            p_item = QTreeWidgetItem([f"Page {p_idx + 1}"])
+            has_v_over = any(
+                line_vertical_bounds_16_9(l_idx, header, ln.style)[2]
+                for l_idx, ln in enumerate(page.lines)
+            )
+            if has_v_over:
+                max_fit = max_lines_per_page_16_9(
+                    header, page.lines[0].style if page.lines else "A"
+                )
+                p_item = QTreeWidgetItem(
+                    [f"⚠ Page {p_idx + 1} ({len(page.lines)} lines — vertical overflow)"]
+                )
+                p_item.setForeground(0, QBrush(QColor(252, 165, 165)))
+                p_item.setToolTip(
+                    0,
+                    f"Vertical overflow: {len(page.lines)} lines exceed 16:9 bounding box "
+                    f"(max {max_fit} fit) — Double-click to edit Page {p_idx + 1}",
+                )
+            else:
+                p_item = QTreeWidgetItem([f"Page {p_idx + 1}"])
+                p_item.setForeground(0, QBrush(QColor(155, 185, 225)))
+                p_item.setToolTip(0, f"Double-click to edit Page {p_idx + 1} lyrics")
             p_item.setFont(0, hdr_font)
             p_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             p_item.setBackground(0, QBrush(QColor(34, 40, 52)))
-            p_item.setForeground(0, QBrush(QColor(155, 185, 225)))
             p_item.setData(0, Qt.ItemDataRole.UserRole, (p_idx, -1))
-            p_item.setToolTip(0, f"Double-click to edit Page {p_idx + 1} lyrics")
             self._line_tree.addTopLevelItem(p_item)
             for l_idx, line in enumerate(page.lines):
                 child = QTreeWidgetItem([self._format_tree_line(line)])
                 child.setData(0, Qt.ItemDataRole.UserRole, (p_idx, l_idx))
-                self._style_tree_item(child, line, p_idx=p_idx, header=header)
+                self._style_tree_item(child, line, p_idx=p_idx, header=header, row_idx=l_idx)
                 p_item.addChild(child)
                 self._item_by_coord[(p_idx, l_idx)] = child
             p_item.setExpanded(True)
@@ -2477,13 +2565,27 @@ class TapSyncView(QWidget):
         line: TapLine,
         p_idx: Optional[int] = None,
         header: Optional[KbpHeader] = None,
+        row_idx: Optional[int] = None,
     ) -> None:
         hdr = header if header is not None else self.draft.resolve_header()
         line_w, usable_w, style_used = _measure_line_16_9(line.full_text, hdr, line.style)
         ratio = line_w / usable_w if usable_w > 0 else 0.0
         pct = int(round(ratio * 100))
+        is_v_over = row_idx is not None and line_vertical_bounds_16_9(row_idx, hdr, line.style)[2]
         page_hint = f" — Double-click to edit Page {p_idx + 1}" if p_idx is not None else ""
-        if ratio > _BORDER_OVERFLOW_RATIO:
+        if ratio > _BORDER_OVERFLOW_RATIO and is_v_over and row_idx is not None:
+            item.setToolTip(
+                0,
+                f"16:9 width: {pct}% ({style_used.font_name} {style_used.font_size}pt) "
+                f"— Exceeds 16:9 horizontal & vertical border (line {row_idx + 1})!{page_hint}",
+            )
+        elif is_v_over and row_idx is not None:
+            item.setToolTip(
+                0,
+                f"16:9 width: {pct}% ({style_used.font_name} {style_used.font_size}pt) "
+                f"— Exceeds 16:9 vertical border (line {row_idx + 1} outside safe height)!{page_hint}",
+            )
+        elif ratio > _BORDER_OVERFLOW_RATIO:
             item.setToolTip(
                 0,
                 f"16:9 width: {pct}% ({style_used.font_name} {style_used.font_size}pt) — Exceeds 16:9 border!{page_hint}",
@@ -2524,7 +2626,7 @@ class TapSyncView(QWidget):
             item.setForeground(0, QBrush(QColor(110, 231, 183)))
         elif st == "partial":
             item.setForeground(0, QBrush(QColor(251, 191, 36)))
-        elif ratio > _BORDER_OVERFLOW_RATIO:
+        elif ratio > _BORDER_OVERFLOW_RATIO or is_v_over:
             item.setForeground(0, QBrush(QColor(252, 165, 165)))
         elif ratio >= _BORDER_NEAR_RATIO:
             item.setForeground(0, QBrush(QColor(253, 230, 138)))
@@ -2536,7 +2638,7 @@ class TapSyncView(QWidget):
         if item is not None and 0 <= p_idx < len(self.draft.pages) and 0 <= l_idx < len(self.draft.pages[p_idx].lines):
             line = self.draft.pages[p_idx].lines[l_idx]
             item.setText(0, self._format_tree_line(line))
-            self._style_tree_item(item, line, p_idx=p_idx)
+            self._style_tree_item(item, line, p_idx=p_idx, row_idx=l_idx)
 
     def _highlight_cursor_in_tree(self) -> None:
         focus = self._cursor or self._open_coord
