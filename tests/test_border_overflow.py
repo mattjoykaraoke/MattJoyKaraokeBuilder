@@ -1380,5 +1380,58 @@ def test_mainwindow_option1_sibling_and_standalone_mjkp_workflow(tmp_path, monke
         app.processEvents()
 
 
+def test_builtin_themes_are_kbs_12bit_compatible_and_lossless(tmp_path):
+    from PySide6.QtCore import QSettings
+    from kbp_editor.model import KbpHeader, quantize_rgb_to_kbs12
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+    from kbp_editor.themes import BUILTIN_THEMES, ThemeStore, apply_theme_to_header
+
+    expected_names = [
+        "Standard Default",
+        "Duet Default",
+        "Midnight Neon",
+        "Sunset Stage",
+        "Emerald Lounge",
+        "Classic Stage Blue",
+    ]
+    assert [t.name for t in BUILTIN_THEMES] == expected_names
+
+    ini_path = str(tmp_path / "builtin_themes.ini")
+    store = ThemeStore(QSettings(ini_path, QSettings.Format.IniFormat))
+
+    for theme in BUILTIN_THEMES:
+        assert theme.builtin is True
+        assert theme.extended_palette is False
+        assert quantize_rgb_to_kbs12(theme.background_rgb) == theme.background_rgb
+
+        unique_colors = {theme.background_rgb}
+        for entry in theme.styles.values():
+            for rgb in (entry.text_rgb, entry.outline_rgb, entry.wipe_rgb, entry.wipe_outline_rgb):
+                assert quantize_rgb_to_kbs12(rgb) == rgb
+                unique_colors.add(rgb)
+        assert len(unique_colors) <= 16
+
+        hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+        apply_theme_to_header(hdr, theme)
+        reparsed = KbpHeader.parse(hdr.raw_lines)
+        assert reparsed.extended_palette.enabled is False
+        assert reparsed.effective_background_rgb() == theme.background_rgb
+        for lt, entry in theme.styles.items():
+            assert reparsed.styles[lt].name == entry.name
+            assert reparsed.effective_style_colors(lt) == (
+                entry.text_rgb,
+                entry.outline_rgb,
+                entry.wipe_rgb,
+                entry.wipe_outline_rgb,
+            )
+
+        # Protected against delete / overwrite, and selectable as Default
+        assert store.delete_theme(theme.name) is False
+        store.set_default_theme(theme.name)
+        loaded_def = store.get_default_theme()
+        assert loaded_def is not None and loaded_def.name == theme.name
+
+
+
 
 

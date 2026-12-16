@@ -140,7 +140,66 @@ BUILTIN_DUET_THEME = ProjectTheme(
     },
 )
 
-BUILTIN_THEMES: Tuple[ProjectTheme, ...] = (BUILTIN_STANDARD_THEME, BUILTIN_DUET_THEME)
+BUILTIN_MIDNIGHT_NEON_THEME = ProjectTheme(
+    name="Midnight Neon",
+    background_rgb=_c12("013"),
+    extended_palette=False,
+    builtin=True,
+    styles={
+        "A": StyleThemeEntry("A", "Default", _c12("FFF"), _c12("000"), _c12("0EF"), _c12("047")),
+        "B": StyleThemeEntry("B", "Male", _c12("CEF"), _c12("000"), _c12("39F"), _c12("137")),
+        "C": StyleThemeEntry("C", "Female", _c12("FDE"), _c12("000"), _c12("F3A"), _c12("714")),
+        "D": StyleThemeEntry("D", "Other", _c12("FFD"), _c12("000"), _c12("FC0"), _c12("750")),
+    },
+)
+
+BUILTIN_SUNSET_STAGE_THEME = ProjectTheme(
+    name="Sunset Stage",
+    background_rgb=_c12("202"),
+    extended_palette=False,
+    builtin=True,
+    styles={
+        "A": StyleThemeEntry("A", "Default", _c12("FFE"), _c12("000"), _c12("F72"), _c12("720")),
+        "B": StyleThemeEntry("B", "Male", _c12("FEE"), _c12("000"), _c12("F35"), _c12("702")),
+        "C": StyleThemeEntry("C", "Female", _c12("FEF"), _c12("000"), _c12("E4F"), _c12("617")),
+        "D": StyleThemeEntry("D", "Other", _c12("FFC"), _c12("000"), _c12("FD0"), _c12("750")),
+    },
+)
+
+BUILTIN_EMERALD_LOUNGE_THEME = ProjectTheme(
+    name="Emerald Lounge",
+    background_rgb=_c12("021"),
+    extended_palette=False,
+    builtin=True,
+    styles={
+        "A": StyleThemeEntry("A", "Default", _c12("FFF"), _c12("000"), _c12("2E7"), _c12("052")),
+        "B": StyleThemeEntry("B", "Male", _c12("CFF"), _c12("000"), _c12("0CD"), _c12("056")),
+        "C": StyleThemeEntry("C", "Female", _c12("FFE"), _c12("000"), _c12("FB3"), _c12("640")),
+        "D": StyleThemeEntry("D", "Other", _c12("DFC"), _c12("000"), _c12("9E3"), _c12("360")),
+    },
+)
+
+BUILTIN_CLASSIC_STAGE_BLUE_THEME = ProjectTheme(
+    name="Classic Stage Blue",
+    background_rgb=_c12("015"),
+    extended_palette=False,
+    builtin=True,
+    styles={
+        "A": StyleThemeEntry("A", "Default", _c12("FFF"), _c12("000"), _c12("FE0"), _c12("750")),
+        "B": StyleThemeEntry("B", "Male", _c12("CEF"), _c12("000"), _c12("4CF"), _c12("147")),
+        "C": StyleThemeEntry("C", "Female", _c12("FDE"), _c12("000"), _c12("F6B"), _c12("714")),
+        "D": StyleThemeEntry("D", "Other", _c12("DDD"), _c12("000"), _c12("5F9"), _c12("163")),
+    },
+)
+
+BUILTIN_THEMES: Tuple[ProjectTheme, ...] = (
+    BUILTIN_STANDARD_THEME,
+    BUILTIN_DUET_THEME,
+    BUILTIN_MIDNIGHT_NEON_THEME,
+    BUILTIN_SUNSET_STAGE_THEME,
+    BUILTIN_EMERALD_LOUNGE_THEME,
+    BUILTIN_CLASSIC_STAGE_BLUE_THEME,
+)
 
 
 def theme_from_header(name: str, header: KbpHeader) -> ProjectTheme:

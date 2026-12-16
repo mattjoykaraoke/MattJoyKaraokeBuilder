@@ -2,7 +2,7 @@
 
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
-> **Status:** `v1.2.1` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
+> **Status:** `v1.3.0` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 
 ---
 
@@ -25,7 +25,7 @@ When the YouTube tutorial is live, replace VIDEO_ID below with the actual YouTub
 ### 1. Tap Sync — KBS-Style Pre-Sync Syllable Coloration
 ![Tap Sync Pre-Sync Syllable Coloration](docs/screenshots/tap_sync_presync.jpg)
 
-Before syncing begins, the rolling teleprompter uses classic **KBS-style alternating white & green syllable coloration** so every syllable split is immediately readable at a glance—even inside multi-syllable words (for example, `sum`/`mer`, `sub`/`ur`/`ban`, and `gui`/`tar`). The **orange** highlight marks the next syllable ready to be tapped, while vertical **16:9 safe-area borders** and the live width percentage (`%`) let you spot overflowing lines before you even hit record.
+Before syncing begins, the rolling teleprompter uses classic **KBS-style alternating white & green syllable coloration** so every syllable split is immediately readable at a glance—even inside multi-syllable words (for example, `sum`/`mer`, `sub`/`ur`/`ban`, and `gui`/`tar`). The **orange** highlight marks the next syllable ready to be tapped, while vertical and horizontal **16:9 safe-area borders**, per-typeface vertical fit checks, and the live width percentage (`%`) let you spot overflowing lines before you even hit record.
 
 ### 2. Tap Sync — Synced View, Rolling Cross-Page Teleprompter & Lookahead Waveform
 ![Tap Sync](docs/screenshots/tap_sync.png)
@@ -45,24 +45,33 @@ Toggle **Duet Mode** for overlapping duets and call-and-response tracks. Assign 
 ### 5. Lyrics Wiping — Precision Manual Syllable & Word Alignment
 ![Lyrics Wiping](docs/screenshots/lyrics_wiping.png)
 
-Fine-tune syllable starts, ends, and borders on a smooth 120 fps dual-layer waveform (`50% / 75% / 100%` playback speeds with low-latency `1.0x` PCM audio and optional **Scrub Audio**). Drag syllables directly, enter **Word Adjust Mode (`Enter`)**, split/join syllables, append lead-in glyphs (`>>>`, `••`), move lines up or down across pages (`Alt+Up` / `Alt+Down`), multi-select lines in the sidebar (`Ctrl+Click` / `Shift+Click`) to batch-assign styles or Fixed Text, and organize overlapping singers onto concurrent `[A]`–`[D]` tracks.
+Fine-tune syllable starts, ends, and borders on a smooth 120 fps dual-layer waveform (`50% / 75% / 100% / 125% / 150% / 175% / 200%` playback speeds with low-latency `1.0x` PCM audio, quick `100%` reset, and optional **Scrub Audio**). Drag syllables directly with **Sticky Borders** (`S` tap-to-toggle or hold-to-invert), enter **Word Adjust Mode (`Enter`)**, insert one-click blank spacers (`+ Blank`), split/join syllables, append lead-in glyphs (`>>>`, `••`), move lines up or down across pages (`Alt+Up` / `Alt+Down`), multi-select lines in the sidebar (`Ctrl+Click` / `Shift+Click`) to batch-assign styles or Fixed Text, organize overlapping singers onto `[A]`–`[T]` tracks, and click **`⚙` Settings** to customize margins, fonts, colors, and saved themes.
 
-### 6. Display / Remove Window & Split-Screen Duet Zones
+### 6. Project Settings — Margins, Style Names, Fonts, Colors & Saved Themes
+![Project Settings](docs/screenshots/project_settings.png)
+
+Click the **`⚙` Settings** button in **Lyrics Wiping** to customize project-wide layout and visual styling with live **16:9 Preview** updates and atomic **Cancel** rollback:
+- **Top Margin & Line Spacing:** Adjust vertical Top margin and Line Spacing (CDG units) with a live per-typeface **16:9 Vertical Fit** line-count readout and **Reset Defaults**.
+- **Style Names, Fonts & Creation/Removal (`[A]`–`[T]`):** Rename any style inline, add new styles up to `[T]` (`+ Add Style`), or remove styles (`✕`) with automatic in-use reassignment up to the next available style. Click any `[Letter]`, dual **`Base|Hi`** color swatch, or typeface button to edit font family, size, Bold/Italic, **ALL CAPS**, **`Apply Font to All Styles`**, and all four karaoke colors (**Base Text**, **Base Outline**, **Highlight / Wipe**, **Highlight Outline**).
+- **KBS 12-Bit Compatibility Mode vs. Extended Palette (24-Bit):** Keep strict 12-bit RGB (`0–15`) colors so `.kbp`, the 16:9 preview, and `.ass` match identically in Karaoke Builder Studio—or toggle **Extended Palette (24-bit)** to pick full 24-bit colors and background color while keeping `.kbp` 100% standard KBS format (closest 12-bit in `.kbp`) and automatically saving a companion `.mjkp` file alongside it for verbatim `.ass` export to ChromaLyric.
+- **Saved Themes & Default Theme:** Pick from six built-in KBS-compatible themes (`Standard Default`, `Duet Default`, `Midnight Neon`, `Sunset Stage`, `Emerald Lounge`, and `Classic Stage Blue`) or save your own custom style names, fonts, colors, background color, and Extended Palette state as reusable **Themes**, and mark any theme with **Default ★** to apply it automatically to new projects.
+
+### 7. Display / Remove Window & Split-Screen Duet Zones
 ![Display / Remove Window](docs/screenshots/display_remove.png)
 
-Inspect and adjust exactly when each page and line appears and clears on screen. Run one-click **Optimized Windows** (with lead-in glyph awareness and auto-reset mode) or enable **Duet Zones** (`↑` Top Half for `[A]` Singer 1, `↓` Bottom Half for `[B]` Singer 2) so call-and-response lines stay anchored in their own halves of the screen without jumping.
+Inspect and adjust exactly when each page and line appears and clears on screen. Enable **Snap Gapless** for magnetic zero-gap transitions while dragging handles, run one-click **Optimized Windows** (with lead-in glyph awareness, gapless `< 10 s` page transitions, and auto-reset mode), or enable **Duet Zones** (`↑` Top Half for `[A]` Singer 1, `↓` Bottom Half for `[B]` Singer 2) so call-and-response lines stay anchored in their own halves of the screen without jumping.
 
-### 7. Floating 16:9 Live Preview (`F9`)
+### 8. Floating 16:9 Live Preview (`F9`)
 ![Floating 16:9 Live Preview](docs/screenshots/live_preview.png)
 
-Press `F9` (or toggle **16:9 Preview**) for a frameless, draggable, resizable karaoke preview window that updates live as you scrub, play, or edit—complete with top-anchored KBS row alignment, fixed-text (no-wipe) support, and split-screen Duet Zones.
+Press `F9` (or toggle **16:9 Preview**) for a frameless, draggable, resizable karaoke preview window that updates live as you scrub, play, or edit—reflecting your custom fonts, Base/Highlight colors, Background color, top-anchored KBS row alignment, fixed-text (no-wipe) support, split-screen Duet Zones, and toggleable horizontal & vertical 16:9 safe-area guides (`OVERFLOW` HUD).
 
-### 8. Finishing — `.kbp` → `.ass` Conversion & ChromaLyric Styling
+### 9. Finishing — `.kbp` → `.ass` Conversion & ChromaLyric Styling
 ![Finishing — KBP to ASS and ChromaLyric](docs/screenshots/finishing_chromalyric.png)
 
-Convert your synced `.kbp` project directly to an Advanced SubStation Alpha (`.ass`) subtitle file via `kbputils` (auto-saving your `.kbp` first so timings are always up to date), then hand it straight to [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric). Expand **Advanced Options** to apply ChromaLyric CLI styling—such as a saved color **Preset**, **Extract Theme** from album art, **Randomize Colors**, **Auto Safe Size**, **Pseudo-3D**, and **Shadow Layers**—automatically before ChromaLyric opens.
+Convert your synced `.kbp` (or standalone synced `.mjkp`) project directly to an Advanced SubStation Alpha (`.ass`) subtitle file via `kbputils`—automatically auto-saving first and preserving your 24-bit Extended Palette colors plus `; kbputils_background_1.0 color: #RRGGBB`—then hand it straight to [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric). Expand **Advanced Options** to apply ChromaLyric CLI styling—such as a saved color **Preset**, **Extract Theme** from album art, **Randomize Colors**, **Auto Safe Size**, **Pseudo-3D**, and **Shadow Layers**—automatically before ChromaLyric opens.
 
-### 9. Finishing — Make Video (FFmpeg) & Prepend Title Card
+### 10. Finishing — Make Video (FFmpeg) & Prepend Title Card
 ![Finishing — Make Video and Prepend Title Card](docs/screenshots/finishing_video.png)
 
 Render `1920×1080` 60 fps karaoke videos directly inside the app using FFmpeg (with automatic **NVIDIA NVENC** hardware acceleration or CPU `libx264` fallback):
@@ -70,10 +79,10 @@ Render `1920×1080` 60 fps karaoke videos directly inside the app using FFmpeg (
 - **Prepend Title Card:** Attach a title card image before your rendered video using fast stream-copy concatenation—no re-encoding of the song required.
 - **⚙ Tool Paths…:** Inspect, override, or auto-detect `ChromaLyric.exe` and `ffmpeg.exe` paths from the Finishing header.
 
-### 10. Project Organizer — Saved Projects, Autosaves & Portable `.zip` Bundles
+### 11. Project Organizer — Saved Projects, Autosaves & Portable `.zip` Bundles
 ![Project Organizer](docs/screenshots/project_organizer.png)
 
-Manage all explicitly saved `.kbp` projects and Tap Sync drafts separately from background recovery **Autosaves**, with **Ctrl+Click / Shift+Click** multi-select removal and portable **`.zip` project bundle** export/import (optionally bundling both main audio and vocal stem).
+Manage explicitly saved `.kbp` projects, Tap Sync drafts, and companion **`Synced .mjkp`** projects (which retain all sync timings, custom display windows, 24-bit colors, and audio/vocal links even if the `.kbp` is moved or unlinked) separately from background recovery **Autosaves**, with **Ctrl+Click / Shift+Click** multi-select removal and portable **`.zip` project bundle** export/import (optionally bundling both main audio and vocal stem).
 
 ---
 
@@ -106,18 +115,19 @@ Manage all explicitly saved `.kbp` projects and Tap Sync drafts separately from 
 
 - **Tap Sync (`Tap Sync` Tab):**
   - Preview with `Space`, start/pause syncing with `Shift+Space` (or red **Start Sync**), tap syllables with `Space` / `Ctrl` / `↓` / Right-Click, with configurable **Latency Nudge** and **Pre-roll**.
-  - **Rolling Cross-Page Teleprompter** with **16:9 safe-area borders**, width overflow warnings, and double-click **Edit Page Lyrics** (with Undo/Redo).
+  - **Rolling Cross-Page Teleprompter** with **16:9 horizontal & vertical safe-area borders**, per-typeface overflow warnings, and double-click **Edit Page Lyrics** (with Undo/Redo).
   - **2-Pass Duet Mode** (`[A]` Singer 1, `[B]` Singer 2, `[C]` Together) with split-lane lookahead waveform.
   - **Freeze / Unfreeze Protection** for synced `.kbp` files, direct unsynced `LYRICSV2` `.kbp` saving, and `.kbp` style template extraction.
-- **Lyrics Wiping (`Lyrics Wiping` Tab):**
-  - Instant low-latency `1.0x` PCM audio engine + `50% / 75%` slow-down speeds, dual-layer Main + Vocal Stem waveform, and optional **Scrub Audio**.
-  - **Word Adjust Mode (`Enter`)**, sticky/non-sticky border dragging (tap or hold `S` as a deadman's switch), split/join syllables, one-click blank spacer lines (`+ Blank`), **Move Line Up / Down (`Alt+Up` / `Alt+Down`)**, sidebar multi-select batch styling (`Ctrl+Click` / `Shift+Click`), Fixed Text (no-wipe) support, universal lead-in glyph detection, and unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+- **Lyrics Wiping & Project Settings (`Lyrics Wiping` Tab):**
+  - Instant low-latency `1.0x` PCM audio engine + `50% / 75%` slow-down & `125%–200%` speed-up playback (with quick `100%` reset), dual-layer Main + Vocal Stem waveform, and optional **Scrub Audio**.
+  - **Word Adjust Mode (`Enter`)**, sticky/non-sticky border dragging (tap or hold `S` as a deadman's switch), split/join syllables, one-click blank spacer lines (`+ Blank`), **Move Line Up / Down (`Alt+Up` / `Alt+Down`)**, sidebar multi-select batch styling (`Ctrl+Click` / `Shift+Click`), `[A]`–`[T]` style tracks, Fixed Text (no-wipe) support, universal lead-in glyph detection, and unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+  - **Project Settings (`⚙`)** for live Top Margin & Line Spacing, renaming/adding/removing styles `[A]`–`[T]`, per-style Font & Color editing (**KBS 12-bit Compatibility Mode** or **Extended 24-bit Palette** backed by an auto-synced sibling `.mjkp` file), Background color, and saved **Themes** with Default Theme support.
 - **Display / Remove Window (`Display / Remove Window` Tab):**
-  - Visual page/line display and removal timeline, one-click **Optimized Windows**, **Split-Screen Duet Zones**, and **Floating 16:9 Live Preview (`F9`)**.
+  - Visual page/line display and removal timeline with **Snap Gapless** handle dragging, one-click **Optimized Windows** (with `< 10 s` gapless transitions), **Split-Screen Duet Zones**, and **Floating 16:9 Live Preview (`F9`)**.
 - **Finishing (`Finishing` Tab):**
-  - One-click **`.kbp` → `.ass`** conversion (`kbputils`), direct **[ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric)** integration with CLI styling options, **FFmpeg MP4 / Transparent MOV** video rendering (with custom background images & NVENC detection), and stream-copy **Prepend Title Card**.
+  - One-click **`.kbp` → `.ass`** conversion (`kbputils`) preserving 24-bit extended colors and `; kbputils_background_1.0`, direct **[ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric)** integration with CLI styling options, **FFmpeg MP4 / Transparent MOV** video rendering (with custom background images & NVENC detection), and stream-copy **Prepend Title Card**.
 - **Multi-Window, Project Organizer & Auto-Updater:**
-  - Native multi-instance windows (`Ctrl+Shift+N`), unified **Project Organizer** with portable `.zip` bundles, unsaved-change protection, and built-in GitHub Releases update checker (**Help → Check for Updates…**).
+  - Native multi-instance windows (`Ctrl+Shift+N`), unified **Project Organizer** (`.kbp`, Tap Sync drafts, standalone **`Synced .mjkp`** files, and portable `.zip` bundles), unsaved-change protection, and built-in GitHub Releases update checker (**Help → Check for Updates…**).
 
 ---
 

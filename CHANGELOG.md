@@ -5,6 +5,25 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-15
+
+### Added
+- **Project Settings Dialog (`⚙` in `Lyrics Wiping`) — Top Margin & Line Spacing:**
+  - Added a modular **Project Settings** dialog with live **Top Margin** and **Line Spacing** controls, live **16:9 Preview** updates, atomic **Cancel** rollback, **Reset Defaults**, and a per-typeface **16:9 Vertical Fit** readout.
+- **16:9 Vertical Border Overflow Detection (`Tap Sync`, `Lyrics Wiping` & `16:9 Live Preview`):**
+  - Added vertical safe-area bounds and overflow detection matching `kbputils` 1080p coordinates across **Tap Sync** (sidebar page tree & **Edit Page Lyrics** dialog), **Lyrics Wiping** (sidebar tree & tooltips), and **16:9 Live Preview** (top/bottom safe-area guides, red overflow edge shading, and `OVERFLOW` HUD), dynamically recalculating whenever a style's typeface or font size changes.
+- **Style Renaming, Dynamic Style Creation (`[A]`–`[T]`) & Style Removal (`Project Settings`):**
+  - Rename any KBP style inline (reflected immediately across style dropdowns, context menus, timeline tracks, and exported `.ass` style names).
+  - Add new styles dynamically beyond `[D]` up to `[T]` (`Style19`) via **`+ Add Style`**, or remove unused/unwanted styles via per-row **`✕`** with in-use confirmation warnings that automatically reassign affected lines up to the next available style (preserving lowercase fixed-text flags).
+- **Style Font & Color Editor, KBS 12-Bit Compatibility Mode & 24-Bit Extended Palette:**
+  - Click any style badge (`[A]`–`[T]`), dual **`Base|Hi`** swatch, or typeface button in **Project Settings** to edit font family, size, Bold/Italic, **ALL CAPS**, **`Apply Font to All Styles`**, and all four karaoke colors (**Base Text**, **Base Outline**, **Highlight / Wipe**, and **Highlight Outline**) with a live karaoke sample banner.
+  - Added a **Background** color picker, **KBS Compatibility Mode** (strict 12-bit RGB `0–15` picker with automatic 16-slot palette packing), **Extended Palette (24-bit)** toggle (saving closest 12-bit colors in `.kbp` while exporting exact 24-bit RGB colors and `; kbputils_background_1.0 color: #RRGGBB` verbatim to `.ass` for ChromaLyric), and **Revert Colors**.
+- **Saved Project Themes & Default Theme (`Project Settings` & New Projects):**
+  - Added a **Theme** selector with six built-in KBS-compatible themes (`Standard Default`, `Duet Default`, `Midnight Neon`, `Sunset Stage`, `Emerald Lounge`, and `Classic Stage Blue`) plus user-saved custom themes, **`Save Theme…`**, **`Set Default`** (applied automatically to new non-duet projects), and **`Delete`**, persisting style names, fonts, colors, background color, and Extended Palette mode together.
+- **Auto-Synced Companion `.mjkp` Sidecar & Standalone Synced `.mjkp` Projects:**
+  - Keeps `.kbp` files 100% pure native KBS format (`HEADERV2` with zero custom comment lines) while automatically creating/updating a sibling `<Song>.mjkp` alongside `<Song>.kbp` whenever **Extended Palette (24-bit)** is enabled (or when a sibling `.mjkp` already exists).
+  - Synced `.mjkp` files retain a lossless project snapshot (display/remove windows, blank spacers, offsets, 24-bit colors, and main/vocal audio paths), can be opened directly into **Lyrics Wiping** even if the `.kbp` is moved or deleted, saved in place with `Ctrl+S`, exported verbatim to `.ass`, and are labeled **`Synced .mjkp`** in **Project Organizer** (including `.zip` bundle export).
+
 ## [1.2.1] - 2026-12-15
 
 ### Added
