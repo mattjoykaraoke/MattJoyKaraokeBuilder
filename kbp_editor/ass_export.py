@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import io
+import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
-from .model import KbpProject, normalize_syllable_underscores, read_kbp_text, suggest_project_filename
+from .model import (
+    KbpExtendedPalette,
+    KbpProject,
+    normalize_syllable_underscores,
+    read_kbp_text,
+    rgb_to_hex24,
+    style_index_to_letter,
+    suggest_project_filename,
+)
 
 OVERFLOW_NO_WRAP = "no_wrap"
 OVERFLOW_EVEN_SPLIT = "even_split"
@@ -109,7 +119,70 @@ def project_to_kbpfile(project: KbpProject):
     return _kbp_text_to_kbpfile(content, hint)
 
 
-def _write_ass_document(kbp_file, output_path: str | Path, options: AssExportOptions) -> Path:
+def _rgb_to_ass_color(rgb: Tuple[int, int, int]) -> str:
+    r = max(0, min(255, int(rgb[0])))
+    g = max(0, min(255, int(rgb[1])))
+    b = max(0, min(255, int(rgb[2])))
+    return f"&H00{b:02X}{g:02X}{r:02X}"
+
+
+def _apply_extended_palette_to_ass_doc(doc, extended_palette: KbpExtendedPalette) -> None:
+    if not extended_palette.enabled:
+        return
+
+    if extended_palette.background_rgb is not None:
+        bg_comment = f" kbputils_background_1.0 color: {rgb_to_hex24(extended_palette.background_rgb)}"
+        comments = list(getattr(doc.info, "comments", ()) or ())
+        replaced = False
+        for i, c in enumerate(comments):
+            if "kbputils_background_1.0" in str(c).lower():
+                comments[i] = bg_comment
+                replaced = True
+                break
+        if not replaced:
+            comments.append(bg_comment)
+        doc.info.comments = comments
+
+    for st in getattr(doc, "styles", ()):
+        name = str(getattr(st, "name", ""))
+        m = re.match(r"^Style(\d+)_", name)
+        if not m:
+            continue
+        s_idx = int(m.group(1)) - 1
+        letter = style_index_to_letter(s_idx)
+        ext = extended_palette.styles.get(letter)
+        if ext is None:
+            continue
+        is_fixed = name.endswith("_fixed")
+        st.secondary_color = _rgb_to_ass_color(ext.text_rgb)
+        st.primary_color = _rgb_to_ass_color(ext.text_rgb if is_fixed else ext.wipe_rgb)
+        st.outline_color = _rgb_to_ass_color(ext.outline_rgb)
+        st.back_color = _rgb_to_ass_color(ext.outline_rgb if is_fixed else ext.wipe_outline_rgb)
+
+
+def _load_sibling_mjkp_extended_palette(kbp_path: Path) -> Optional[KbpExtendedPalette]:
+    sibling = kbp_path.with_suffix(".mjkp")
+    if not sibling.is_file():
+        return None
+    try:
+        raw = json.loads(sibling.read_text(encoding="utf-8"))
+        ext_data = raw.get("extended_palette") if isinstance(raw, dict) else None
+        if isinstance(ext_data, dict):
+            pal = KbpExtendedPalette.from_dict(ext_data)
+            if pal.enabled:
+                return pal
+    except Exception:
+        return None
+    return None
+
+
+def _write_ass_document(
+    kbp_file,
+    output_path: str | Path,
+    options: AssExportOptions,
+    *,
+    extended_palette: Optional[KbpExtendedPalette] = None,
+) -> Path:
     kbputils = _import_kbputils()
     for page in getattr(kbp_file, "pages", ()):
         for line in getattr(page, "lines", ()):
@@ -127,6 +200,8 @@ def _write_ass_document(kbp_file, output_path: str | Path, options: AssExportOpt
         overflow=overflow_val,
     )
     doc = converter.ass_document()
+    if extended_palette is not None and extended_palette.enabled:
+        _apply_extended_palette_to_ass_doc(doc, extended_palette)
 
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,15 +218,24 @@ def convert_project_to_ass(
     """Convert an in-memory `KbpProject` directly to an `.ass` subtitle file."""
     opts = options if options is not None else AssExportOptions()
     kbp_file = project_to_kbpfile(project)
-    return _write_ass_document(kbp_file, output_path, opts)
+    return _write_ass_document(
+        kbp_file,
+        output_path,
+        opts,
+        extended_palette=project.header.extended_palette,
+    )
 
 
 def convert_kbp_file_to_ass(
     kbp_path: str | Path,
     output_path: str | Path,
     options: Optional[AssExportOptions] = None,
+    *,
+    extended_palette: Optional[KbpExtendedPalette] = None,
 ) -> Path:
     """Convert a `.kbp` file on disk to an `.ass` subtitle file."""
     opts = options if options is not None else AssExportOptions()
-    kbp_file = load_kbp_for_ass(kbp_path)
-    return _write_ass_document(kbp_file, output_path, opts)
+    path = Path(kbp_path)
+    kbp_file = load_kbp_for_ass(path)
+    ext = extended_palette if extended_palette is not None else _load_sibling_mjkp_extended_palette(path)
+    return _write_ass_document(kbp_file, output_path, opts, extended_palette=ext)

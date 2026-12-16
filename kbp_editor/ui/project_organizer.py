@@ -199,7 +199,8 @@ class ProjectOrganizerDialog(QDialog):
                 aud_txt = f"Main {'✓' if has_main else '—'}  |  Vocal {'✓' if has_voc else '—'}"
                 if draft.updated_at:
                     saved_txt = draft.updated_at.replace("T", " ")
-                return (path, draft.display_name, "Tap Sync Draft", prog_txt, aud_txt, saved_txt)
+                kind_lbl = "Synced .mjkp" if draft.synced_kbp_text else "Tap Sync Draft"
+                return (path, draft.display_name, kind_lbl, prog_txt, aud_txt, saved_txt)
             except Exception:
                 return (path, path.name, "Tap Sync Draft", "—", "—", saved_txt)
 

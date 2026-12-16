@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -2030,7 +2031,7 @@ class LyricsWipingView(QWidget):
         self._settings_btn.setFixedSize(40, 40)
         self._settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._settings_btn.setStyleSheet("QPushButton { font-size: 16px; padding: 0px; }")
-        self._settings_btn.setToolTip("Project Settings (Margins, Line Spacing & Style Names…)")
+        self._settings_btn.setToolTip("Project Settings (Margins, Style Names, Fonts & Colors…)")
         self._settings_btn.setEnabled(False)
         self._settings_btn.clicked.connect(self._open_project_settings)
         settings_btn_row.addWidget(self._settings_btn)
@@ -3630,12 +3631,19 @@ class LyricsWipingView(QWidget):
     def _open_project_settings(self) -> None:
         if not self.project:
             return
-        orig_margins = self.project.header.margins
+        orig_header = deepcopy(self.project.header)
+        orig_margins = orig_header.margins
 
         def _on_live_margins(new_m: Tuple[int, int, int, int]) -> None:
             if not self.project:
                 return
             self.project.header.set_margins(*new_m)
+            self.margins_preview_changed.emit()
+
+        def _on_live_header(live_hdr: KbpHeader) -> None:
+            if not self.project:
+                return
+            self.project.header = deepcopy(live_hdr)
             self.margins_preview_changed.emit()
 
         style_line_counts: Dict[str, int] = {}
@@ -3647,39 +3655,43 @@ class LyricsWipingView(QWidget):
                 style_line_counts[st_u] = style_line_counts.get(st_u, 0) + 1
 
         dlg = ProjectSettingsDialog(
-            self.project.header,
+            orig_header,
             parent=self,
             on_live_margins_changed=_on_live_margins,
             duet_mode=bool(self.project.duet_mode),
             used_styles=style_line_counts.keys(),
             style_line_counts=style_line_counts,
+            on_live_header_changed=_on_live_header,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.project.header = deepcopy(orig_header)
             new_m = dlg.margins()
             margins_changed = new_m != orig_margins
             if margins_changed:
                 self.project.header.set_margins(*new_m)
-            else:
-                self.project.header.set_margins(*orig_margins)
-                self.margins_preview_changed.emit()
 
             removed, reassigned_count = self.project.remove_styles(dlg.removed_styles())
             renamed = self.project.header.set_style_names(dlg.style_names(), create_if_missing=True)
-            if removed or renamed:
-                if reassigned_count > 0:
-                    for p_i, l_i in list(self._item_by_coord.keys()):
-                        self._update_tree_line(p_i, l_i)
+            appearance_changed = dlg.apply_appearance_to(self.project.header)
+
+            any_style_change = bool(removed or renamed or appearance_changed)
+            if margins_changed or any_style_change:
+                if margins_changed or reassigned_count > 0 or appearance_changed:
+                    self._rebuild_tree(preserve_view=True)
                     self.canvas.invalidate_layout_cache()
                 self._refresh_style_combo_items()
                 self.canvas.update()
+                self.margins_preview_changed.emit()
+            else:
+                self.margins_preview_changed.emit()
 
-            if margins_changed and (renamed or removed):
+            if margins_changed and any_style_change:
                 self.project_mutated.emit("Update Project Settings (Margins, Styles)")
             elif margins_changed:
                 self.project_mutated.emit(
                     f"Update Margins (Top {new_m[2]}, Spacing {new_m[3]})"
                 )
-            elif renamed and removed:
+            elif (renamed and removed) or ((renamed or removed) and appearance_changed):
                 self.project_mutated.emit("Update Project Settings (Styles)")
             elif removed:
                 if len(removed) == 1:
@@ -3693,8 +3705,10 @@ class LyricsWipingView(QWidget):
                 else:
                     lbl = f"Rename Styles ({', '.join(f'[{lt}]' for lt in renamed)})"
                 self.project_mutated.emit(lbl)
+            elif appearance_changed:
+                self.project_mutated.emit("Update Style Appearance")
         else:
-            self.project.header.set_margins(*orig_margins)
+            self.project.header = orig_header
             self.margins_preview_changed.emit()
 
     def _nudge_current_word(self, edge: str, delta_cs: int) -> None:

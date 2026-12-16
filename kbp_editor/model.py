@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 
 SEPARATOR = "-----------------------------"
@@ -161,6 +161,56 @@ def parse_12bit_rgb(code: str) -> Tuple[int, int, int]:
         return (255, 255, 255)
 
 
+def rgb_to_12bit_tuple(rgb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """Quantize an 8-bit `(R, G, B)` tuple into KBS 12-bit `(0..15, 0..15, 0..15)` channels."""
+    return (
+        max(0, min(15, int(round(int(rgb[0]) / 17.0)))),
+        max(0, min(15, int(round(int(rgb[1]) / 17.0)))),
+        max(0, min(15, int(round(int(rgb[2]) / 17.0)))),
+    )
+
+
+def kbs12_to_rgb(r4: int, g4: int, b4: int) -> Tuple[int, int, int]:
+    """Convert KBS 12-bit `(0..15, 0..15, 0..15)` channels to 8-bit `(R, G, B)`."""
+    return (
+        max(0, min(15, int(r4))) * 17,
+        max(0, min(15, int(g4))) * 17,
+        max(0, min(15, int(b4))) * 17,
+    )
+
+
+def quantize_rgb_to_kbs12(rgb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """Snap an 8-bit `(R, G, B)` color to the nearest KBS-safe 12-bit RGB value."""
+    return kbs12_to_rgb(*rgb_to_12bit_tuple(rgb))
+
+
+def rgb_to_12bit_hex(rgb: Tuple[int, int, int]) -> str:
+    """Format an 8-bit `(R, G, B)` color as a 3-hex-digit KBS color (e.g. 'E70')."""
+    r4, g4, b4 = rgb_to_12bit_tuple(rgb)
+    return f"{r4:X}{g4:X}{b4:X}"
+
+
+def rgb_to_hex24(rgb: Tuple[int, int, int]) -> str:
+    """Format an 8-bit `(R, G, B)` color as `#RRGGBB`."""
+    r = max(0, min(255, int(rgb[0])))
+    g = max(0, min(255, int(rgb[1])))
+    b = max(0, min(255, int(rgb[2])))
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def parse_hex24_rgb(code: str, fallback: Tuple[int, int, int] = (255, 255, 255)) -> Tuple[int, int, int]:
+    """Parse `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` into 8-bit `(R, G, B)`."""
+    s = str(code).strip().lstrip("#")
+    if len(s) == 3:
+        return parse_12bit_rgb(s)
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except ValueError:
+            return fallback
+    return fallback
+
+
 def style_index_to_letter(index: int) -> str:
     return chr(ord("A") + max(0, min(25, index)))
 
@@ -220,6 +270,67 @@ class KbpStyle:
 
 
 @dataclass
+class KbpStyleExtendedColors:
+    text_rgb: Tuple[int, int, int] = (255, 255, 255)
+    outline_rgb: Tuple[int, int, int] = (0, 0, 0)
+    wipe_rgb: Tuple[int, int, int] = (238, 119, 0)
+    wipe_outline_rgb: Tuple[int, int, int] = (153, 68, 0)
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "text": rgb_to_hex24(self.text_rgb),
+            "outline": rgb_to_hex24(self.outline_rgb),
+            "wipe": rgb_to_hex24(self.wipe_rgb),
+            "wipe_outline": rgb_to_hex24(self.wipe_outline_rgb),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "KbpStyleExtendedColors":
+        return cls(
+            text_rgb=parse_hex24_rgb(str(data.get("text", "#FFFFFF")), (255, 255, 255)),
+            outline_rgb=parse_hex24_rgb(str(data.get("outline", "#000000")), (0, 0, 0)),
+            wipe_rgb=parse_hex24_rgb(str(data.get("wipe", "#EE7700")), (238, 119, 0)),
+            wipe_outline_rgb=parse_hex24_rgb(str(data.get("wipe_outline", "#994400")), (153, 68, 0)),
+        )
+
+
+@dataclass
+class KbpExtendedPalette:
+    """Optional 24-bit RGB overrides persisted in `.mjkp` / app metadata and exported to `.ass`."""
+
+    enabled: bool = False
+    background_rgb: Optional[Tuple[int, int, int]] = None
+    styles: Dict[str, KbpStyleExtendedColors] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "background": rgb_to_hex24(self.background_rgb) if self.background_rgb is not None else "",
+            "styles": {lt: sc.to_dict() for lt, sc in sorted(self.styles.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "KbpExtendedPalette":
+        if not isinstance(data, dict):
+            return cls()
+        bg_str = str(data.get("background", "")).strip()
+        bg_rgb = parse_hex24_rgb(bg_str, (0, 0, 0)) if bg_str else None
+        raw_styles = data.get("styles")
+        parsed_styles: Dict[str, KbpStyleExtendedColors] = {}
+        if isinstance(raw_styles, dict):
+            for k, v in raw_styles.items():
+                if isinstance(v, dict):
+                    ku = str(k).strip().upper()
+                    if len(ku) == 1 and "A" <= ku <= "T":
+                        parsed_styles[ku] = KbpStyleExtendedColors.from_dict(v)
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            background_rgb=bg_rgb,
+            styles=parsed_styles,
+        )
+
+
+@dataclass
 class KbpHeader:
     raw_lines: List[str]
     palette: List[Tuple[int, int, int]] = field(default_factory=list)
@@ -232,11 +343,34 @@ class KbpHeader:
     audio_path: str = ""
     status: str = "1"
     comments: List[str] = field(default_factory=list)
+    extended_palette: KbpExtendedPalette = field(default_factory=KbpExtendedPalette)
 
     def color(self, idx: int, fallback: Tuple[int, int, int] = (255, 255, 255)) -> Tuple[int, int, int]:
         if 0 <= idx < len(self.palette):
             return self.palette[idx]
         return fallback
+
+    def effective_background_rgb(self) -> Tuple[int, int, int]:
+        """Return active 24-bit background color when Extended Palette is enabled, else KBS slot color."""
+        if self.extended_palette.enabled and self.extended_palette.background_rgb is not None:
+            return self.extended_palette.background_rgb
+        return self.color(self.border_color_idx, (0, 0, 0))
+
+    def effective_style_colors(
+        self, letter: str
+    ) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
+        """Return `(text_rgb, outline_rgb, wipe_rgb, wipe_outline_rgb)` respecting Extended Palette overrides."""
+        key = (letter or "A").strip().upper()
+        st = self.get_style(key)
+        if self.extended_palette.enabled and key in self.extended_palette.styles:
+            ext = self.extended_palette.styles[key]
+            return (ext.text_rgb, ext.outline_rgb, ext.wipe_rgb, ext.wipe_outline_rgb)
+        return (
+            self.color(st.text_color_idx, (255, 255, 255)),
+            self.color(st.outline_color_idx, (0, 0, 0)),
+            self.color(st.wipe_color_idx, (238, 119, 0)),
+            self.color(st.wipe_outline_color_idx, (153, 68, 0)),
+        )
 
     def get_style(self, letter: str) -> KbpStyle:
         if letter in self.styles:
@@ -611,6 +745,7 @@ class KbpHeader:
         if key == "A" or key not in self.styles:
             return False
         style = self.styles.pop(key)
+        self.extended_palette.styles.pop(key, None)
         for i, line in enumerate(self.raw_lines):
             stripped = line.strip()
             if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
@@ -634,6 +769,295 @@ class KbpHeader:
                         del self.raw_lines[i:end]
                         break
         return True
+
+    def _sync_palette_and_style_lines_in_raw_lines(self) -> None:
+        """Synchronize `'Palette Colours`, `'Other:`, and `StyleNN` 3-line blocks in `raw_lines`."""
+        pal16 = list(self.palette[:16])
+        while len(pal16) < 16:
+            pal16.append((0, 0, 0))
+        pal_str = ",".join(rgb_to_12bit_hex(c) for c in pal16)
+
+        pal_updated = False
+        other_updated = False
+        styles_by_idx = {st.index: st for st in self.styles.values()}
+
+        i = 0
+        while i < len(self.raw_lines):
+            stripped = self.raw_lines[i].strip()
+            if stripped.startswith("'Palette Colours"):
+                if i + 1 < len(self.raw_lines):
+                    nxt = self.raw_lines[i + 1]
+                    indent = nxt[: len(nxt) - len(nxt.lstrip(" \t"))] or "  "
+                    self.raw_lines[i + 1] = f"{indent}{pal_str}"
+                else:
+                    self.raw_lines.append(f"  {pal_str}")
+                pal_updated = True
+                i += 2
+                continue
+            if stripped.startswith("'Other:"):
+                other_val = f"{int(self.border_color_idx)},{int(self.detail_level)}"
+                if i + 1 < len(self.raw_lines):
+                    nxt = self.raw_lines[i + 1]
+                    indent = nxt[: len(nxt) - len(nxt.lstrip(" \t"))] or "  "
+                    self.raw_lines[i + 1] = f"{indent}{other_val}"
+                else:
+                    self.raw_lines.append(f"  {other_val}")
+                other_updated = True
+                i += 2
+                continue
+            if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
+                first_tok = stripped.split(",", 1)[0].strip()
+                if first_tok.startswith("Style"):
+                    try:
+                        s_idx = int(first_tok[5:])
+                    except ValueError:
+                        i += 1
+                        continue
+                    st = styles_by_idx.get(s_idx)
+                    if st is not None:
+                        ln0 = self.raw_lines[i]
+                        ind0 = ln0[: len(ln0) - len(ln0.lstrip(" \t"))] or "  "
+                        self.raw_lines[i] = (
+                            f"{ind0}Style{st.index:02d},{st.name},"
+                            f"{st.text_color_idx},{st.outline_color_idx},"
+                            f"{st.wipe_color_idx},{st.wipe_outline_color_idx}"
+                        )
+                        if i + 1 < len(self.raw_lines) and self.raw_lines[i + 1].strip():
+                            ln1 = self.raw_lines[i + 1]
+                            ind1 = ln1[: len(ln1) - len(ln1.lstrip(" \t"))] or "    "
+                            self.raw_lines[i + 1] = (
+                                f"{ind1}{st.font_name},{st.font_size},{st.font_style},{st.charset}"
+                            )
+                        if i + 2 < len(self.raw_lines) and self.raw_lines[i + 2].strip():
+                            ln2 = self.raw_lines[i + 2]
+                            ind2 = ln2[: len(ln2) - len(ln2.lstrip(" \t"))] or "    "
+                            ow = st.outline_widths
+                            sh = st.shadow_offset
+                            self.raw_lines[i + 2] = (
+                                f"{ind2}{ow[0]},{ow[1]},{ow[2]},{ow[3]},"
+                                f"{sh[0]},{sh[1]},{st.wiping},{st.uppercase}"
+                            )
+                        i += 3
+                        continue
+            i += 1
+
+        if not pal_updated:
+            pal_block = ["'Palette Colours (0-15)", f"  {pal_str}", ""]
+            inserted = False
+            for idx, line in enumerate(self.raw_lines):
+                s = line.strip()
+                if s.startswith("'Styles") or (s.startswith("Style") and "," in s) or s == "StyleEnd":
+                    self.raw_lines[idx:idx] = pal_block
+                    inserted = True
+                    break
+            if not inserted:
+                self.raw_lines.extend(pal_block[:-1])
+
+        if not other_updated:
+            other_block = ["'Other: Border Colour,Detail Level", f"  {int(self.border_color_idx)},{int(self.detail_level)}", ""]
+            inserted = False
+            for idx, line in enumerate(self.raw_lines):
+                if line.strip().startswith("'--- Track Information ---"):
+                    self.raw_lines[idx:idx] = other_block
+                    inserted = True
+                    break
+            if not inserted:
+                self.raw_lines.extend(other_block[:-1])
+
+    def rebuild_kbs_palette_and_raw_lines(
+        self,
+        *,
+        bg_rgb: Optional[Tuple[int, int, int]] = None,
+        style_rgbs: Optional[
+            Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]]
+        ] = None,
+    ) -> None:
+        """
+        Pack background (slot 0) and all style colors (slots 1..15) into a KBS-safe
+        16-entry 12-bit palette, updating `palette`, `border_color_idx`, style indices,
+        and `raw_lines`.
+        """
+        cur_bg = bg_rgb if bg_rgb is not None else self.color(self.border_color_idx, (0, 0, 0))
+        q_bg = quantize_rgb_to_kbs12(cur_bg)
+        palette: List[Tuple[int, int, int]] = [q_bg]
+        self.border_color_idx = 0
+
+        def _alloc_slot(rgb: Tuple[int, int, int]) -> int:
+            q = quantize_rgb_to_kbs12(rgb)
+            for idx in range(1, len(palette)):
+                if palette[idx] == q:
+                    return idx
+            if len(palette) < 16:
+                palette.append(q)
+                return len(palette) - 1
+            best_idx = 1
+            best_dist = float("inf")
+            for idx in range(1, len(palette)):
+                pr, pg, pb = palette[idx]
+                dist = (pr - q[0]) ** 2 + (pg - q[1]) ** 2 + (pb - q[2]) ** 2
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+            return best_idx
+
+        overrides = style_rgbs or {}
+        ordered = sorted(self.styles.values(), key=lambda s: s.index)
+        resolved_per_style: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]] = {}
+        for st in ordered:
+            lt = st.letter
+            if lt in overrides:
+                resolved_per_style[lt] = overrides[lt]
+            else:
+                resolved_per_style[lt] = (
+                    self.color(st.text_color_idx, (255, 255, 255)),
+                    self.color(st.outline_color_idx, (0, 0, 0)),
+                    self.color(st.wipe_color_idx, (238, 119, 0)),
+                    self.color(st.wipe_outline_color_idx, (153, 68, 0)),
+                )
+
+        for st in ordered:
+            t_rgb, o_rgb, w_rgb, wo_rgb = resolved_per_style[st.letter]
+            st.text_color_idx = _alloc_slot(t_rgb)
+            st.outline_color_idx = _alloc_slot(o_rgb)
+            st.wipe_color_idx = _alloc_slot(w_rgb)
+            st.wipe_outline_color_idx = _alloc_slot(wo_rgb)
+
+        while len(palette) < 16:
+            palette.append((0, 0, 0))
+        self.palette = palette
+        self._sync_palette_and_style_lines_in_raw_lines()
+
+    def set_background_rgb(self, rgb: Tuple[int, int, int]) -> None:
+        """Set the background color (persisting 24-bit if Extended Palette is enabled and quantized slot 0 in KBP)."""
+        clamped = (
+            max(0, min(255, int(rgb[0]))),
+            max(0, min(255, int(rgb[1]))),
+            max(0, min(255, int(rgb[2]))),
+        )
+        if self.extended_palette.enabled:
+            self.extended_palette.background_rgb = clamped
+        self.rebuild_kbs_palette_and_raw_lines(bg_rgb=clamped)
+
+    def set_style_colors(
+        self,
+        letter: str,
+        *,
+        text_rgb: Optional[Tuple[int, int, int]] = None,
+        outline_rgb: Optional[Tuple[int, int, int]] = None,
+        wipe_rgb: Optional[Tuple[int, int, int]] = None,
+        wipe_outline_rgb: Optional[Tuple[int, int, int]] = None,
+    ) -> bool:
+        """Set colors for `letter`, keeping 24-bit overrides when enabled and packing closest 12-bit into KBS palette."""
+        key = (letter or "").strip().upper()
+        st = self.styles.get(key)
+        if st is None:
+            return False
+
+        def _clamp(c: Tuple[int, int, int]) -> Tuple[int, int, int]:
+            return (
+                max(0, min(255, int(c[0]))),
+                max(0, min(255, int(c[1]))),
+                max(0, min(255, int(c[2]))),
+            )
+
+        cur_t, cur_o, cur_w, cur_wo = self.effective_style_colors(key)
+        new_t = _clamp(text_rgb) if text_rgb is not None else cur_t
+        new_o = _clamp(outline_rgb) if outline_rgb is not None else cur_o
+        new_w = _clamp(wipe_rgb) if wipe_rgb is not None else cur_w
+        new_wo = _clamp(wipe_outline_rgb) if wipe_outline_rgb is not None else cur_wo
+
+        if self.extended_palette.enabled:
+            if self.extended_palette.background_rgb is None:
+                self.extended_palette.background_rgb = self.color(self.border_color_idx, (0, 0, 0))
+            self.extended_palette.styles[key] = KbpStyleExtendedColors(
+                text_rgb=new_t,
+                outline_rgb=new_o,
+                wipe_rgb=new_w,
+                wipe_outline_rgb=new_wo,
+            )
+
+        self.rebuild_kbs_palette_and_raw_lines(
+            style_rgbs={key: (new_t, new_o, new_w, new_wo)}
+        )
+        return True
+
+    def set_style_font(
+        self,
+        letter: str,
+        *,
+        font_name: Optional[str] = None,
+        font_size: Optional[int] = None,
+        font_style: Optional[str] = None,
+        uppercase: Optional[str] = None,
+    ) -> bool:
+        """Update typeface, size, bold/italic style, or uppercase flag for `letter` and sync `raw_lines`."""
+        key = (letter or "").strip().upper()
+        st = self.styles.get(key)
+        if st is None:
+            return False
+
+        changed = False
+        if font_name is not None:
+            cleaned_font = sanitize_style_name(font_name)
+            if cleaned_font and st.font_name != cleaned_font:
+                st.font_name = cleaned_font
+                changed = True
+        if font_size is not None:
+            sz = max(6, min(96, int(font_size)))
+            if st.font_size != sz:
+                st.font_size = sz
+                changed = True
+        if font_style is not None:
+            fs_up = str(font_style).strip().upper()
+            if "B" in fs_up and "I" in fs_up:
+                norm_fs = "BI"
+            elif "B" in fs_up:
+                norm_fs = "B"
+            elif "I" in fs_up:
+                norm_fs = "I"
+            else:
+                norm_fs = "R"
+            if st.font_style != norm_fs:
+                st.font_style = norm_fs
+                changed = True
+        if uppercase is not None:
+            norm_uc = "U" if str(uppercase).strip().upper() == "U" else "L"
+            if st.uppercase != norm_uc:
+                st.uppercase = norm_uc
+                changed = True
+
+        if changed:
+            self._sync_palette_and_style_lines_in_raw_lines()
+        return changed
+
+    def set_extended_palette_enabled(self, enabled: bool) -> None:
+        """Toggle Extended Palette Mode (24-bit RGB) vs KBS Compatibility Mode (12-bit 0..15)."""
+        enabled_b = bool(enabled)
+        if enabled_b:
+            if self.extended_palette.background_rgb is None:
+                self.extended_palette.background_rgb = self.color(self.border_color_idx, (0, 0, 0))
+            for lt, st in self.styles.items():
+                if lt not in self.extended_palette.styles:
+                    self.extended_palette.styles[lt] = KbpStyleExtendedColors(
+                        text_rgb=self.color(st.text_color_idx, (255, 255, 255)),
+                        outline_rgb=self.color(st.outline_color_idx, (0, 0, 0)),
+                        wipe_rgb=self.color(st.wipe_color_idx, (238, 119, 0)),
+                        wipe_outline_rgb=self.color(st.wipe_outline_color_idx, (153, 68, 0)),
+                    )
+            self.extended_palette.enabled = True
+        else:
+            q_bg = quantize_rgb_to_kbs12(self.effective_background_rgb())
+            q_styles: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]] = {}
+            for lt in self.styles:
+                t, o, w, wo = self.effective_style_colors(lt)
+                q_styles[lt] = (
+                    quantize_rgb_to_kbs12(t),
+                    quantize_rgb_to_kbs12(o),
+                    quantize_rgb_to_kbs12(w),
+                    quantize_rgb_to_kbs12(wo),
+                )
+            self.extended_palette = KbpExtendedPalette(enabled=False)
+            self.rebuild_kbs_palette_and_raw_lines(bg_rgb=q_bg, style_rgbs=q_styles)
 
 
 @dataclass
@@ -1148,7 +1572,16 @@ class KbpProject:
     def load(cls, path: str | Path, auto_repair: bool = True) -> "KbpProject":
         p = Path(path)
         text = read_kbp_text(p)
+        return cls.from_text(text, source_path=p, auto_repair=auto_repair)
 
+    @classmethod
+    def from_text(
+        cls,
+        text: str,
+        *,
+        source_path: Optional[Path] = None,
+        auto_repair: bool = True,
+    ) -> "KbpProject":
         raw_lines = text.splitlines()
         page_indices = [i for i, l in enumerate(raw_lines) if l.strip() == "PAGEV2"]
         if not page_indices:
@@ -1245,7 +1678,7 @@ class KbpProject:
         proj = cls(
             header=header,
             pages=pages,
-            source_path=p,
+            source_path=source_path,
             trailing_blank_lines=trailing_blanks,
             duet_mode=detected_duet,
             load_issues=issues,

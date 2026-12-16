@@ -999,3 +999,386 @@ def test_project_settings_dialog_add_remove_style_no_overlap():
         dlg.close()
 
 
+def test_theme_store_save_default_and_apply_to_draft(tmp_path, monkeypatch):
+    _app()
+    from PySide6.QtCore import QSettings
+    from kbp_editor import tap_sync as ts_mod
+    from kbp_editor.model import KbpHeader
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES, TapSyncDraft
+    from kbp_editor.themes import ThemeStore, theme_from_header
+
+    ini_path = str(tmp_path / "themes.ini")
+    store = ThemeStore(QSettings(ini_path, QSettings.Format.IniFormat))
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr.set_extended_palette_enabled(True)
+    hdr.set_background_rgb((18, 52, 86))
+    hdr.set_style_name("A", "Lead Vox")
+    hdr.set_style_font("A", font_name="Georgia", font_size=14, font_style="BI", uppercase="U")
+    hdr.set_style_colors("A", text_rgb=(241, 242, 243), wipe_rgb=(255, 101, 50))
+    hdr.set_style_name("E", "Crowd", create_if_missing=True)
+
+    custom = theme_from_header("Midnight Gold", hdr)
+    store.save_theme(custom)
+    store.set_default_theme("Midnight Gold")
+
+    assert store.default_theme_name() == "Midnight Gold"
+    loaded_theme = store.get_default_theme()
+    assert loaded_theme is not None
+    assert loaded_theme.extended_palette is True
+    assert loaded_theme.background_rgb == (18, 52, 86)
+    assert loaded_theme.styles["A"].name == "Lead Vox"
+    assert loaded_theme.styles["A"].font_name == "Georgia"
+    assert loaded_theme.styles["A"].font_size == 14
+    assert loaded_theme.styles["E"].name == "Crowd"
+
+    monkeypatch.setattr(ts_mod, "ThemeStore", lambda: store)
+    draft = TapSyncDraft.from_lyrics_text("Hel/lo world")
+    resolved = draft.resolve_header()
+    assert resolved.extended_palette.enabled is True
+    assert resolved.effective_background_rgb() == (18, 52, 86)
+    assert resolved.styles["A"].name == "Lead Vox"
+    assert resolved.styles["A"].font_name == "Georgia"
+    assert resolved.styles["A"].font_size == 14
+    assert resolved.effective_style_colors("A")[0] == (241, 242, 243)
+    assert resolved.effective_style_colors("A")[2] == (255, 101, 50)
+    assert resolved.styles["E"].name == "Crowd"
+
+    assert store.delete_theme("Midnight Gold") is True
+    assert store.default_theme_name() == ""
+
+
+def test_project_settings_style_editor_preview_revert_and_typeface_warnings(tmp_path, monkeypatch):
+    _app()
+    from PySide6.QtCore import QSettings
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QDialog
+    from kbp_editor.audio import AudioEngine
+    from kbp_editor.model import KbpHeader
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES
+    from kbp_editor.themes import ThemeStore
+    from kbp_editor.ui import project_settings_dialog as psd_mod
+    from kbp_editor.ui import wiping_view as wv_mod
+    from kbp_editor.ui.preview_widget import PreviewCanvas
+    from kbp_editor.ui.project_settings_dialog import KbsColorPickerDialog, ProjectSettingsDialog, StyleEditorDialog
+    from kbp_editor.ui.wiping_view import LyricsWipingView
+
+    # Verify KBS 12-bit color picker quantizes channels to multiples of 17
+    picker = KbsColorPickerDialog((240, 120, 4))
+    try:
+        assert picker.selected_12bit() == (14, 7, 0)
+        assert picker.selected_rgb() == (238, 119, 0)
+    finally:
+        picker.close()
+
+    # 6 short lines fit cleanly in Arial 12pt (max 6), but line 6 overflows vertically in Arial 24pt (max 5)
+    proj = _make_project_with_lines([("A", f"Short {i}") for i in range(1, 7)])
+    audio = AudioEngine()
+    view = LyricsWipingView(audio)
+    canvas = PreviewCanvas()
+    canvas.resize(640, 360)
+    try:
+        view.set_project(proj)
+        canvas.set_project(proj)
+        assert not view._item_by_coord[(0, 5)].text(0).startswith("✕ ")
+
+        live_events: List[bool] = []
+        mutated_labels: List[str] = []
+        view.margins_preview_changed.connect(lambda: live_events.append(True))
+        view.project_mutated.connect(lambda lbl: mutated_labels.append(lbl))
+
+        ini_path = str(tmp_path / "ui_themes.ini")
+        isolated_store = ThemeStore(QSettings(ini_path, QSettings.Format.IniFormat))
+
+        def _fake_style_editor_accept(self_ed: StyleEditorDialog):
+            self_ed._size_spin.setValue(24)
+            self_ed._bold_cb.setChecked(True)
+            self_ed._italic_cb.setChecked(True)
+            self_ed._text_rgb = (17, 255, 255)
+            self_ed._wipe_rgb = (255, 85, 0)
+            self_ed._refresh_ui(notify=True)
+            return QDialog.DialogCode.Accepted
+
+        # 1) Live preview + Revert Colors + Cancel rollback
+        def _fake_settings_revert_and_cancel(self_dlg: ProjectSettingsDialog):
+            self_dlg._theme_store = isolated_store
+            self_dlg._extended_palette_cb.setChecked(True)
+            self_dlg._header.set_background_rgb((12, 34, 56))
+            self_dlg._refresh_palette_controls()
+            self_dlg._notify_live_header()
+            assert proj.header.effective_background_rgb() == (12, 34, 56)
+
+            monkeypatch.setattr(psd_mod.StyleEditorDialog, "exec", _fake_style_editor_accept)
+            self_dlg._style_letter_btns["A"].click()
+            assert self_dlg._header.styles["A"].font_size == 24
+            assert "24pt" in self_dlg._margins_summary_lbl.text()
+
+            # Revert Colors restores original BG, extended mode, colors, and fonts
+            self_dlg._revert_colors_btn.click()
+            assert self_dlg._header.extended_palette.enabled is False
+            assert self_dlg._header.effective_background_rgb() == (0, 85, 85)
+            assert self_dlg._header.styles["A"].font_size == 12
+            assert "12pt" in self_dlg._margins_summary_lbl.text()
+
+            # Edit again then Cancel -> project must roll back cleanly
+            self_dlg._style_letter_btns["A"].click()
+            assert proj.header.styles["A"].font_size == 24
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_settings_revert_and_cancel)
+        view._settings_btn.click()
+        assert proj.header.styles["A"].font_size == 12
+        assert proj.header.effective_background_rgb() == (0, 85, 85)
+        assert mutated_labels == []
+
+        # 2) Accept Style [A] 24pt + custom extended colors + BG -> updates PreviewCanvas & triggers 24pt vertical warning
+        def _fake_settings_accept(self_dlg: ProjectSettingsDialog):
+            self_dlg._theme_store = isolated_store
+            self_dlg._extended_palette_cb.setChecked(True)
+            self_dlg._header.set_background_rgb((12, 34, 56))
+            self_dlg._refresh_palette_controls()
+            monkeypatch.setattr(psd_mod.StyleEditorDialog, "exec", _fake_style_editor_accept)
+            self_dlg._style_letter_btns["A"].click()
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(wv_mod.ProjectSettingsDialog, "exec", _fake_settings_accept)
+        view._settings_btn.click()
+
+        assert proj.header.extended_palette.enabled is True
+        assert proj.header.effective_background_rgb() == (12, 34, 56)
+        assert proj.header.styles["A"].font_size == 24
+        assert proj.header.effective_style_colors("A")[0] == (17, 255, 255)
+        assert proj.header.effective_style_colors("A")[2] == (255, 85, 0)
+        assert mutated_labels[-1] == "Update Style Appearance"
+
+        # Wiping view tree warning updates accurately for Arial 24pt
+        assert view._item_by_coord[(0, 5)].text(0).startswith("✕ ")
+        assert "24pt" in view._item_by_coord[(0, 5)].toolTip(0)
+
+        # PreviewCanvas renders with the new 24-bit background and style colors without error
+        canvas.invalidate_cache()
+        canvas.set_show_border_guides(False)
+        canvas.set_time_cs(200.0)
+        img = QImage(640, 360, QImage.Format.Format_ARGB32)
+        canvas.render(img)
+        assert img.pixelColor(630, 350).getRgb()[:3] == (12, 34, 56)
+        pm_u, pm_w, _xs, _sw, over_u = canvas._get_line_render(
+            proj.pages[0].lines[5], 5, 6, 640.0, 360.0, 640.0 / 1920.0, 0.0, 0.0, 1.0
+        )
+        assert over_u is True
+        img_u = pm_u.toImage()
+        img_w = pm_w.toImage()
+        assert any(
+            img_u.pixelColor(x, y).getRgb()[:3] == (17, 255, 255)
+            for y in range(0, img_u.height(), 3)
+            for x in range(0, img_u.width(), 3)
+        )
+        assert any(
+            img_w.pixelColor(x, y).getRgb()[:3] == (255, 85, 0)
+            for y in range(0, img_w.height(), 3)
+            for x in range(0, img_w.width(), 3)
+        )
+    finally:
+        canvas.close()
+        view.close()
+
+
+def test_mainwindow_option1_sibling_and_standalone_mjkp_workflow(tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+    from kbp_editor.ass_export import convert_project_to_ass
+    from kbp_editor.model import KbpHeader, KbpProject, Line, Page, Syllable, extract_kbp_header_lines
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES, TapSyncDraft
+    from kbp_editor.ui import main_window as mw_mod
+    from kbp_editor.ui import tap_sync_view as tsv_mod
+
+    app = QApplication.instance() or QApplication([])
+
+    settings_ini = str(tmp_path / "mw_settings.ini")
+    reg_path = tmp_path / "saved_projects.json"
+    monkeypatch.setattr(mw_mod, "QSettings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(tsv_mod, "QSettings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(
+        mw_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: __import__("kbp_editor.tap_sync", fromlist=["register_saved_project"]).register_saved_project(p, registry_path=reg_path),
+    )
+    monkeypatch.setattr(
+        tsv_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: __import__("kbp_editor.tap_sync", fromlist=["register_saved_project"]).register_saved_project(p, registry_path=reg_path),
+    )
+
+    audio_file = tmp_path / "track.mp3"
+    audio_file.write_bytes(b"")
+    vocal_file = tmp_path / "vocals.flac"
+    vocal_file.write_bytes(b"")
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr.set_artist("Test Artist")
+    hdr.set_title("Option One")
+    hdr.set_audio_path(str(audio_file))
+    hdr.set_extended_palette_enabled(True)
+    hdr.set_background_rgb((12, 34, 56))
+    hdr.set_style_colors(
+        "A",
+        text_rgb=(250, 200, 123),
+        outline_rgb=(10, 20, 30),
+        wipe_rgb=(123, 210, 45),
+        wipe_outline_rgb=(66, 33, 99),
+    )
+
+    spacer = Line("C", "A", 0, 0, syllables=[Syllable("", 0, 0)])
+    line1 = Line("C", "A", 88, 412, extra_fields=["0", "25", "10"], syllables=[Syllable("Hel", 120, 180), Syllable("lo", 180, 260)])
+    kbp_path = tmp_path / "Option One.kbp"
+    mjkp_path = kbp_path.with_suffix(".mjkp")
+
+    proj = KbpProject(header=hdr, pages=[Page(lines=[spacer, line1])], source_path=kbp_path)
+
+    # 1) Save .kbp with Extended Palette -> pure standard HEADERV2 + sibling .mjkp created
+    win1 = mw_mod.MainWindow()
+    win1._skip_close_confirm = True
+    try:
+        monkeypatch.setattr(win1.audio, "load_main", lambda p: True)
+        monkeypatch.setattr(win1.audio, "load_vocal_stem", lambda p: True)
+        win1.audio.main_path = audio_file
+        win1.audio.vocal_path = vocal_file
+        win1.project = proj
+        win1.history.reset(proj, label="Init")
+        assert win1.save_kbp() is True
+    finally:
+        win1.close()
+        app.processEvents()
+
+    assert kbp_path.is_file()
+    assert mjkp_path.is_file()
+    _, saved_hdr_lines = extract_kbp_header_lines(kbp_path.read_text(encoding="utf-8").splitlines(), ("PAGEV2",))
+    assert not any("mjkp" in ln.lower() or "extended" in ln.lower() for ln in saved_hdr_lines)
+
+    # 2) Clear QSettings & reopen .kbp -> sibling .mjkp restores 24-bit colors automatically
+    QSettings(settings_ini, QSettings.Format.IniFormat).clear()
+    win2 = mw_mod.MainWindow()
+    win2._skip_close_confirm = True
+    try:
+        win2.open_kbp(kbp_path)
+        assert win2.project is not None
+        assert win2.project.header.extended_palette.enabled is True
+        assert win2.project.header.effective_background_rgb() == (12, 34, 56)
+        assert win2.project.header.effective_style_colors("A") == (
+            (250, 200, 123),
+            (10, 20, 30),
+            (123, 210, 45),
+            (66, 33, 99),
+        )
+    finally:
+        win2.close()
+        app.processEvents()
+
+    # 3) Move/delete .kbp & open .mjkp directly -> opens in wiping_view with full sync, spacer, display window, audio, & 24-bit colors
+    kbp_path.unlink()
+    win3 = mw_mod.MainWindow()
+    win3._skip_close_confirm = True
+    try:
+        assert win3.open_mjkp(mjkp_path) is True
+        assert win3._tabs.currentWidget() is win3.wiping_view
+        assert win3.project is not None
+        assert win3.project.source_path is None
+        assert win3._source_mjkp_path == mjkp_path
+        assert len(win3.project.pages[0].lines) == 2
+        assert win3.project.pages[0].lines[0].is_spacer is True
+        assert win3.project.pages[0].lines[1].display_start == 88
+        assert win3.project.pages[0].lines[1].display_end == 412
+        assert win3.project.pages[0].lines[1].offset_y == 25
+        assert win3.project.header.audio_path == str(audio_file)
+        assert win3.project.header.effective_background_rgb() == (12, 34, 56)
+        assert "Option One.mjkp" in win3.windowTitle()
+
+        # Exporting .ass directly from standalone .mjkp writes verbatim 24-bit colors
+        ass_out = tmp_path / "standalone.ass"
+        convert_project_to_ass(win3.project, ass_out)
+        ass_txt = ass_out.read_text(encoding="utf_8_sig")
+        assert "; kbputils_background_1.0 color: #0C2238" in ass_txt
+        assert "&H002DD27B,&H007BC8FA,&H001E140A,&H00632142" in ass_txt
+
+        # Saving while unlinked updates standalone .mjkp in place
+        win3.project.header.set_background_rgb((99, 88, 77))
+        assert win3.save_kbp() is True
+        assert not kbp_path.exists()
+        d_re = TapSyncDraft.load_json(mjkp_path)
+        p_re = d_re.to_synced_kbp_project()
+        assert p_re is not None and p_re.header.effective_background_rgb() == (99, 88, 77)
+    finally:
+        win3.close()
+        app.processEvents()
+
+    # 4) Turning off Extended Palette updates existing sibling .mjkp so QSettings does not resurrect old 24-bit palette
+    win4 = mw_mod.MainWindow()
+    win4._skip_close_confirm = True
+    try:
+        proj.source_path = kbp_path
+        proj.header.set_extended_palette_enabled(True)
+        proj.header.set_background_rgb((12, 34, 56))
+        win4.project = proj
+        win4.history.reset(proj)
+        assert win4.save_kbp() is True
+        assert mjkp_path.is_file()
+
+        proj.header.set_extended_palette_enabled(False)
+        assert win4.save_kbp() is True
+    finally:
+        win4.close()
+        app.processEvents()
+
+    d_off = TapSyncDraft.load_json(mjkp_path)
+    assert d_off.extended_palette is None
+    win5 = mw_mod.MainWindow()
+    win5._skip_close_confirm = True
+    try:
+        win5.open_kbp(kbp_path)
+        assert win5.project is not None
+        assert win5.project.header.extended_palette.enabled is False
+    finally:
+        win5.close()
+        app.processEvents()
+
+    # 5) Tap Sync initial-build save creates sibling .mjkp when Extended Palette is enabled
+    built_kbp = tmp_path / "Tap Built.kbp"
+    built_hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    built_hdr.set_extended_palette_enabled(True)
+    built_hdr.set_background_rgb((21, 42, 63))
+    built_proj = KbpProject(
+        header=built_hdr,
+        pages=[Page(lines=[Line("C", "A", 80, 300, syllables=[Syllable("Yo", 100, 180)])])],
+    )
+    monkeypatch.setattr(mw_mod.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **kw: (str(built_kbp), "")))
+    win6 = mw_mod.MainWindow()
+    win6._skip_close_confirm = True
+    try:
+        win6._on_tap_sync_project_built(built_proj, "")
+        assert built_kbp.is_file()
+        assert built_kbp.with_suffix(".mjkp").is_file()
+        d_built = TapSyncDraft.load_json(built_kbp.with_suffix(".mjkp"))
+        assert d_built.extended_palette is not None
+        assert d_built.extended_palette["enabled"] is True
+    finally:
+        win6.close()
+        app.processEvents()
+
+    # 6) Unsynced Tap Sync draft .mjkp (no synced_kbp_text) still opens in Tap Sync view
+    draft_only = TapSyncDraft.from_lyrics_text("Tap/ping on/ly")
+    draft_only_path = tmp_path / "draft_only.mjkp"
+    draft_only.save_json(draft_only_path)
+    win7 = mw_mod.MainWindow()
+    win7._skip_close_confirm = True
+    try:
+        assert win7.open_mjkp(draft_only_path) is True
+        assert win7._tabs.currentWidget() is win7.tap_sync_view
+        assert win7.project is None
+    finally:
+        win7.tap_sync_view.mark_clean()
+        win7.close()
+        app.processEvents()
+
+
+
+

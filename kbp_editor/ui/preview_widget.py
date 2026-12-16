@@ -160,11 +160,8 @@ class PreviewCanvas(QWidget):
         st_letter = (line.style or "A").upper()
         style = header.get_style(st_letter)
         if st_letter in header.styles:
-            # Always respect the KBP file's own defined style colors
-            text_rgb = header.color(style.text_color_idx, (255, 255, 255))
-            outline_rgb = header.color(style.outline_color_idx, (0, 0, 0))
-            wipe_rgb = header.color(style.wipe_color_idx, (255, 140, 0))
-            wipe_outline_rgb = header.color(style.wipe_outline_color_idx, (120, 40, 0))
+            # Always respect the KBP file's own defined style colors (or Extended Palette 24-bit overrides)
+            text_rgb, outline_rgb, wipe_rgb, wipe_outline_rgb = header.effective_style_colors(st_letter)
         else:
             # Distinct fallback preview colors only for styles not defined in the KBP header
             text_rgb, outline_rgb, wipe_rgb, wipe_outline_rgb = FALLBACK_PREVIEW_WIPES.get(
@@ -319,7 +316,7 @@ class PreviewCanvas(QWidget):
         active_proj = self._static_project if self._static_project is not None else self._project
         bg_rect = QRectF(offset_x, offset_y, canvas_w, canvas_h)
         if active_proj and self._use_palette_bg:
-            bg_rgb = active_proj.header.color(active_proj.header.border_color_idx, (0, 0, 0))
+            bg_rgb = active_proj.header.effective_background_rgb()
             painter.fillRect(bg_rect, _qcolor(bg_rgb))
         else:
             painter.fillRect(bg_rect, QColor(14, 18, 28))

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .model import (
     DEFAULT_CLEAR_HOLD_CS,
     DEFAULT_LEAD_IN_CS,
+    KbpExtendedPalette,
     KbpHeader,
     KbpProject,
     Line,
@@ -25,6 +26,7 @@ from .model import (
     parse_line_to_syllables,
     read_kbp_text,
 )
+from .themes import ThemeStore, apply_theme_to_header
 
 
 DEFAULT_KBP_HEADER_LINES: List[str] = [
@@ -271,6 +273,8 @@ class TapSyncDraft:
     duet_pass: int = 1  # 1 = Singer 1 [A] + Together [C], 2 = Singer 2 [B]
     draft_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     updated_at: str = ""
+    extended_palette: Optional[Dict[str, Any]] = None
+    synced_kbp_text: Optional[str] = None
 
     @property
     def display_name(self) -> str:
@@ -414,6 +418,8 @@ class TapSyncDraft:
         proj: KbpProject,
         audio_path: str = "",
         vocal_path: str = "",
+        *,
+        include_synced_kbp: bool = True,
     ) -> "TapSyncDraft":
         """Build a TapSyncDraft directly from an in-memory synced KbpProject, preserving timings and header."""
         pages: List[TapPage] = []
@@ -433,6 +439,8 @@ class TapSyncDraft:
             else:
                 resolved_audio = proj.header.audio_path
 
+        synced_text = proj.to_bytes().decode("utf-8") if include_synced_kbp else None
+
         return cls(
             pages=pages,
             title=proj.header.title,
@@ -441,7 +449,34 @@ class TapSyncDraft:
             vocal_path=vocal_path,
             raw_header_lines=list(proj.header.raw_lines),
             duet_mode=bool(proj.duet_mode),
+            extended_palette=(
+                proj.header.extended_palette.to_dict()
+                if proj.header.extended_palette.enabled
+                else None
+            ),
+            synced_kbp_text=synced_text,
         )
+
+    def to_synced_kbp_project(
+        self,
+        *,
+        source_path: Optional[Path] = None,
+        auto_repair: bool = True,
+    ) -> Optional[KbpProject]:
+        """Reconstruct a full synced KbpProject from `synced_kbp_text` (including extended palette)."""
+        if not self.synced_kbp_text:
+            return None
+        proj = KbpProject.from_text(
+            self.synced_kbp_text,
+            source_path=source_path,
+            auto_repair=auto_repair,
+        )
+        proj.duet_mode = bool(self.duet_mode or proj.duet_mode)
+        if isinstance(self.extended_palette, dict):
+            pal = KbpExtendedPalette.from_dict(self.extended_palette)
+            if pal.enabled:
+                proj.header.extended_palette = pal
+        return proj
 
     @classmethod
     def from_kbp_file(cls, path: str | Path) -> "TapSyncDraft":
@@ -470,7 +505,20 @@ class TapSyncDraft:
 
         # Fallback: synced PAGEV2 .kbp — import its syllables & existing timings!
         proj = KbpProject.load(p)
-        return cls.from_kbp_project(proj)
+        vocal_path = ""
+        sibling_mjkp = p.with_suffix(".mjkp")
+        if sibling_mjkp.is_file():
+            try:
+                sib = cls.load_json(sibling_mjkp)
+                if isinstance(sib.extended_palette, dict):
+                    pal = KbpExtendedPalette.from_dict(sib.extended_palette)
+                    if pal.enabled:
+                        proj.header.extended_palette = pal
+                if sib.vocal_path:
+                    vocal_path = cls._resolve_audio_path(sib.vocal_path, p.parent)
+            except Exception:
+                pass
+        return cls.from_kbp_project(proj, vocal_path=vocal_path)
 
     @staticmethod
     def _resolve_audio_path(raw_audio: str, kbp_dir: Path) -> str:
@@ -492,7 +540,7 @@ class TapSyncDraft:
         return cleaned
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "version": 1,
             "draft_id": self.draft_id,
             "updated_at": self.updated_at or datetime.now().isoformat(timespec="seconds"),
@@ -507,12 +555,18 @@ class TapSyncDraft:
             "pre_roll_cs": self.pre_roll_cs,
             "duet_mode": self.duet_mode,
             "duet_pass": self.duet_pass,
+            "extended_palette": self.extended_palette,
             "pages": [p.to_dict() for p in self.pages],
         }
+        if self.synced_kbp_text is not None:
+            out["synced_kbp_text"] = self.synced_kbp_text
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TapSyncDraft":
         raw_hdr = data.get("raw_header_lines")
+        raw_ext = data.get("extended_palette")
+        raw_synced = data.get("synced_kbp_text")
         raw_pass = int(data.get("duet_pass", 1))
         return cls(
             pages=[TapPage.from_dict(p) for p in data.get("pages", [])],
@@ -529,6 +583,8 @@ class TapSyncDraft:
             duet_pass=2 if raw_pass == 2 else 1,
             draft_id=str(data.get("draft_id") or uuid.uuid4().hex[:10]),
             updated_at=str(data.get("updated_at", "")),
+            extended_palette=dict(raw_ext) if isinstance(raw_ext, dict) else None,
+            synced_kbp_text=str(raw_synced) if isinstance(raw_synced, str) and raw_synced.strip() else None,
         )
 
     def save_json(self, path: str | Path) -> Path:
@@ -689,6 +745,7 @@ class TapSyncDraft:
         when building this draft into a .kbp / 16:9 video.
         """
         header_lines: Optional[List[str]] = None
+        used_builtin_default = False
         if self.template_kbp_path:
             header_lines = self._extract_header_from_kbp(self.template_kbp_path)
         if header_lines is None and self.raw_header_lines:
@@ -697,7 +754,18 @@ class TapSyncDraft:
             header_lines = self._apply_duet_styles_to_header_lines(header_lines)
         elif header_lines is None:
             header_lines = list(DEFAULT_KBP_HEADER_LINES)
-        return KbpHeader.parse(header_lines)
+            used_builtin_default = True
+        header = KbpHeader.parse(header_lines)
+        if used_builtin_default and not self.duet_mode:
+            try:
+                default_theme = ThemeStore().get_default_theme()
+            except Exception:
+                default_theme = None
+            if default_theme is not None:
+                apply_theme_to_header(header, default_theme)
+        if isinstance(self.extended_palette, dict):
+            header.extended_palette = KbpExtendedPalette.from_dict(self.extended_palette)
+        return header
 
     def replace_page_from_text(self, page_idx: int, text: str) -> Tuple[int, int]:
         """

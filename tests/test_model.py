@@ -1303,4 +1303,181 @@ def test_project_remove_styles_moves_lines_up_and_exports_ass(tmp_path):
     assert "Dialogue: 0,0:00:04.80,0:00:06.80,Style03_Female," in ass_txt
 
 
+def test_kbs_12bit_and_extended_palette_mjkp_and_ass_export(tmp_path):
+    from kbp_editor.ass_export import convert_kbp_file_to_ass, convert_project_to_ass
+    from kbp_editor.model import (
+        KbpHeader,
+        KbpProject,
+        Line,
+        Page,
+        Syllable,
+        kbs12_to_rgb,
+        parse_hex24_rgb,
+        quantize_rgb_to_kbs12,
+        rgb_to_12bit_hex,
+        rgb_to_12bit_tuple,
+    )
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES, TapSyncDraft
+
+    assert rgb_to_12bit_tuple((238, 119, 0)) == (14, 7, 0)
+    assert kbs12_to_rgb(14, 7, 0) == (238, 119, 0)
+    assert quantize_rgb_to_kbs12((240, 120, 4)) == (238, 119, 0)
+    assert rgb_to_12bit_hex((238, 119, 0)) == "E70"
+    assert parse_hex24_rgb("#0C2238") == (12, 34, 56)
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    assert hdr.extended_palette.enabled is False
+
+    # Compatibility mode quantizes colors and packs >15 distinct colors safely into 16 slots
+    hdr.set_background_rgb((10, 20, 30))
+    assert hdr.effective_background_rgb() == quantize_rgb_to_kbs12((10, 20, 30))
+    for i, lt in enumerate(("A", "B", "C", "D", "E", "F")):
+        hdr.set_style_name(lt, f"Singer {lt}", create_if_missing=True)
+        hdr.set_style_colors(
+            lt,
+            text_rgb=(i * 34, 255, 0),
+            outline_rgb=(0, i * 34, 17),
+            wipe_rgb=(255, i * 34, 51),
+            wipe_outline_rgb=(17, 0, i * 34),
+        )
+    assert len(hdr.palette) == 16
+    assert hdr.border_color_idx == 0
+
+    # Extended palette mode preserves exact 24-bit RGBs in .mjkp and exports verbatim to .ass
+    hdr_ext = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr_ext.set_extended_palette_enabled(True)
+    hdr_ext.set_background_rgb((12, 34, 56))  # #0C2238
+    hdr_ext.set_style_colors(
+        "A",
+        text_rgb=(250, 200, 123),         # #FAC87B -> ASS &H007BC8FA
+        outline_rgb=(10, 20, 30),         # #0A141E -> ASS &H001E140A
+        wipe_rgb=(123, 210, 45),          # #7BD22D -> ASS &H002DD27B
+        wipe_outline_rgb=(66, 33, 99),    # #422163 -> ASS &H00632142
+    )
+    hdr_ext.set_style_font("A", font_name="Verdana", font_size=16, font_style="BI", uppercase="U")
+
+    proj = KbpProject(
+        header=hdr_ext,
+        pages=[
+            Page(
+                lines=[
+                    Line("C", "A", 100, 300, syllables=[Syllable("Hi", 120, 200)]),
+                    Line("C", "a", 100, 300, syllables=[Syllable("Tag", 100, 100)]),
+                ]
+            )
+        ],
+    )
+
+    # Round-trip through .mjkp preserves extended 24-bit palette
+    draft = TapSyncDraft.from_kbp_project(proj)
+    mjkp_path = tmp_path / "song.mjkp"
+    draft.save_json(mjkp_path)
+    reloaded_draft = TapSyncDraft.load_json(mjkp_path)
+    rebuilt_proj = reloaded_draft.build_kbp_project()
+    assert rebuilt_proj.header.extended_palette.enabled is True
+    assert rebuilt_proj.header.effective_background_rgb() == (12, 34, 56)
+    assert rebuilt_proj.header.effective_style_colors("A") == (
+        (250, 200, 123),
+        (10, 20, 30),
+        (123, 210, 45),
+        (66, 33, 99),
+    )
+
+    # Direct project -> .ass export writes 24-bit ASS colors and #0C2238 background comment
+    out_ass = tmp_path / "song.ass"
+    convert_project_to_ass(proj, out_ass)
+    ass_txt = out_ass.read_text(encoding="utf_8_sig")
+    assert "; kbputils_background_1.0 color: #0C2238" in ass_txt
+    assert "Style: Style01_Default,Verdana," in ass_txt
+    assert "&H002DD27B,&H007BC8FA,&H001E140A,&H00632142" in ass_txt
+    assert "Style: Style01_Default_fixed,Verdana," in ass_txt
+    assert "&H007BC8FA,&H007BC8FA,&H001E140A,&H001E140A" in ass_txt
+
+    # File-based .kbp -> .ass picks up sibling .mjkp extended palette automatically
+    kbp_path = tmp_path / "song.kbp"
+    proj.save(kbp_path)
+    out_ass2 = tmp_path / "song_from_file.ass"
+    convert_kbp_file_to_ass(kbp_path, out_ass2)
+    ass_txt2 = out_ass2.read_text(encoding="utf_8_sig")
+    assert "; kbputils_background_1.0 color: #0C2238" in ass_txt2
+    assert "&H002DD27B,&H007BC8FA,&H001E140A,&H00632142" in ass_txt2
+
+    # Disabling extended palette snaps back to 12-bit KBS RGB
+    hdr_ext.set_extended_palette_enabled(False)
+    assert hdr_ext.extended_palette.enabled is False
+    assert hdr_ext.effective_background_rgb() == quantize_rgb_to_kbs12((12, 34, 56))
+    assert hdr_ext.effective_style_colors("A")[0] == quantize_rgb_to_kbs12((250, 200, 123))
+
+
+def test_synced_mjkp_snapshot_roundtrip_preserves_windows_spacers_and_palette(tmp_path):
+    from kbp_editor.model import KbpHeader, KbpProject, Line, Page, Syllable
+    from kbp_editor.tap_sync import DEFAULT_KBP_HEADER_LINES, TapSyncDraft
+
+    hdr = KbpHeader.parse(DEFAULT_KBP_HEADER_LINES)
+    hdr.set_artist("Artist")
+    hdr.set_title("Song")
+    hdr.set_audio_path(str(tmp_path / "song.mp3"))
+    hdr.set_extended_palette_enabled(True)
+    hdr.set_background_rgb((15, 31, 47))
+    hdr.set_style_colors("A", text_rgb=(210, 220, 230), wipe_rgb=(45, 195, 95))
+
+    spacer = Line("C", "A", 0, 0, syllables=[Syllable("", 0, 0)])
+    custom_line = Line(
+        "C",
+        "B",
+        111,
+        555,
+        extra_fields=["0", "25", "10"],
+        syllables=[Syllable("Line", 150, 240)],
+    )
+    fixed_line = Line("C", "a", 90, 555, syllables=[Syllable("Singer:", 90, 90)])
+
+    proj = KbpProject(
+        header=hdr,
+        pages=[Page(lines=[fixed_line, spacer, custom_line])],
+        duet_mode=True,
+    )
+
+    # KbpProject.from_text parses raw text identically to KbpProject.load
+    raw_txt = proj.to_bytes().decode("utf-8")
+    assert all("extended" not in ln.lower() for ln in raw_txt.splitlines()[:10])
+    parsed_text = KbpProject.from_text(raw_txt)
+    assert parsed_text.pages[0].lines[1].is_spacer is True
+    assert parsed_text.pages[0].lines[2].display_start == 111
+    assert parsed_text.pages[0].lines[2].display_end == 555
+    assert parsed_text.pages[0].lines[2].offset_y == 25
+
+    draft = TapSyncDraft.from_kbp_project(
+        proj,
+        audio_path=str(tmp_path / "song.mp3"),
+        vocal_path=str(tmp_path / "vocals.flac"),
+    )
+    assert draft.synced_kbp_text is not None
+    mjkp_path = tmp_path / "Artist - Song.mjkp"
+    draft.save_json(mjkp_path)
+
+    reloaded_draft = TapSyncDraft.load_json(mjkp_path)
+    restored = reloaded_draft.to_synced_kbp_project()
+    assert restored is not None
+    assert restored.duet_mode is True
+    assert len(restored.pages[0].lines) == 3
+    assert restored.pages[0].lines[0].is_fixed is True
+    assert restored.pages[0].lines[1].is_spacer is True
+    assert restored.pages[0].lines[2].display_start == 111
+    assert restored.pages[0].lines[2].display_end == 555
+    assert restored.pages[0].lines[2].offset_x == 0
+    assert restored.pages[0].lines[2].offset_y == 25
+    assert restored.header.extended_palette.enabled is True
+    assert restored.header.effective_background_rgb() == (15, 31, 47)
+    assert restored.header.effective_style_colors("A")[0] == (210, 220, 230)
+    assert restored.header.effective_style_colors("A")[2] == (45, 195, 95)
+
+    # Without synced_kbp_text (e.g. Tap Sync internal draft), returns None
+    draft_no_snap = TapSyncDraft.from_kbp_project(proj, include_synced_kbp=False)
+    assert draft_no_snap.synced_kbp_text is None
+    assert draft_no_snap.to_synced_kbp_project() is None
+
+
+
+
 

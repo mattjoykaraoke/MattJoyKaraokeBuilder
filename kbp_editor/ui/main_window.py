@@ -4,7 +4,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QProcess, QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent, QKeySequence
@@ -30,8 +30,8 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME
 from ..audio import AudioEngine
 from ..history import HistoryManager
-from ..model import KbpProject, suggest_project_filename
-from ..tap_sync import register_saved_project
+from ..model import KbpExtendedPalette, KbpProject, suggest_project_filename
+from ..tap_sync import TapSyncDraft, register_saved_project
 from ..updater import InstallerDownloadWorker, ReleaseInfo, UpdateCheckWorker, launch_installer
 from .about_dialog import AboutDialog
 from .common import format_time_cs, load_app_icon, make_ribbon_divider
@@ -71,6 +71,7 @@ class MainWindow(QMainWindow):
         self.resize(1440, 880)
 
         self.project: Optional[KbpProject] = None
+        self._source_mjkp_path: Optional[Path] = None
         self.history = HistoryManager()
         self.audio = AudioEngine(self)
         self._page_buttons: List[QPushButton] = []
@@ -164,14 +165,11 @@ class MainWindow(QMainWindow):
             p_init = Path(initial_file)
             suf = p_init.suffix.lower()
             if suf == ".mjkp":
-                if self.tap_sync_view.load_draft_file(p_init):
-                    if initial_audio and Path(initial_audio).exists():
-                        if self.audio.load_main(initial_audio):
-                            self._set_main_audio_missing_hint(False)
-                    if initial_vocal and Path(initial_vocal).exists():
-                        self.audio.load_vocal_stem(initial_vocal)
-                    self._tabs.setCurrentWidget(self.tap_sync_view)
-                    self._refresh_actions()
+                self.open_mjkp(
+                    p_init,
+                    main_audio_override=initial_audio,
+                    vocal_stem_override=initial_vocal,
+                )
             elif suf == ".txt":
                 if self.tap_sync_view.load_lyrics_txt(p_init):
                     if initial_audio and Path(initial_audio).exists():
@@ -910,7 +908,10 @@ class MainWindow(QMainWindow):
             "Karaoke Builder Projects (*.kbp)",
         )
         if save_path:
+            self.project.header.ensure_default_comments()
             self.project.save(save_path)
+            self._source_mjkp_path = None
+            self._save_extended_palette_for_project(Path(save_path), self.project.header.extended_palette)
             register_saved_project(save_path)
             if self.audio.vocal_path:
                 self._save_vocal_stem_for_project(Path(save_path), self.audio.vocal_path, audio_path=self.audio.main_path)
@@ -941,9 +942,7 @@ class MainWindow(QMainWindow):
             return
         suf = p.suffix.lower()
         if suf == ".mjkp":
-            if self.tap_sync_view.load_draft_file(p):
-                self._tabs.setCurrentWidget(self.tap_sync_view)
-                self._refresh_actions()
+            self.open_mjkp(p)
         elif suf == ".txt":
             if self.tap_sync_view.load_lyrics_txt(p):
                 self._tabs.setCurrentWidget(self.tap_sync_view)
@@ -973,6 +972,7 @@ class MainWindow(QMainWindow):
         self.audio.clear_main()
         self._set_main_audio_missing_hint(False)
         self.project = None
+        self._source_mjkp_path = None
         self.history = HistoryManager()
         self._bind_project_to_views(preserve_view=False)
         self._rebuild_page_buttons()
@@ -1054,6 +1054,91 @@ class MainWindow(QMainWindow):
         self._settings.setValue("vocal_stems_json", json.dumps(mapping))
         self._settings.sync()
 
+    def _load_extended_palette_map(self) -> Dict[str, Any]:
+        raw = self._settings.value("extended_palettes_json", "{}", type=str)
+        try:
+            data = json.loads(raw) if raw else {}
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {}
+
+    def _get_saved_extended_palette(self, kbp_path: Path) -> Optional[KbpExtendedPalette]:
+        sibling_mjkp = kbp_path.with_suffix(".mjkp")
+        if sibling_mjkp.is_file():
+            try:
+                raw = json.loads(sibling_mjkp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    ext_data = raw.get("extended_palette")
+                    if isinstance(ext_data, dict):
+                        pal = KbpExtendedPalette.from_dict(ext_data)
+                        if pal.enabled:
+                            return pal
+                    return None
+            except Exception:
+                pass
+        mapping = self._load_extended_palette_map()
+        hit = mapping.get(self._vocal_stem_key(kbp_path))
+        if isinstance(hit, dict):
+            pal = KbpExtendedPalette.from_dict(hit)
+            if pal.enabled:
+                return pal
+        return None
+
+    def _write_synced_mjkp(self, target_mjkp: Path) -> None:
+        if self.project is None:
+            return
+        audio_str = str(self.audio.main_path) if self.audio.main_path else (self.project.header.audio_path or "")
+        vocal_str = str(self.audio.vocal_path) if self.audio.vocal_path else ""
+        draft = TapSyncDraft.from_kbp_project(
+            self.project,
+            audio_path=audio_str,
+            vocal_path=vocal_str,
+            include_synced_kbp=True,
+        )
+        cur_tap = self.tap_sync_view.draft
+        draft.template_kbp_path = cur_tap.template_kbp_path
+        draft.latency_enabled = cur_tap.latency_enabled
+        draft.latency_cs = cur_tap.latency_cs
+        draft.pre_roll_cs = cur_tap.pre_roll_cs
+        if target_mjkp.is_file():
+            try:
+                existing = TapSyncDraft.load_json(target_mjkp)
+                if existing.draft_id:
+                    draft.draft_id = existing.draft_id
+                if existing.template_kbp_path:
+                    draft.template_kbp_path = existing.template_kbp_path
+                draft.latency_enabled = existing.latency_enabled
+                draft.latency_cs = existing.latency_cs
+                draft.pre_roll_cs = existing.pre_roll_cs
+            except Exception:
+                pass
+        draft.save_json(target_mjkp)
+
+    def _save_extended_palette_for_project(
+        self,
+        kbp_path: Optional[Path],
+        ext: KbpExtendedPalette,
+    ) -> None:
+        if kbp_path is None:
+            return
+        mapping = self._load_extended_palette_map()
+        key = self._vocal_stem_key(kbp_path)
+        if ext.enabled:
+            mapping[key] = ext.to_dict()
+        else:
+            mapping.pop(key, None)
+        self._settings.setValue("extended_palettes_json", json.dumps(mapping))
+        self._settings.sync()
+
+        sibling_mjkp = kbp_path.with_suffix(".mjkp")
+        if self.project is not None and (ext.enabled or sibling_mjkp.is_file()):
+            try:
+                self._write_synced_mjkp(sibling_mjkp)
+            except Exception:
+                pass
+
     def _set_main_audio_missing_hint(self, missing: bool, raw_path: str = "") -> None:
         if missing:
             self._load_main_btn.setStyleSheet("background-color: #b45309; color: white; font-weight: bold;")
@@ -1116,6 +1201,121 @@ class MainWindow(QMainWindow):
                 f"Could not read vocal stem file:\n{path}\n\nThe file may be corrupted or in an unsupported format.",
             )
 
+    def open_mjkp(
+        self,
+        path: str | Path,
+        main_audio_override: Optional[str | Path] = None,
+        vocal_stem_override: Optional[str | Path] = None,
+    ) -> bool:
+        if self._has_open_project():
+            if self._launch_new_window(path):
+                self.statusBar().showMessage(f"Opened {Path(path).name} in a new window", 4000)
+            return False
+
+        p = Path(path)
+
+        def _fallback_tap_draft() -> bool:
+            ok = self.tap_sync_view.load_draft_file(p)
+            if ok:
+                if main_audio_override and Path(main_audio_override).exists():
+                    if self.audio.load_main(main_audio_override):
+                        self._set_main_audio_missing_hint(False)
+                if vocal_stem_override and Path(vocal_stem_override).exists():
+                    self.audio.load_vocal_stem(vocal_stem_override)
+                self._tabs.setCurrentWidget(self.tap_sync_view)
+                self._refresh_actions()
+            return ok
+
+        try:
+            draft = TapSyncDraft.load_json(p)
+        except Exception:
+            return _fallback_tap_draft()
+
+        if not draft.synced_kbp_text:
+            return _fallback_tap_draft()
+
+        sib_kbp = p.with_suffix(".kbp")
+        linked_kbp = sib_kbp if sib_kbp.is_file() else None
+        try:
+            proj = draft.to_synced_kbp_project(source_path=linked_kbp)
+        except Exception:
+            proj = None
+        if proj is None:
+            return _fallback_tap_draft()
+
+        if self.tap_sync_view.is_syncing:
+            self.tap_sync_view.stop_syncing()
+
+        self._source_mjkp_path = p
+        self.project = proj
+        self.history.reset(proj, label=f"Open {p.name}")
+
+        self._bind_project_to_views(preserve_view=False)
+        self._rebuild_page_buttons()
+
+        audio_loaded = False
+        if main_audio_override and Path(main_audio_override).exists():
+            audio_loaded = self.audio.load_main(main_audio_override)
+        if not audio_loaded and draft.audio_path:
+            resolved_a = TapSyncDraft._resolve_audio_path(draft.audio_path, p.parent)
+            if resolved_a and Path(resolved_a).is_file():
+                audio_loaded = self.audio.load_main(resolved_a)
+        if not audio_loaded and proj.header.audio_path:
+            resolved_p_a = TapSyncDraft._resolve_audio_path(proj.header.audio_path, p.parent)
+            if resolved_p_a and Path(resolved_p_a).is_file():
+                audio_loaded = self.audio.load_main(resolved_p_a)
+        if audio_loaded and self.audio.main_path is not None and (
+            not proj.header.audio_path or not Path(proj.header.audio_path).exists()
+        ):
+            proj.header.set_audio_path(str(self.audio.main_path))
+        if not audio_loaded:
+            self.audio.clear_main()
+        self._set_main_audio_missing_hint(not audio_loaded, draft.audio_path or proj.header.audio_path)
+
+        vocal_loaded = False
+        loaded_vocal_path: Optional[str] = None
+        if vocal_stem_override and Path(vocal_stem_override).exists():
+            vocal_loaded = self.audio.load_vocal_stem(vocal_stem_override)
+            if vocal_loaded:
+                loaded_vocal_path = str(Path(vocal_stem_override))
+        if not vocal_loaded and draft.vocal_path:
+            resolved_v = TapSyncDraft._resolve_audio_path(draft.vocal_path, p.parent)
+            if resolved_v and Path(resolved_v).is_file():
+                vocal_loaded = self.audio.load_vocal_stem(resolved_v)
+                if vocal_loaded:
+                    loaded_vocal_path = resolved_v
+        if not vocal_loaded:
+            saved_vocal = self._get_saved_vocal_stem(linked_kbp, self.audio.main_path or proj.header.audio_path)
+            if saved_vocal:
+                vocal_loaded = self.audio.load_vocal_stem(saved_vocal)
+                if vocal_loaded:
+                    loaded_vocal_path = saved_vocal
+        if not vocal_loaded:
+            self.audio.clear_vocal()
+            if self._audio_src_combo.currentIndex() != 0:
+                self._audio_src_combo.blockSignals(True)
+                self._audio_src_combo.setCurrentIndex(0)
+                self._audio_src_combo.blockSignals(False)
+
+        self._sync_tap_view_from_project(locked=True, reason="Synced .mjkp opened")
+        if not self.tap_sync_view._is_autosave_file(p):
+            register_saved_project(linked_kbp or p)
+        if self._tabs.currentWidget() is self.tap_sync_view:
+            self._tabs.setCurrentWidget(self.wiping_view)
+        if proj.pages:
+            self._highlight_page_button(0)
+            self._scrub_to(0.0)
+        self._sync_minimap_from_active_tab()
+        self._refresh_actions()
+
+        msg = f"Opened {p.name} ({len(proj.pages)} pages)"
+        if vocal_loaded and loaded_vocal_path:
+            msg += f" — vocal stem: {Path(loaded_vocal_path).name}"
+        if not audio_loaded:
+            msg += " — main audio missing/unreadable (click 'Load Main Audio…')"
+        self.statusBar().showMessage(msg, 7000 if not audio_loaded else 4000)
+        return True
+
     def open_kbp(
         self,
         path: str | Path,
@@ -1165,7 +1365,11 @@ class MainWindow(QMainWindow):
 
         flushed_gaps = proj.flush_one_cs_gaps()
         cleaned_underscores = proj.normalized_underscore_count
+        saved_ext = self._get_saved_extended_palette(Path(path))
+        if saved_ext is not None:
+            proj.header.extended_palette = saved_ext
 
+        self._source_mjkp_path = None
         self.project = proj
         self.history.reset(proj, label=f"Open {Path(path).name}")
 
@@ -1210,6 +1414,19 @@ class MainWindow(QMainWindow):
                 vocal_loaded = self.audio.load_vocal_stem(saved_vocal)
                 if vocal_loaded:
                     loaded_vocal_path = saved_vocal
+        if not vocal_loaded:
+            sibling_mjkp = Path(path).with_suffix(".mjkp")
+            if sibling_mjkp.is_file():
+                try:
+                    sib = TapSyncDraft.load_json(sibling_mjkp)
+                    if sib.vocal_path:
+                        resolved_v = TapSyncDraft._resolve_audio_path(sib.vocal_path, Path(path).parent)
+                        if resolved_v and Path(resolved_v).is_file():
+                            vocal_loaded = self.audio.load_vocal_stem(resolved_v)
+                            if vocal_loaded:
+                                loaded_vocal_path = resolved_v
+                except Exception:
+                    pass
         if not vocal_loaded:
             self.audio.clear_vocal()
             if self._audio_src_combo.currentIndex() != 0:
@@ -1482,6 +1699,7 @@ class MainWindow(QMainWindow):
             and not label.startswith("Update Margins")
             and not label.startswith("Rename Style")
             and not label.startswith("Remove Style")
+            and not label.startswith("Update Style")
             and not label.startswith("Update Project Settings")
         ):
             self.project.optimize_windows(
@@ -1577,7 +1795,11 @@ class MainWindow(QMainWindow):
             proj_name = (
                 self.project.source_path.name
                 if self.project.source_path
-                else (self.project.header.title or "Untitled .kbp")
+                else (
+                    self._source_mjkp_path.name
+                    if self._source_mjkp_path
+                    else (self.project.header.title or "Untitled .kbp")
+                )
             )
             if tap_dirty and kbp_dirty:
                 detail = (
@@ -1684,9 +1906,20 @@ class MainWindow(QMainWindow):
                 return ok
             return False
         if self.project.source_path is None:
+            if self._source_mjkp_path is not None:
+                self.project.header.ensure_default_comments()
+                self._write_synced_mjkp(self._source_mjkp_path)
+                register_saved_project(self._source_mjkp_path)
+                self.history.mark_saved()
+                self._sync_tap_view_from_project(locked=True, reason="Sync saved")
+                self.finishing_view.set_project(self.project)
+                self._refresh_actions()
+                self.statusBar().showMessage(f"Saved {self._source_mjkp_path.name}", 3500)
+                return True
             return self.save_kbp_as()
         self.project.header.ensure_default_comments()
         self.project.save()
+        self._save_extended_palette_for_project(self.project.source_path, self.project.header.extended_palette)
         register_saved_project(self.project.source_path)
         if self.audio.vocal_path:
             self._save_vocal_stem_for_project(self.project.source_path, self.audio.vocal_path, audio_path=self.audio.main_path)
@@ -1707,6 +1940,8 @@ class MainWindow(QMainWindow):
         suggested_name = self._suggest_kbp_filename(self.project, self.audio.main_path)
         if self.project.source_path is not None:
             default_target = str(self.project.source_path.parent / suggested_name)
+        elif self._source_mjkp_path is not None:
+            default_target = str(self._source_mjkp_path.with_suffix(".kbp"))
         elif self.audio.main_path is not None:
             default_target = str(self.audio.main_path.parent / suggested_name)
         else:
@@ -1715,6 +1950,8 @@ class MainWindow(QMainWindow):
         if path:
             self.project.header.ensure_default_comments()
             self.project.save(path)
+            self._source_mjkp_path = None
+            self._save_extended_palette_for_project(Path(path), self.project.header.extended_palette)
             register_saved_project(path)
             if self.audio.vocal_path:
                 self._save_vocal_stem_for_project(Path(path), self.audio.vocal_path, audio_path=self.audio.main_path)
@@ -1768,6 +2005,8 @@ class MainWindow(QMainWindow):
         dirty = "*" if (self.history.is_dirty or self.tap_sync_view.is_dirty) else ""
         if self.project and self.project.source_path:
             title = f"{dirty}{self.project.source_path.name} — Matt Joy Karaoke Builder"
+        elif self.project and self._source_mjkp_path:
+            title = f"{dirty}{self._source_mjkp_path.name} — Matt Joy Karaoke Builder"
         elif self.project:
             proj_name = self.project.header.title or "Untitled.kbp"
             title = f"{dirty}{proj_name} — Matt Joy Karaoke Builder"

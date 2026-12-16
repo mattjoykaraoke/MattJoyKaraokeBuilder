@@ -1832,7 +1832,12 @@ class TapSyncView(QWidget):
         reason: str = "Synced .kbp imported",
     ) -> None:
         """Populate Tap Sync from an open synced KbpProject and freeze it by default."""
-        draft = TapSyncDraft.from_kbp_project(proj, audio_path=audio_path, vocal_path=vocal_path)
+        draft = TapSyncDraft.from_kbp_project(
+            proj,
+            audio_path=audio_path,
+            vocal_path=vocal_path,
+            include_synced_kbp=False,
+        )
         draft.latency_enabled = self._settings.value("tap_latency_enabled", True, type=bool)
         draft.latency_cs = self._settings.value("tap_latency_cs", 4, type=int)
         draft.pre_roll_cs = self._settings.value("tap_pre_roll_cs", 150, type=int)
