@@ -407,6 +407,7 @@ class FinishingView(QWidget):
     """
 
     status_message = Signal(str, int)
+    outline_wipe_toggled = Signal(bool)
     _CL_SETTINGS_KEY = "chromalyric_exe"
     _FFMPEG_SETTINGS_KEY = "ffmpeg_exe"
 
@@ -594,6 +595,15 @@ class FinishingView(QWidget):
         opts_grid.addWidget(self._fade_out_spin, 1, 3)
 
         al.addLayout(opts_grid)
+
+        self._outline_wipe_cb = QCheckBox("Include Outline Wipe in .ass / Video", ass_box)
+        self._outline_wipe_cb.setChecked(False)
+        self._outline_wipe_cb.setEnabled(False)
+        self._outline_wipe_cb.setToolTip(
+            "Bake a smooth left-to-right outline wipe into the exported .ass (synced with the 16:9 Preview Outline toggle)"
+        )
+        self._outline_wipe_cb.toggled.connect(self.outline_wipe_toggled.emit)
+        al.addWidget(self._outline_wipe_cb)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -1196,6 +1206,11 @@ class FinishingView(QWidget):
         if path:
             self._extract_edit.setText(path)
 
+    def set_outline_wipe_checked(self, enabled: bool) -> None:
+        self._outline_wipe_cb.blockSignals(True)
+        self._outline_wipe_cb.setChecked(bool(enabled))
+        self._outline_wipe_cb.blockSignals(False)
+
     def current_options(self) -> AssExportOptions:
         res_data = self._res_combo.currentData()
         target_x, target_y = res_data if isinstance(res_data, tuple) else (1920, 1080)
@@ -1206,6 +1221,7 @@ class FinishingView(QWidget):
             fade_in=int(self._fade_in_spin.value()),
             fade_out=int(self._fade_out_spin.value()),
             overflow=overflow_key,
+            outline_wipe=bool(self._outline_wipe_cb.isChecked()),
         )
 
     def current_chromalyric_options(self) -> ChromaLyricCliOptions:
@@ -1333,11 +1349,16 @@ class FinishingView(QWidget):
         if project is None:
             self._project_lbl.setText("No project loaded.")
             self._source_lbl.hide()
+            self._outline_wipe_cb.setEnabled(False)
+            self.set_outline_wipe_checked(False)
             self._convert_btn.setEnabled(False)
             self._convert_btn.setToolTip("Load or sync a KBP project first")
             self._update_chromalyric_buttons()
             self._update_video_buttons()
             return
+
+        self._outline_wipe_cb.setEnabled(True)
+        self.set_outline_wipe_checked(bool(project.header.outline_wipe_enabled))
 
         name = (
             f"{project.header.artist} - {project.header.title}"

@@ -274,6 +274,7 @@ class TapSyncDraft:
     draft_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     updated_at: str = ""
     extended_palette: Optional[Dict[str, Any]] = None
+    outline_wipe_enabled: bool = False
     synced_kbp_text: Optional[str] = None
 
     @property
@@ -454,6 +455,7 @@ class TapSyncDraft:
                 if proj.header.extended_palette.enabled
                 else None
             ),
+            outline_wipe_enabled=bool(proj.header.outline_wipe_enabled),
             synced_kbp_text=synced_text,
         )
 
@@ -476,6 +478,7 @@ class TapSyncDraft:
             pal = KbpExtendedPalette.from_dict(self.extended_palette)
             if pal.enabled:
                 proj.header.extended_palette = pal
+        proj.header.outline_wipe_enabled = bool(self.outline_wipe_enabled)
         return proj
 
     @classmethod
@@ -514,6 +517,7 @@ class TapSyncDraft:
                     pal = KbpExtendedPalette.from_dict(sib.extended_palette)
                     if pal.enabled:
                         proj.header.extended_palette = pal
+                proj.header.outline_wipe_enabled = bool(sib.outline_wipe_enabled)
                 if sib.vocal_path:
                     vocal_path = cls._resolve_audio_path(sib.vocal_path, p.parent)
             except Exception:
@@ -556,6 +560,7 @@ class TapSyncDraft:
             "duet_mode": self.duet_mode,
             "duet_pass": self.duet_pass,
             "extended_palette": self.extended_palette,
+            "outline_wipe_enabled": bool(self.outline_wipe_enabled),
             "pages": [p.to_dict() for p in self.pages],
         }
         if self.synced_kbp_text is not None:
@@ -584,6 +589,7 @@ class TapSyncDraft:
             draft_id=str(data.get("draft_id") or uuid.uuid4().hex[:10]),
             updated_at=str(data.get("updated_at", "")),
             extended_palette=dict(raw_ext) if isinstance(raw_ext, dict) else None,
+            outline_wipe_enabled=bool(data.get("outline_wipe_enabled", False)),
             synced_kbp_text=str(raw_synced) if isinstance(raw_synced, str) and raw_synced.strip() else None,
         )
 
@@ -765,6 +771,7 @@ class TapSyncDraft:
                 apply_theme_to_header(header, default_theme)
         if isinstance(self.extended_palette, dict):
             header.extended_palette = KbpExtendedPalette.from_dict(self.extended_palette)
+        header.outline_wipe_enabled = bool(self.outline_wipe_enabled)
         return header
 
     def replace_page_from_text(self, page_idx: int, text: str) -> Tuple[int, int]:

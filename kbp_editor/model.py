@@ -344,6 +344,7 @@ class KbpHeader:
     status: str = "1"
     comments: List[str] = field(default_factory=list)
     extended_palette: KbpExtendedPalette = field(default_factory=KbpExtendedPalette)
+    outline_wipe_enabled: bool = False
 
     def color(self, idx: int, fallback: Tuple[int, int, int] = (255, 255, 255)) -> Tuple[int, int, int]:
         if 0 <= idx < len(self.palette):

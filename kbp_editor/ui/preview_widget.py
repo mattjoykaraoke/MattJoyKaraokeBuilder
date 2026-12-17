@@ -174,6 +174,7 @@ class PreviewCanvas(QWidget):
                 ),
             )
 
+        outline_wipe_on = bool(getattr(header, "outline_wipe_enabled", False))
         syl_texts = tuple(s.text for s in line.syllables)
         key = (
             syl_texts,
@@ -192,6 +193,7 @@ class PreviewCanvas(QWidget):
             outline_rgb,
             wipe_rgb,
             wipe_outline_rgb,
+            outline_wipe_on,
             int(w),
             int(h),
             round(dpr, 2),
@@ -265,7 +267,10 @@ class PreviewCanvas(QWidget):
             return pm
 
         unwiped_pm = _render_pass(_qcolor(text_rgb), _qcolor(outline_rgb))
-        wiped_pm = _render_pass(_qcolor(wipe_rgb), _qcolor(wipe_outline_rgb))
+        wiped_pm = _render_pass(
+            _qcolor(wipe_rgb),
+            _qcolor(wipe_outline_rgb if outline_wipe_on else outline_rgb),
+        )
 
         x_start_w = offset_x + x_start * scale
         syl_widths_w: List[float] = []
@@ -447,6 +452,7 @@ class FloatingPreviewWindow(QWidget):
 
     kbp_dropped = Signal(str)
     visibility_changed = Signal(bool)
+    outline_wipe_toggled = Signal(bool)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         # Frameless Tool window owned by MainWindow: stays above the main editor
@@ -491,6 +497,16 @@ class FloatingPreviewWindow(QWidget):
         self._bg_btn.toggled.connect(self.canvas.set_use_palette_bg)
         self._bg_btn.hide()
 
+        self._outline_wipe_btn = QPushButton("Outline", self)
+        self._outline_wipe_btn.setCheckable(True)
+        self._outline_wipe_btn.setChecked(False)
+        self._outline_wipe_btn.setStyleSheet(btn_style)
+        self._outline_wipe_btn.setToolTip(
+            "Toggle Outline Wipe (controls both 16:9 preview and exported .ass / video)"
+        )
+        self._outline_wipe_btn.toggled.connect(self.outline_wipe_toggled.emit)
+        self._outline_wipe_btn.hide()
+
         self._close_btn = QPushButton("×", self)
         self._close_btn.setStyleSheet(btn_style)
         self._close_btn.setToolTip("Hide 16:9 Preview (View → 16:9 Live Preview or F9 to show)")
@@ -502,6 +518,11 @@ class FloatingPreviewWindow(QWidget):
         self._start_geo: QRect = QRect()
         self._pressed_on_hud: bool = False
 
+    def set_outline_wipe_checked(self, enabled: bool) -> None:
+        self._outline_wipe_btn.blockSignals(True)
+        self._outline_wipe_btn.setChecked(bool(enabled))
+        self._outline_wipe_btn.blockSignals(False)
+
     def _on_guides_toggled(self, checked: bool) -> None:
         self.canvas.set_show_border_guides(checked)
         self._settings.setValue("preview_show_border_guides", bool(checked))
@@ -511,8 +532,9 @@ class FloatingPreviewWindow(QWidget):
         self.canvas.setGeometry(self.rect())
         w = self.width()
         self._close_btn.setGeometry(w - 28, 6, 22, 22)
-        self._bg_btn.setGeometry(w - 64, 6, 32, 22)
-        self._guides_btn.setGeometry(w - 110, 6, 42, 22)
+        self._outline_wipe_btn.setGeometry(w - 84, 6, 52, 22)
+        self._bg_btn.setGeometry(w - 120, 6, 32, 22)
+        self._guides_btn.setGeometry(w - 166, 6, 42, 22)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -530,6 +552,7 @@ class FloatingPreviewWindow(QWidget):
     def enterEvent(self, event) -> None:
         self._guides_btn.show()
         self._bg_btn.show()
+        self._outline_wipe_btn.show()
         self._close_btn.show()
         super().enterEvent(event)
 
@@ -537,6 +560,7 @@ class FloatingPreviewWindow(QWidget):
         if self._drag_mode is None:
             self._guides_btn.hide()
             self._bg_btn.hide()
+            self._outline_wipe_btn.hide()
             self._close_btn.hide()
         super().leaveEvent(event)
 
@@ -643,6 +667,7 @@ class FloatingPreviewWindow(QWidget):
         if not self.rect().contains(event.position().toPoint()):
             self._guides_btn.hide()
             self._bg_btn.hide()
+            self._outline_wipe_btn.hide()
             self._close_btn.hide()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:

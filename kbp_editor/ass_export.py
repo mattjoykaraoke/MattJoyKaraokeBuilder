@@ -5,8 +5,9 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
+from .ass_outline_wipe import bake_outline_wipe_into_ass_doc, parse_ass_color_rgba
 from .model import (
     KbpExtendedPalette,
     KbpProject,
@@ -45,6 +46,7 @@ class AssExportOptions:
     fade_in: int = 0
     fade_out: int = 0
     overflow: str = OVERFLOW_NO_WRAP
+    outline_wipe: Optional[bool] = None
 
 
 def _import_kbputils():
@@ -176,12 +178,26 @@ def _load_sibling_mjkp_extended_palette(kbp_path: Path) -> Optional[KbpExtendedP
     return None
 
 
+def _load_sibling_mjkp_outline_wipe(kbp_path: Path) -> bool:
+    sibling = kbp_path.with_suffix(".mjkp")
+    if not sibling.is_file():
+        return False
+    try:
+        raw = json.loads(sibling.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return bool(raw.get("outline_wipe_enabled", False))
+    except Exception:
+        return False
+    return False
+
+
 def _write_ass_document(
     kbp_file,
     output_path: str | Path,
     options: AssExportOptions,
     *,
     extended_palette: Optional[KbpExtendedPalette] = None,
+    outline_wipe: bool = False,
 ) -> Path:
     kbputils = _import_kbputils()
     for page in getattr(kbp_file, "pages", ()):
@@ -203,6 +219,14 @@ def _write_ass_document(
     if extended_palette is not None and extended_palette.enabled:
         _apply_extended_palette_to_ass_doc(doc, extended_palette)
 
+    style_wipe_outline_rgbas: Dict[str, Tuple[int, int, int, int]] = {}
+    for st in getattr(doc, "styles", ()):
+        name = str(getattr(st, "name", ""))
+        if name.endswith("_fixed"):
+            continue
+        style_wipe_outline_rgbas[name] = parse_ass_color_rgba(getattr(st, "back_color", None), (0, 0, 0, 0))
+    bake_outline_wipe_into_ass_doc(doc, style_wipe_outline_rgbas, enabled=bool(outline_wipe))
+
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf_8_sig") as fh:
@@ -218,11 +242,17 @@ def convert_project_to_ass(
     """Convert an in-memory `KbpProject` directly to an `.ass` subtitle file."""
     opts = options if options is not None else AssExportOptions()
     kbp_file = project_to_kbpfile(project)
+    eff_outline_wipe = (
+        bool(project.header.outline_wipe_enabled)
+        if opts.outline_wipe is None
+        else bool(opts.outline_wipe)
+    )
     return _write_ass_document(
         kbp_file,
         output_path,
         opts,
         extended_palette=project.header.extended_palette,
+        outline_wipe=eff_outline_wipe,
     )
 
 
@@ -238,4 +268,15 @@ def convert_kbp_file_to_ass(
     path = Path(kbp_path)
     kbp_file = load_kbp_for_ass(path)
     ext = extended_palette if extended_palette is not None else _load_sibling_mjkp_extended_palette(path)
-    return _write_ass_document(kbp_file, output_path, opts, extended_palette=ext)
+    eff_outline_wipe = (
+        _load_sibling_mjkp_outline_wipe(path)
+        if opts.outline_wipe is None
+        else bool(opts.outline_wipe)
+    )
+    return _write_ass_document(
+        kbp_file,
+        output_path,
+        opts,
+        extended_palette=ext,
+        outline_wipe=eff_outline_wipe,
+    )

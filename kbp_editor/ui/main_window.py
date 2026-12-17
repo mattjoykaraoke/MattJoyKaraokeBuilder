@@ -296,6 +296,7 @@ class MainWindow(QMainWindow):
                 self.preview_win.hide()
             if self.project is not None and self.tap_sync_view.is_locked:
                 self._sync_tap_view_from_project(locked=True)
+            self.preview_win.set_outline_wipe_checked(bool(self.tap_sync_view.draft.outline_wipe_enabled))
             self.tap_sync_view.set_playhead_cs(cs)
             self.minimap.set_viewport(*self.tap_sync_view.viewport_window_cs())
             self.tap_sync_view.setFocus()
@@ -578,6 +579,7 @@ class MainWindow(QMainWindow):
         m_help.addAction(act_about)
 
         self.preview_win.visibility_changed.connect(self._on_preview_visibility_changed)
+        self.preview_win.outline_wipe_toggled.connect(self._on_outline_wipe_toggled)
 
         self._act_play = QAction("Play / Pause", self)
         self._act_play.setShortcut(QKeySequence(Qt.Key.Key_Space))
@@ -615,6 +617,7 @@ class MainWindow(QMainWindow):
         self.display_view.project_mutated.connect(self._on_project_mutated)
         self.wiping_view.project_mutated.connect(self._on_project_mutated)
         self.finishing_view.status_message.connect(self.statusBar().showMessage)
+        self.finishing_view.outline_wipe_toggled.connect(self._on_outline_wipe_toggled)
         self.finishing_view.set_save_callback(self.save_kbp)
 
         self.display_view.auto_reset_display_changed.connect(self._on_auto_reset_display_changed)
@@ -1116,6 +1119,47 @@ class MainWindow(QMainWindow):
                 pass
         draft.save_json(target_mjkp)
 
+    def _load_outline_wipe_map(self) -> Dict[str, Any]:
+        raw = self._settings.value("outline_wipe_projects_json", "{}", type=str)
+        try:
+            data = json.loads(raw) if raw else {}
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {}
+
+    def _get_saved_outline_wipe(self, kbp_path: Path) -> bool:
+        sibling_mjkp = kbp_path.with_suffix(".mjkp")
+        if sibling_mjkp.is_file():
+            try:
+                raw = json.loads(sibling_mjkp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and "outline_wipe_enabled" in raw:
+                    return bool(raw.get("outline_wipe_enabled", False))
+            except Exception:
+                pass
+        mapping = self._load_outline_wipe_map()
+        hit = mapping.get(self._vocal_stem_key(kbp_path))
+        if isinstance(hit, bool):
+            return hit
+        return False
+
+    def _save_outline_wipe_for_project(
+        self,
+        kbp_path: Optional[Path],
+        enabled: bool,
+    ) -> None:
+        if kbp_path is None:
+            return
+        mapping = self._load_outline_wipe_map()
+        key = self._vocal_stem_key(kbp_path)
+        if enabled:
+            mapping[key] = True
+        else:
+            mapping.pop(key, None)
+        self._settings.setValue("outline_wipe_projects_json", json.dumps(mapping))
+        self._settings.sync()
+
     def _save_extended_palette_for_project(
         self,
         kbp_path: Optional[Path],
@@ -1132,8 +1176,11 @@ class MainWindow(QMainWindow):
         self._settings.setValue("extended_palettes_json", json.dumps(mapping))
         self._settings.sync()
 
+        outline_wipe_on = bool(self.project.header.outline_wipe_enabled) if self.project is not None else False
+        self._save_outline_wipe_for_project(kbp_path, outline_wipe_on)
+
         sibling_mjkp = kbp_path.with_suffix(".mjkp")
-        if self.project is not None and (ext.enabled or sibling_mjkp.is_file()):
+        if self.project is not None and (ext.enabled or outline_wipe_on or sibling_mjkp.is_file()):
             try:
                 self._write_synced_mjkp(sibling_mjkp)
             except Exception:
@@ -1368,6 +1415,7 @@ class MainWindow(QMainWindow):
         saved_ext = self._get_saved_extended_palette(Path(path))
         if saved_ext is not None:
             proj.header.extended_palette = saved_ext
+        proj.header.outline_wipe_enabled = self._get_saved_outline_wipe(Path(path))
 
         self._source_mjkp_path = None
         self.project = proj
@@ -1684,8 +1732,24 @@ class MainWindow(QMainWindow):
         self.wiping_view.set_project(self.project, preserve_view=preserve_view)
         self.finishing_view.set_project(self.project)
         self.preview_win.canvas.set_project(self.project)
+        self.preview_win.set_outline_wipe_checked(
+            bool(self.project.header.outline_wipe_enabled) if self.project is not None else False
+        )
         self.minimap.set_project(self.project)
         self._update_time_label()
+
+    def _on_outline_wipe_toggled(self, enabled: bool) -> None:
+        state = bool(enabled)
+        self.tap_sync_view.draft.outline_wipe_enabled = state
+        if self.project is not None:
+            self.project.header.outline_wipe_enabled = state
+        self.preview_win.set_outline_wipe_checked(state)
+        self.finishing_view.set_outline_wipe_checked(state)
+        self.preview_win.canvas.invalidate_cache()
+        if self._tabs.currentWidget() is self.tap_sync_view:
+            self._update_tap_sync_preview()
+        elif self.project is not None:
+            self._on_project_mutated("Toggle Outline Wipe")
 
     def _on_project_mutated(self, label: str) -> None:
         if self.project is None:
@@ -1701,6 +1765,7 @@ class MainWindow(QMainWindow):
             and not label.startswith("Remove Style")
             and not label.startswith("Update Style")
             and not label.startswith("Update Project Settings")
+            and not label.startswith("Toggle Outline Wipe")
         ):
             self.project.optimize_windows(
                 optimized_lead_in_cs=self.display_view.optimized_lead_in_cs,
@@ -1708,7 +1773,7 @@ class MainWindow(QMainWindow):
             )
         self.history.push(label, self.project)
         self.wiping_view.canvas.invalidate_layout_cache()
-        if any(k in label for k in ("Duet", "Style", "Fixed", "Margins", "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ")):
+        if any(k in label for k in ("Duet", "Style", "Fixed", "Margins", "Outline Wipe", "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ")):
             self.preview_win.canvas.invalidate_cache()
             self.wiping_view.set_project(self.project, preserve_view=True)
             self._rebuild_page_buttons()
