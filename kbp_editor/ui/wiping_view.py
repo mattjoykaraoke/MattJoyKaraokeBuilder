@@ -4,7 +4,7 @@ from copy import deepcopy
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QEvent, QObject, QRect, QSettings, Qt, QLineF, QPoint, QRectF, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QSettings, QTimer, Qt, QLineF, QPoint, QRectF, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -62,6 +62,12 @@ HANDLE_PX = 7
 WORD_DOUBLE_CLICK_MS = 250
 STICKY_HOLD_THRESHOLD_MS = 250
 SNAP_PLAYHEAD_PX = 10.0
+EDGE_SCROLL_MARGIN_PX = 48.0
+EDGE_SCROLL_INTERVAL_MS = 16
+EDGE_SCROLL_MIN_PX_PER_SEC = 140.0
+EDGE_SCROLL_EDGE_PX_PER_SEC = 420.0
+EDGE_SCROLL_MAX_PX_PER_SEC = 1400.0
+EDGE_SCROLL_OUTSIDE_RAMP_PX = 120.0
 DEFAULT_WIPING_PX_PER_CS = 2.4
 MAX_WIPING_PX_PER_CS = 24.0
 
@@ -527,6 +533,11 @@ class _WipingTimelineCanvas(QWidget):
         self._last_left_press_time: float = 0.0
         self._last_left_press_coord: Optional[Tuple[int, int, int]] = None
         self._last_left_dragged: bool = False
+        self._drag_last_pos: Optional[QPointF] = None
+        self._edge_scroll_last_ts: float = 0.0
+        self._edge_scroll_timer = QTimer(self)
+        self._edge_scroll_timer.setInterval(EDGE_SCROLL_INTERVAL_MS)
+        self._edge_scroll_timer.timeout.connect(self._on_edge_scroll_tick)
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1231,6 +1242,8 @@ class _WipingTimelineCanvas(QWidget):
             self.line_clicked.emit(p_idx, 0)
             self._begin_group_drag(self.x_to_cs(pos.x()), f"Slide Page {p_idx + 1}")
             self._drag_collapse_target = None
+            self._drag_last_pos = QPointF(pos)
+            self._update_edge_scroll_timer()
             return
 
         # Clicking/dragging a Line header selects & slides the entire line (supports Ctrl/Shift!)
@@ -1258,6 +1271,8 @@ class _WipingTimelineCanvas(QWidget):
             self.line_clicked.emit(p_idx, l_idx)
             self._begin_group_drag(self.x_to_cs(pos.x()), f"Slide Line (P{p_idx + 1} L{l_idx + 1})")
             self._drag_collapse_target = None
+            self._drag_last_pos = QPointF(pos)
+            self._update_edge_scroll_timer()
             self.update()
             return
 
@@ -1265,6 +1280,8 @@ class _WipingTimelineCanvas(QWidget):
 
         if mode == "scrub" or not line or s_idx < 0:
             self._drag_mode = "scrub"
+            self._drag_last_pos = QPointF(pos)
+            self._update_edge_scroll_timer()
             cs = self.x_to_cs_float(pos.x())
             self.playhead_cs = cs
             self.playhead_scrubbed.emit(cs)
@@ -1314,6 +1331,8 @@ class _WipingTimelineCanvas(QWidget):
                 # Keep multi-selection active so user can drag the entire highlighted group
                 self._drag_collapse_target = coord
                 self._begin_group_drag(self.x_to_cs(pos.x()), f"Move {len(self.selected_syls)} Syllables")
+                self._drag_last_pos = QPointF(pos)
+                self._update_edge_scroll_timer()
                 if line_changed:
                     self.line_clicked.emit(p_idx, l_idx)
                 self.syllable_selected.emit(s_idx)
@@ -1348,6 +1367,8 @@ class _WipingTimelineCanvas(QWidget):
             if s_idx + 1 < len(line.syllables):
                 self._drag_orig_next_start = line.syllables[s_idx + 1].start
         self._sync_drag_sticky_neighbors()
+        self._drag_last_pos = QPointF(pos)
+        self._update_edge_scroll_timer()
         self.timing_drag_activity.emit()
         self.update()
 
@@ -1373,6 +1394,11 @@ class _WipingTimelineCanvas(QWidget):
             self.set_scroll_x_cs(self._pan_start_scroll - dx / max(1e-6, self.px_per_cs))
             return
 
+        self._drag_last_pos = QPointF(pos)
+        self._apply_drag_at(pos)
+        self._update_edge_scroll_timer()
+
+    def _apply_drag_at(self, pos: QPointF) -> None:
         if self._drag_mode == "scrub":
             cs = self.x_to_cs_float(pos.x())
             self.playhead_cs = cs
@@ -1629,6 +1655,8 @@ class _WipingTimelineCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._stop_edge_scroll()
+        self._drag_last_pos = None
         was_snapped = self._snapped_to_playhead or (self._snapped_border_cs is not None)
         self._snapped_to_playhead = False
         self._snapped_border_cs = None
@@ -1769,6 +1797,79 @@ class _WipingTimelineCanvas(QWidget):
             step = -delta / max(0.1, self.px_per_cs) * 0.5
             self.set_scroll_x_cs(self.scroll_x_cs + step)
 
+    def _max_auto_scroll_cs(self) -> float:
+        proj_end = float(self.project.total_duration_cs) if self.project else 0.0
+        aud_end = float(self.audio.duration_cs) if self.audio and self.audio.duration_cs else 0.0
+        song_end = max(1000.0, proj_end + 500.0, aud_end + 300.0)
+        return max(0.0, song_end - self.view_span_cs() * 0.25)
+
+    def _edge_scroll_velocity_px_per_sec(self, x: float) -> float:
+        w = float(self.width())
+        if w <= 0.0:
+            return 0.0
+        margin = min(EDGE_SCROLL_MARGIN_PX, w * 0.25)
+        if margin <= 0.0:
+            return 0.0
+
+        def _speed(penetration: float) -> float:
+            if penetration <= margin:
+                t = penetration / margin
+                return EDGE_SCROLL_MIN_PX_PER_SEC + (EDGE_SCROLL_EDGE_PX_PER_SEC - EDGE_SCROLL_MIN_PX_PER_SEC) * (t * t)
+            extra = min(1.0, (penetration - margin) / EDGE_SCROLL_OUTSIDE_RAMP_PX)
+            return EDGE_SCROLL_EDGE_PX_PER_SEC + (EDGE_SCROLL_MAX_PX_PER_SEC - EDGE_SCROLL_EDGE_PX_PER_SEC) * extra
+
+        if x < margin:
+            return -_speed(margin - x)
+        if x > w - margin:
+            return _speed(x - (w - margin))
+        return 0.0
+
+    def _stop_edge_scroll(self) -> None:
+        if self._edge_scroll_timer.isActive():
+            self._edge_scroll_timer.stop()
+
+    def _update_edge_scroll_timer(self) -> None:
+        if self._drag_mode not in ("scrub", "group_move", "left", "right", "move") or self._drag_last_pos is None:
+            self._stop_edge_scroll()
+            return
+        vel = self._edge_scroll_velocity_px_per_sec(self._drag_last_pos.x())
+        can_scroll = (vel < 0.0 and self.scroll_x_cs > 0.0) or (
+            vel > 0.0 and self.scroll_x_cs < self._max_auto_scroll_cs()
+        )
+        if vel != 0.0 and can_scroll:
+            if not self._edge_scroll_timer.isActive():
+                self._edge_scroll_last_ts = time.monotonic()
+                self._edge_scroll_timer.start()
+        else:
+            self._stop_edge_scroll()
+
+    def _on_edge_scroll_tick(self, dt_override: Optional[float] = None) -> None:
+        if self._drag_mode not in ("scrub", "group_move", "left", "right", "move") or self._drag_last_pos is None:
+            self._stop_edge_scroll()
+            return
+        now = time.monotonic()
+        dt = float(dt_override) if dt_override is not None else min(0.05, max(0.001, now - self._edge_scroll_last_ts))
+        self._edge_scroll_last_ts = now
+        vel = self._edge_scroll_velocity_px_per_sec(self._drag_last_pos.x())
+        if vel == 0.0:
+            self._stop_edge_scroll()
+            return
+        delta_cs = (vel * dt) / max(1e-6, self.px_per_cs)
+        if delta_cs < 0.0:
+            new_scroll = max(0.0, self.scroll_x_cs + delta_cs)
+        else:
+            limit = max(self._max_auto_scroll_cs(), self.scroll_x_cs)
+            new_scroll = min(limit, self.scroll_x_cs + delta_cs)
+        if abs(new_scroll - self.scroll_x_cs) < 1e-6:
+            self._stop_edge_scroll()
+            return
+        self.set_scroll_x_cs(new_scroll)
+        self._apply_drag_at(self._drag_last_pos)
+
+    def hideEvent(self, event) -> None:
+        self._stop_edge_scroll()
+        super().hideEvent(event)
+
 
 class _PageHeaderWidget(QWidget):
     """Tree header row for a page with overflowing lines and a clickable 'over border' pill."""
@@ -1781,12 +1882,14 @@ class _PageHeaderWidget(QWidget):
         on_select,
         on_context_menu,
         on_ignore_click,
+        on_double_click=None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._page_idx = page_idx
         self._on_select = on_select
         self._on_context_menu = on_context_menu
+        self._on_double_click = on_double_click
         self.setStyleSheet("background: transparent;")
 
         layout = QHBoxLayout(self)
@@ -1822,6 +1925,13 @@ class _PageHeaderWidget(QWidget):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._on_double_click is not None:
+            self._on_double_click(self._page_idx)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 class LyricsWipingView(QWidget):
@@ -2147,7 +2257,8 @@ class LyricsWipingView(QWidget):
         self._refresh_style_combo_items()
 
         if project:
-            max_cs = max(1000, project.total_duration_cs + 500)
+            aud_cs = int(self.audio.duration_cs) + 300 if self.audio and self.audio.duration_cs else 0
+            max_cs = max(1000, project.total_duration_cs + 500, aud_cs)
             self._hscroll.blockSignals(True)
             self._hscroll.setRange(0, max_cs)
             self._hscroll.setPageStep(int(self.canvas.view_span_cs()))
@@ -2384,6 +2495,7 @@ class LyricsWipingView(QWidget):
                 on_select=self._on_page_header_clicked,
                 on_context_menu=self._on_page_header_context_menu,
                 on_ignore_click=self._on_page_overflow_tag_clicked,
+                on_double_click=self._snap_playhead_to_page,
                 parent=self._line_tree,
             )
             self._line_tree.setItemWidget(page_item, 0, hdr_w)
@@ -2401,7 +2513,7 @@ class LyricsWipingView(QWidget):
     def _on_page_header_clicked(self, p_idx: int) -> None:
         if not self.project or not (0 <= p_idx < len(self.project.pages)):
             return
-        self.canvas.select_whole_page(p_idx, center=True)
+        self.canvas.select_whole_page(p_idx, center=False)
         self._sync_tree_from_canvas(scroll_to_current=False)
         self._sync_style_combo()
         self.selection_changed.emit(p_idx, 0)
@@ -2411,7 +2523,7 @@ class LyricsWipingView(QWidget):
             return
         self.set_selection(p_idx, 0, center=False)
         menu = QMenu(self)
-        self._populate_page_menu(menu, p_idx, center_on_select=True)
+        self._populate_page_menu(menu, p_idx, center_on_select=False)
         menu.exec(global_pos)
 
     def _on_page_overflow_tag_clicked(self, p_idx: int, btn: QPushButton) -> None:
@@ -2688,6 +2800,8 @@ class LyricsWipingView(QWidget):
 
     def _on_canvas_viewport(self, start_cs: float, span_cs: float) -> None:
         self._hscroll.blockSignals(True)
+        if int(start_cs) > self._hscroll.maximum():
+            self._hscroll.setMaximum(int(start_cs))
         self._hscroll.setPageStep(max(50, int(span_cs)))
         self._hscroll.setValue(int(start_cs))
         self._hscroll.blockSignals(False)
@@ -2703,7 +2817,7 @@ class LyricsWipingView(QWidget):
             return
         if len(selected_coords) == 1:
             p_idx, l_idx = selected_coords[0]
-            self.canvas.set_line(p_idx, l_idx, center=True)
+            self.canvas.set_line(p_idx, l_idx, center=False)
             self._sync_style_combo()
             self._refresh_word_adjust_bar()
             self.selection_changed.emit(p_idx, l_idx)
@@ -2724,16 +2838,45 @@ class LyricsWipingView(QWidget):
             return
         p_idx, l_idx = data
         if l_idx < 0:
-            # Clicking a Page header selects the entire page for sliding!
-            self.canvas.select_whole_page(p_idx, center=True)
+            # Clicking a Page header selects the entire page without moving the viewport
+            self.canvas.select_whole_page(p_idx, center=False)
             self._sync_tree_from_canvas(scroll_to_current=False)
             self._sync_style_combo()
             self.selection_changed.emit(p_idx, 0)
 
+    def _ensure_cs_visible(self, cs: float, lead_fraction: float = 0.25) -> None:
+        span = self.canvas.view_span_cs()
+        vis_lo = self.canvas.scroll_x_cs + span * 0.05
+        vis_hi = self.canvas.scroll_x_cs + span * 0.90
+        if cs < vis_lo or cs > vis_hi:
+            self.canvas.set_scroll_x_cs(cs - span * lead_fraction)
+
+    def _snap_playhead_to_cs(self, cs: float) -> None:
+        target_cs = max(0.0, float(cs))
+        self.canvas.playhead_cs = target_cs
+        self._ensure_cs_visible(target_cs)
+        self.playhead_scrubbed.emit(target_cs)
+        self.canvas.update()
+
+    def _snap_playhead_to_page(self, p_idx: int) -> None:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return
+        timed = [ln for ln in self.project.pages[p_idx].lines if not ln.is_spacer and ln.syllables]
+        if not timed:
+            return
+        self._snap_playhead_to_cs(float(min(ln.first_syl_start for ln in timed)))
+
     def _on_tree_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
-        if data and data[1] >= 0:
-            self._play_current_line()
+        if not data:
+            return
+        p_idx, l_idx = data
+        if l_idx < 0:
+            self._snap_playhead_to_page(p_idx)
+            return
+        line = self.canvas.get_line(p_idx, l_idx)
+        if line is not None and not line.is_spacer and line.syllables:
+            self._snap_playhead_to_cs(float(line.first_syl_start))
 
     def _add_style_submenu(self, menu: QMenu, cur_ln: Optional[Line]) -> None:
         lines = [
@@ -2769,7 +2912,29 @@ class LyricsWipingView(QWidget):
         menu.addAction(act_fixed)
 
     def _populate_multi_line_menu(self, menu: QMenu, coords: List[Tuple[int, int]]) -> None:
-        first_ln = self.canvas.get_line(*coords[0]) if coords else None
+        sorted_coords = sorted(coords)
+        timed_coords = [
+            (p_i, l_i)
+            for p_i, l_i in sorted_coords
+            if (ln := self.canvas.get_line(p_i, l_i)) is not None and not ln.is_spacer and ln.syllables
+        ]
+        n = len(timed_coords)
+        act_move_ph = QAction(f"Move {n} Lines to Playhead" if n > 0 else "Move Lines to Playhead", self)
+        act_move_ph.setEnabled(n > 0)
+        act_move_ph.triggered.connect(lambda _chk=False, cs=list(sorted_coords): self._move_lines_to_playhead(cs))
+        menu.addAction(act_move_ph)
+
+        has_prev = n > 0 and self._previous_timed_line(*timed_coords[0]) is not None
+        act_snap_prev = QAction(
+            f"Snap {n} Lines After Previous Line" if n > 0 else "Snap Lines After Previous Line",
+            self,
+        )
+        act_snap_prev.setEnabled(has_prev)
+        act_snap_prev.triggered.connect(lambda _chk=False, cs=list(sorted_coords): self._snap_lines_after_previous(cs))
+        menu.addAction(act_snap_prev)
+
+        menu.addSeparator()
+        first_ln = self.canvas.get_line(*sorted_coords[0]) if sorted_coords else None
         self._add_style_submenu(menu, first_ln)
 
     def _next_page_duplicate_style(self, p_idx: int) -> str:
@@ -2790,6 +2955,21 @@ class LyricsWipingView(QWidget):
         act_sel = QAction("Select Whole Line", self)
         act_sel.triggered.connect(lambda: self.canvas.select_whole_line(p_idx, l_idx, center=False))
         menu.addAction(act_sel)
+
+        cur_ln = self.canvas.get_line(p_idx, l_idx)
+        is_timed = cur_ln is not None and not cur_ln.is_spacer and bool(cur_ln.syllables)
+        has_prev = is_timed and self._previous_timed_line(p_idx, l_idx) is not None
+
+        menu.addSeparator()
+        act_move_ph = QAction("Move Line to Playhead", self)
+        act_move_ph.setEnabled(is_timed)
+        act_move_ph.triggered.connect(lambda _chk=False, p=p_idx, l=l_idx: self._move_line_to_playhead(p, l))
+        menu.addAction(act_move_ph)
+
+        act_snap_prev = QAction("Snap Line After Previous Line", self)
+        act_snap_prev.setEnabled(has_prev)
+        act_snap_prev.triggered.connect(lambda _chk=False, p=p_idx, l=l_idx: self._snap_line_after_previous(p, l))
+        menu.addAction(act_snap_prev)
 
         menu.addSeparator()
         for label, fn in [
@@ -2828,6 +3008,16 @@ class LyricsWipingView(QWidget):
         act_sel = QAction(f"Select Whole Page {p_idx + 1}", self)
         act_sel.triggered.connect(lambda: self.canvas.select_whole_page(p_idx, center=center_on_select))
         menu.addAction(act_sel)
+
+        has_timed = bool(
+            self.project
+            and 0 <= p_idx < len(self.project.pages)
+            and any(not ln.is_spacer and ln.syllables for ln in self.project.pages[p_idx].lines)
+        )
+        act_move_ph = QAction(f"Move Page {p_idx + 1} to Playhead", self)
+        act_move_ph.setEnabled(has_timed)
+        act_move_ph.triggered.connect(lambda _chk=False, p=p_idx: self._move_page_to_playhead(p))
+        menu.addAction(act_move_ph)
 
         menu.addSeparator()
         for label, fn in [
@@ -2938,7 +3128,7 @@ class LyricsWipingView(QWidget):
 
         if l_idx < 0:
             self.set_selection(p_idx, 0, center=False)
-            self._populate_page_menu(menu, p_idx, center_on_select=True)
+            self._populate_page_menu(menu, p_idx, center_on_select=False)
             menu.exec(self._line_tree.viewport().mapToGlobal(pos))
             return
 
@@ -3254,6 +3444,124 @@ class LyricsWipingView(QWidget):
         self.canvas.select_whole_line(new_p, new_l, center=False)
         direction = "Up" if delta < 0 else "Down"
         self.project_mutated.emit(f"Move Line {direction} (P{new_p + 1} L{new_l + 1})")
+
+    def _previous_timed_line(self, p_idx: int, l_idx: int) -> Optional[Line]:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return None
+        for cur_p in range(p_idx, -1, -1):
+            lines = self.project.pages[cur_p].lines
+            start_l = (l_idx - 1) if cur_p == p_idx else (len(lines) - 1)
+            for cur_l in range(start_l, -1, -1):
+                ln = lines[cur_l]
+                if not ln.is_spacer and ln.syllables:
+                    return ln
+        return None
+
+    def _shift_lines_to_start_cs(
+        self,
+        coords: List[Tuple[int, int]],
+        target_cs: int,
+        label: str,
+        *,
+        select_page: Optional[int] = None,
+    ) -> bool:
+        if not self.project or not coords:
+            return False
+        seen: Set[Tuple[int, int]] = set()
+        valid: List[Tuple[int, int, Line]] = []
+        for p_i, l_i in sorted(coords):
+            if (p_i, l_i) in seen:
+                continue
+            seen.add((p_i, l_i))
+            ln = self.canvas.get_line(p_i, l_i)
+            if ln is not None and not ln.is_spacer and ln.syllables:
+                valid.append((p_i, l_i, ln))
+        if not valid:
+            return False
+        target = max(0, int(round(target_cs)))
+        min_start = min(ln.first_syl_start for _, _, ln in valid)
+        delta = target - min_start
+        if delta != 0:
+            for p_i, l_i, ln in valid:
+                ln.shift(delta)
+                self._update_tree_line(p_i, l_i)
+        self.canvas.invalidate_layout_cache()
+        if select_page is not None:
+            self.canvas.select_whole_page(select_page, center=False)
+        elif len(valid) == 1:
+            self.canvas.select_whole_line(valid[0][0], valid[0][1], center=False)
+        else:
+            self.canvas.select_lines(
+                [(p_i, l_i) for p_i, l_i, _ in valid],
+                primary=(valid[0][0], valid[0][1]),
+                center=False,
+            )
+        self._ensure_cs_visible(float(target))
+        self.canvas.update()
+        if delta != 0:
+            self.project_mutated.emit(label)
+            return True
+        return False
+
+    def _move_line_to_playhead(self, p_idx: int, l_idx: int) -> None:
+        self._shift_lines_to_start_cs(
+            [(p_idx, l_idx)],
+            int(round(self.canvas.playhead_cs)),
+            f"Move Line to Playhead (P{p_idx + 1} L{l_idx + 1})",
+        )
+
+    def _move_lines_to_playhead(self, coords: List[Tuple[int, int]]) -> None:
+        timed_cnt = sum(
+            1
+            for p_i, l_i in set(coords)
+            if (ln := self.canvas.get_line(p_i, l_i)) is not None and not ln.is_spacer and ln.syllables
+        )
+        if timed_cnt == 0:
+            return
+        self._shift_lines_to_start_cs(
+            coords,
+            int(round(self.canvas.playhead_cs)),
+            f"Move {timed_cnt} Lines to Playhead",
+        )
+
+    def _move_page_to_playhead(self, p_idx: int) -> None:
+        if not self.project or not (0 <= p_idx < len(self.project.pages)):
+            return
+        coords = [(p_idx, l_i) for l_i in range(len(self.project.pages[p_idx].lines))]
+        self._shift_lines_to_start_cs(
+            coords,
+            int(round(self.canvas.playhead_cs)),
+            f"Move Page {p_idx + 1} to Playhead",
+            select_page=p_idx,
+        )
+
+    def _snap_line_after_previous(self, p_idx: int, l_idx: int) -> None:
+        prev_ln = self._previous_timed_line(p_idx, l_idx)
+        if prev_ln is None:
+            return
+        self._shift_lines_to_start_cs(
+            [(p_idx, l_idx)],
+            prev_ln.last_syl_end,
+            f"Move Line After Previous (P{p_idx + 1} L{l_idx + 1})",
+        )
+
+    def _snap_lines_after_previous(self, coords: List[Tuple[int, int]]) -> None:
+        sorted_coords = sorted(set(coords))
+        timed_coords = [
+            (p_i, l_i)
+            for p_i, l_i in sorted_coords
+            if (ln := self.canvas.get_line(p_i, l_i)) is not None and not ln.is_spacer and ln.syllables
+        ]
+        if not timed_coords:
+            return
+        prev_ln = self._previous_timed_line(*timed_coords[0])
+        if prev_ln is None:
+            return
+        self._shift_lines_to_start_cs(
+            sorted_coords,
+            prev_ln.last_syl_end,
+            f"Move {len(timed_coords)} Lines After Previous",
+        )
 
     def _duplicate_selected_page(self) -> None:
         self._duplicate_page_idx(self.canvas.page_idx)
