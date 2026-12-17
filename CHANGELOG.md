@@ -5,6 +5,16 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-17
+
+### Added
+- **Optional Outline Wipe (`16:9 Live Preview`, `Finishing` & `.ass` / Video Export):**
+  - Added a synchronized **`Outline`** toggle in the **16:9 Live Preview** hover bar (right after `Safe` and `BG`) and an **`Include Outline Wipe in .ass / Video`** checkbox in **Finishing**, defaulting to **OFF** per project so standard single-layer `.ass` output remains unchanged unless enabled.
+  - Persists per project in companion `.mjkp` files and `QSettings` (keeping `.kbp` files pure native KBS format).
+  - When enabled, exports smooth left-to-right `\iclip`/`\clip` ASS layers (`Effect=ChromaOutlineWipe`) rendered natively by FFmpeg/`libass` with zero changes to the FFmpeg render command, while keeping original `\k`/`\kf` timings intact for lossless editing.
+  - Always writes each style's **Highlight Outline** color into `; chromalyric_style_meta:` so [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric) receives MJKB's wipe-outline color even if Outline Wipe is initially toggled off.
+  - **Project-Wide vs. Per-Style Control:** In MJKB, the Outline Wipe toggle applies project-wide across all non-fixed styles (each style uses its own **Highlight Outline** color from **Project Settings**; to make a specific style look like Outline Wipe is off while keeping it on for others, set that style's **Highlight Outline** color equal to its **Base Outline**). For granular per-style Outline Wipe toggling and color/shadow editing, open the exported `.ass` in **ChromaLyric**.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added

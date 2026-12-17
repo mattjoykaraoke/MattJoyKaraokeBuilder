@@ -502,7 +502,10 @@ class FloatingPreviewWindow(QWidget):
         self._outline_wipe_btn.setChecked(False)
         self._outline_wipe_btn.setStyleSheet(btn_style)
         self._outline_wipe_btn.setToolTip(
-            "Toggle Outline Wipe (controls both 16:9 preview and exported .ass / video)"
+            "Toggle Outline Wipe project-wide for both the 16:9 preview and exported .ass / video.\n"
+            "All non-fixed styles use their Highlight Outline color from Project Settings.\n"
+            "Tip: Match a style's Highlight Outline to its Base Outline to keep it visually static, "
+            "or open the .ass in ChromaLyric to toggle Outline Wipe per style."
         )
         self._outline_wipe_btn.toggled.connect(self.outline_wipe_toggled.emit)
         self._outline_wipe_btn.hide()

@@ -2,7 +2,7 @@
 
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
-> **Status:** `v1.3.0` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
+> **Status:** `v1.4.0` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 
 ---
 
@@ -64,12 +64,12 @@ Inspect and adjust exactly when each page and line appears and clears on screen.
 ### 8. Floating 16:9 Live Preview (`F9`)
 ![Floating 16:9 Live Preview](docs/screenshots/live_preview.png)
 
-Press `F9` (or toggle **16:9 Preview**) for a frameless, draggable, resizable karaoke preview window that updates live as you scrub, play, or edit—reflecting your custom fonts, Base/Highlight colors, Background color, top-anchored KBS row alignment, fixed-text (no-wipe) support, split-screen Duet Zones, and toggleable horizontal & vertical 16:9 safe-area guides (`OVERFLOW` HUD).
+Press `F9` (or toggle **16:9 Preview**) for a frameless, draggable, resizable karaoke preview window that updates live as you scrub, play, or edit—reflecting your custom fonts, Base/Highlight colors, Background color, top-anchored KBS row alignment, fixed-text (no-wipe) support, split-screen Duet Zones, toggleable horizontal & vertical 16:9 safe-area guides (`OVERFLOW` HUD), and a hover **`Outline`** toggle (right after `Safe` and `BG`) that controls whether **Outline Wipe** is previewed and baked into your exported `.ass` / video.
 
 ### 9. Finishing — `.kbp` → `.ass` Conversion & ChromaLyric Styling
 ![Finishing — KBP to ASS and ChromaLyric](docs/screenshots/finishing_chromalyric.png)
 
-Convert your synced `.kbp` (or standalone synced `.mjkp`) project directly to an Advanced SubStation Alpha (`.ass`) subtitle file via `kbputils`—automatically auto-saving first and preserving your 24-bit Extended Palette colors plus `; kbputils_background_1.0 color: #RRGGBB`—then hand it straight to [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric). Expand **Advanced Options** to apply ChromaLyric CLI styling—such as a saved color **Preset**, **Extract Theme** from album art, **Randomize Colors**, **Auto Safe Size**, **Pseudo-3D**, and **Shadow Layers**—automatically before ChromaLyric opens.
+Convert your synced `.kbp` (or standalone synced `.mjkp`) project directly to an Advanced SubStation Alpha (`.ass`) subtitle file via `kbputils`—automatically auto-saving first and preserving your 24-bit Extended Palette colors plus `; kbputils_background_1.0 color: #RRGGBB`—then hand it straight to [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric). Check **`Include Outline Wipe in .ass / Video`** (synced with the 16:9 Preview **`Outline`** toggle, defaulting to **OFF**) to bake a smooth left-to-right `\iclip`/`\clip` outline wipe directly into the `.ass` and rendered video using each style's **Highlight Outline** color (tip: in MJKB, the toggle is project-wide—match a style's **Highlight Outline** to its **Base Outline** in Project Settings to keep that style's outline static, or open the `.ass` in **ChromaLyric** for granular per-style Outline Wipe toggling and color/shadow editing). Expand **Advanced Options** to apply ChromaLyric CLI styling—such as a saved color **Preset**, **Extract Theme** from album art, **Randomize Colors**, **Auto Safe Size**, **Pseudo-3D**, and **Shadow Layers**—automatically before ChromaLyric opens.
 
 ### 10. Finishing — Make Video (FFmpeg) & Prepend Title Card
 ![Finishing — Make Video and Prepend Title Card](docs/screenshots/finishing_video.png)
@@ -125,7 +125,7 @@ Manage explicitly saved `.kbp` projects, Tap Sync drafts, and companion **`Synce
 - **Display / Remove Window (`Display / Remove Window` Tab):**
   - Visual page/line display and removal timeline with **Snap Gapless** handle dragging, one-click **Optimized Windows** (with `< 10 s` gapless transitions), **Split-Screen Duet Zones**, and **Floating 16:9 Live Preview (`F9`)**.
 - **Finishing (`Finishing` Tab):**
-  - One-click **`.kbp` → `.ass`** conversion (`kbputils`) preserving 24-bit extended colors and `; kbputils_background_1.0`, direct **[ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric)** integration with CLI styling options, **FFmpeg MP4 / Transparent MOV** video rendering (with custom background images & NVENC detection), and stream-copy **Prepend Title Card**.
+  - One-click **`.kbp` → `.ass`** conversion (`kbputils`) preserving 24-bit extended colors, `; kbputils_background_1.0`, and optional project-wide **Outline Wipe** (`\iclip`/`\clip` baking synced with the 16:9 Preview **`Outline`** toggle, with per-style toggling available in ChromaLyric), direct **[ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric)** integration with CLI styling options, **FFmpeg MP4 / Transparent MOV** video rendering (with custom background images & NVENC detection), and stream-copy **Prepend Title Card**.
 - **Multi-Window, Project Organizer & Auto-Updater:**
   - Native multi-instance windows (`Ctrl+Shift+N`), unified **Project Organizer** (`.kbp`, Tap Sync drafts, standalone **`Synced .mjkp`** files, and portable `.zip` bundles), unsaved-change protection, and built-in GitHub Releases update checker (**Help → Check for Updates…**).
 

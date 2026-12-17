@@ -600,7 +600,10 @@ class FinishingView(QWidget):
         self._outline_wipe_cb.setChecked(False)
         self._outline_wipe_cb.setEnabled(False)
         self._outline_wipe_cb.setToolTip(
-            "Bake a smooth left-to-right outline wipe into the exported .ass (synced with the 16:9 Preview Outline toggle)"
+            "Bake a smooth left-to-right outline wipe into the exported .ass (synced with the 16:9 Preview Outline button).\n"
+            "All non-fixed styles use their Highlight Outline color from Project Settings.\n"
+            "Tip: Match a style's Highlight Outline to its Base Outline to keep that style's outline static, "
+            "or open the .ass in ChromaLyric for per-style Outline Wipe control."
         )
         self._outline_wipe_cb.toggled.connect(self.outline_wipe_toggled.emit)
         al.addWidget(self._outline_wipe_cb)

@@ -491,6 +491,15 @@ class StyleEditorDialog(QDialog):
             btn.setFixedSize(48, 22)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if role_key == "wipe_outline":
+                wo_tip = (
+                    "Outline color shown after a syllable wipes when Outline Wipe is enabled "
+                    "(via the 16:9 Preview Outline button or Finishing tab).\n"
+                    "Tip: Match this to Base Outline to make a single style look like Outline Wipe is off, "
+                    "or toggle Outline Wipe per style in ChromaLyric."
+                )
+                lbl.setToolTip(wo_tip)
+                btn.setToolTip(wo_tip)
             btn.clicked.connect(lambda _chk=False, rk=role_key, rl=role_label: self._pick_role_color(rk, rl))
             hex_lbl = QLabel("", color_box)
             hex_lbl.setStyleSheet("font-family: Consolas; font-size: 11px; color: #94a3b8; background: transparent; border: none;")
