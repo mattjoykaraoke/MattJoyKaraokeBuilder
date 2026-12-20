@@ -158,7 +158,7 @@ def test_lyrics_input_dialog_lls_flow_and_button_rename(tmp_path, monkeypatch):
         monkeypatch.setattr(
             tsv_mod,
             "run_local_lyric_splitter",
-            lambda exe_path, artist, song, audio_path="", process_holder=None: f"{artist}/{song}\nSplit/ted",
+            lambda exe_path, artist, song, audio_path="", process_holder=None, cancel_event=None: f"{artist}/{song}\nSplit/ted",
         )
         dlg._run_local_lyric_splitter()
         assert dlg._lls_worker is not None

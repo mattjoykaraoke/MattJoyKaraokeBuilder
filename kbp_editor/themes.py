@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QSettings
 
+from . import APP_SETTINGS_APP, APP_SETTINGS_ORG
 from .model import (
     KbpExtendedPalette,
     KbpHeader,
@@ -51,7 +53,12 @@ class StyleThemeEntry:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "StyleThemeEntry":
-        letter = str(data.get("letter", "A")).strip().upper()[:1] or "A"
+        raw_letter = str(data.get("letter", "A")).strip().upper()[:1]
+        letter = raw_letter if ("A" <= raw_letter <= "T") else "A"
+        try:
+            raw_size = int(data.get("font_size", 12))
+        except (TypeError, ValueError):
+            raw_size = 12
         return cls(
             letter=letter,
             name=sanitize_style_name(str(data.get("name", f"Style {letter}"))) or f"Style {letter}",
@@ -60,7 +67,7 @@ class StyleThemeEntry:
             wipe_rgb=parse_hex24_rgb(str(data.get("wipe", "#EE7700")), (238, 119, 0)),
             wipe_outline_rgb=parse_hex24_rgb(str(data.get("wipe_outline", "#994400")), (153, 68, 0)),
             font_name=sanitize_style_name(str(data.get("font_name", "Arial"))) or "Arial",
-            font_size=max(6, min(96, int(data.get("font_size", 12)))),
+            font_size=max(6, min(96, raw_size)),
             font_style=str(data.get("font_style", "B")).strip().upper() or "B",
             uppercase="U" if str(data.get("uppercase", "L")).strip().upper() == "U" else "L",
         )
@@ -238,13 +245,22 @@ def apply_theme_to_header(header: KbpHeader, theme: ProjectTheme) -> None:
     for lt in sorted(theme.styles.keys(), key=style_letter_to_index):
         entry = theme.styles[lt]
         header.set_style_name(lt, entry.name, create_if_missing=True)
-        header.set_style_font(
-            lt,
-            font_name=entry.font_name,
-            font_size=entry.font_size,
-            font_style=entry.font_style,
-            uppercase=entry.uppercase,
-        )
+        st = header.styles.get(lt)
+        if st is not None:
+            cleaned_font = sanitize_style_name(entry.font_name)
+            if cleaned_font:
+                st.font_name = cleaned_font
+            st.font_size = max(6, min(96, int(entry.font_size)))
+            fs_up = str(entry.font_style).strip().upper()
+            if "B" in fs_up and "I" in fs_up:
+                st.font_style = "BI"
+            elif "B" in fs_up:
+                st.font_style = "B"
+            elif "I" in fs_up:
+                st.font_style = "I"
+            else:
+                st.font_style = "R"
+            st.uppercase = "U" if str(entry.uppercase).strip().upper() == "U" else "L"
         style_rgbs[lt] = (entry.text_rgb, entry.outline_rgb, entry.wipe_rgb, entry.wipe_outline_rgb)
 
     if theme.extended_palette:
@@ -274,7 +290,7 @@ class ThemeStore:
     """Persists user-saved karaoke style/color themes and the default theme selection in `QSettings`."""
 
     def __init__(self, settings: Optional[QSettings] = None) -> None:
-        self._settings = settings if settings is not None else QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._settings = settings if settings is not None else QSettings(APP_SETTINGS_ORG, APP_SETTINGS_APP)
 
     def _load_custom_themes(self) -> List[ProjectTheme]:
         raw = str(self._settings.value(THEMES_SETTINGS_KEY, "[]") or "[]")
@@ -287,10 +303,14 @@ class ThemeStore:
         out: List[ProjectTheme] = []
         builtin_names = {t.name.lower() for t in BUILTIN_THEMES}
         for item in parsed:
-            if isinstance(item, dict):
+            if not isinstance(item, dict):
+                continue
+            try:
                 theme = ProjectTheme.from_dict(item, builtin=False)
-                if theme.name and theme.name.lower() not in builtin_names:
-                    out.append(theme)
+            except (TypeError, ValueError, KeyError):
+                continue
+            if theme.name and theme.name.lower() not in builtin_names:
+                out.append(theme)
         return out
 
     def _save_custom_themes(self, themes: List[ProjectTheme]) -> None:
@@ -299,7 +319,7 @@ class ThemeStore:
         self._settings.sync()
 
     def list_themes(self) -> List[ProjectTheme]:
-        return [*BUILTIN_THEMES, *self._load_custom_themes()]
+        return [*(deepcopy(t) for t in BUILTIN_THEMES), *self._load_custom_themes()]
 
     def get_theme(self, name: str) -> Optional[ProjectTheme]:
         target = (name or "").strip().lower()

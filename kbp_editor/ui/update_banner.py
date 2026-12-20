@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
@@ -35,9 +36,10 @@ class ReleaseNotesDialog(QDialog):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
 
+        safe_ver = html.escape(release.version)
         hdr = QLabel(
-            f"<b>{APP_NAME} v{release.version}</b> is available "
-            f"<span style='color: #94a3b8;'>(you have v{__version__})</span>",
+            f"<b>{html.escape(APP_NAME)} v{safe_ver}</b> is available "
+            f"<span style='color: #94a3b8;'>(you have v{html.escape(__version__)})</span>",
             self,
         )
         hdr.setStyleSheet("font-size: 14px; color: #f8fafc;")
@@ -78,8 +80,9 @@ class ReleaseNotesDialog(QDialog):
         root.addLayout(btn_row)
 
     def _on_install(self) -> None:
-        self.install_requested.emit(self._release)
+        rel = self._release
         self.accept()
+        self.install_requested.emit(rel)
 
     def _on_open_page(self) -> None:
         self.open_release_page_requested.emit(self._release)
@@ -154,8 +157,8 @@ class UpdateBanner(QFrame):
     def show_release(self, release: ReleaseInfo) -> None:
         self._release = release
         self._msg_lbl.setText(
-            f"<b>New release available:</b> {APP_NAME} <b>v{release.version}</b> "
-            f"<span style='color: #bfdbfe;'>(current: v{__version__})</span>"
+            f"<b>New release available:</b> {html.escape(APP_NAME)} <b>v{html.escape(release.version)}</b> "
+            f"<span style='color: #bfdbfe;'>(current: v{html.escape(__version__)})</span>"
         )
         if release.installer_url and can_run_windows_installer():
             self._primary_btn.setText("Download && Install")

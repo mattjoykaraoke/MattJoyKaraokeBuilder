@@ -28,7 +28,7 @@ def test_display_view_defaults_and_snap_gapless_dragging(tmp_path, monkeypatch):
     ini_path = str(tmp_path / "display_settings.ini")
     monkeypatch.setattr(
         dv_mod,
-        "QSettings",
+        "make_app_settings",
         lambda *_args, **_kwargs: QSettings(ini_path, QSettings.Format.IniFormat),
     )
 
@@ -191,7 +191,7 @@ def test_gapless_glyph_page_keeps_green_lead_in_highlight(tmp_path, monkeypatch)
     ini_path = str(tmp_path / "display_green_leadin.ini")
     monkeypatch.setattr(
         dv_mod,
-        "QSettings",
+        "make_app_settings",
         lambda *_args, **_kwargs: QSettings(ini_path, QSettings.Format.IniFormat),
     )
 

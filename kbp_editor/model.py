@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 
@@ -15,13 +17,71 @@ DEFAULT_GAP_THRESHOLD_CS = 1000
 DEFAULT_LEAD_IN_MARKER = "➣➣➣"
 KNOWN_GLYPHS: Tuple[str, ...] = (DEFAULT_LEAD_IN_MARKER, "••")
 
+_ORDINARY_PUNCT_CHARS = frozenset("()[]{}.,!?;:'\"“”‘’—–-")
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+_STYLE_HEADER_STOP_RE = re.compile(r"^Style(?:\d+,|End\b)")
+
+
+def atomic_write_bytes(path: str | Path, data: bytes) -> Path:
+    """Atomically write bytes to `path` via a unique sibling temp file and `os.replace`."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8", newline: Optional[str] = None) -> Path:
+    """Atomically write text to `path` via a unique sibling temp file and `os.replace`."""
+    data_text = text if newline is None else text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", newline)
+    return atomic_write_bytes(path, data_text.encode(encoding))
+
+
+def clamp_rgb(rgb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """Clamp an RGB tuple's channels to integers in 0..255."""
+    return (
+        max(0, min(255, int(rgb[0]))),
+        max(0, min(255, int(rgb[1]))),
+        max(0, min(255, int(rgb[2]))),
+    )
+
+
+def _parse_style_header_index(stripped: str) -> Optional[int]:
+    """Parse the numeric index from a `StyleNN,...` line, or None if not a style header."""
+    if not (stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped):
+        return None
+    first_tok = stripped.split(",", 1)[0].strip()
+    if not first_tok.startswith("Style"):
+        return None
+    try:
+        return int(first_tok[5:])
+    except ValueError:
+        return None
+
 
 def is_non_alnum_glyph_text(text: str) -> bool:
-    """True when `text` has visible characters and none of them are alphanumeric (e.g. ➣➣➣, ••, ▅▅▅▅▅▅▅, ➤)."""
+    """True when `text` has visible non-alphanumeric lead-in glyph symbols (e.g. ➣➣➣, ••, ▅▅▅▅▅▅▅, ➤, >>>, ★)."""
     stripped = text.strip()
     if not stripped:
         return False
-    return not any(ch.isalnum() for ch in stripped)
+    if any(ch.isalnum() for ch in stripped):
+        return False
+    return not all(ch in _ORDINARY_PUNCT_CHARS for ch in stripped)
 DEFAULT_KBP_MARGINS: Tuple[int, int, int, int] = (2, 2, 7, 12)  # L, R, T, Line Spacing
 DEFAULT_KBP_COMMENTS: Tuple[str, ...] = (
     "Hacked by Matt Joy",
@@ -77,7 +137,7 @@ def parse_line_to_syllables(raw_line: str) -> List[str]:
     - Single mid-syllable '_' joins adjacent words/syllables into a single tap/wipe chunk
       (e.g. 'he/llo_there' -> ['he', 'llo there']).
     """
-    words = [w for w in raw_line.strip().split(" ") if w]
+    words = [w for w in raw_line.replace("\t", " ").strip().split(" ") if w]
     out: List[str] = []
     for w_idx, word in enumerate(words):
         parts = [p for p in word.split("/") if p]
@@ -86,10 +146,12 @@ def parse_line_to_syllables(raw_line: str) -> List[str]:
             is_last_of_word = p_idx == len(parts) - 1
             is_last_word = w_idx == len(words) - 1
             out.append(clean_part + (" " if (is_last_of_word and not is_last_word) else ""))
+    if out and out[-1].endswith(" "):
+        out[-1] = out[-1].rstrip(" ")
     return out
 
 
-def read_kbp_text(path: str | Path, *, allow_bom: bool = False) -> str:
+def read_kbp_text(path: str | Path, *, allow_bom: bool = True) -> str:
     """Read a text/KBP file using UTF-8 (or UTF-8-SIG when allow_bom=True) with CP1252 fallback."""
     p = Path(path)
     raw = p.read_bytes()
@@ -112,15 +174,22 @@ def extract_kbp_header_lines(
     marker_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip() in marker_set), None)
     if marker_idx is None:
         return None, []
+    if marker_idx == 0:
+        return 0, []
     sep_idx = marker_idx - 1
-    while sep_idx > 0 and not raw_lines[sep_idx].startswith("---"):
+    while sep_idx >= 0 and not raw_lines[sep_idx].startswith("---"):
         sep_idx -= 1
+    if sep_idx < 0:
+        return marker_idx, list(raw_lines[:marker_idx])
     return marker_idx, list(raw_lines[:sep_idx])
 
 
 def clean_filename_part(text: str) -> str:
-    """Strip characters that are invalid in Windows/POSIX filenames."""
-    return re.sub(r'[<>:"/\\|?*]', "", text).strip()
+    """Strip characters that are invalid in Windows/POSIX filenames and avoid reserved device names."""
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("", str(text)).strip().rstrip(". ")
+    if cleaned and cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
 
 
 def suggest_project_filename(
@@ -192,9 +261,7 @@ def rgb_to_12bit_hex(rgb: Tuple[int, int, int]) -> str:
 
 def rgb_to_hex24(rgb: Tuple[int, int, int]) -> str:
     """Format an 8-bit `(R, G, B)` color as `#RRGGBB`."""
-    r = max(0, min(255, int(rgb[0])))
-    g = max(0, min(255, int(rgb[1])))
-    b = max(0, min(255, int(rgb[2])))
+    r, g, b = clamp_rgb(rgb)
     return f"#{r:02X}{g:02X}{b:02X}"
 
 
@@ -202,7 +269,10 @@ def parse_hex24_rgb(code: str, fallback: Tuple[int, int, int] = (255, 255, 255))
     """Parse `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` into 8-bit `(R, G, B)`."""
     s = str(code).strip().lstrip("#")
     if len(s) == 3:
-        return parse_12bit_rgb(s)
+        try:
+            return (int(s[0], 16) * 17, int(s[1], 16) * 17, int(s[2], 16) * 17)
+        except ValueError:
+            return fallback
     if len(s) == 6:
         try:
             return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
@@ -396,11 +466,11 @@ class KbpHeader:
                     i += 2
                     continue
 
-            if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
+            s_idx = _parse_style_header_index(stripped)
+            if s_idx is not None and 0 <= s_idx < MAX_KBP_STYLES:
                 parts = [p.strip() for p in stripped.split(",")]
-                if len(parts) >= 6 and parts[0].startswith("Style"):
+                if len(parts) >= 6:
                     try:
-                        s_idx = int(parts[0][5:])
                         style = KbpStyle(
                             index=s_idx,
                             name=parts[1],
@@ -462,17 +532,18 @@ class KbpHeader:
                     i += 2
                     continue
 
-            if line.startswith("Title"):
-                header.title = line[5:].strip()
-            elif line.startswith("Artist"):
-                header.artist = line[6:].strip()
-            elif line.startswith("Audio"):
-                header.audio_path = line[5:].strip()
-            elif line.startswith("Status"):
-                header.status = line[6:].strip()
-            elif line.startswith("Comments"):
+            s_line = line.lstrip(" \t")
+            if re.match(r"^Title(?:\s|$)", s_line):
+                header.title = s_line[5:].strip()
+            elif re.match(r"^Artist(?:\s|$)", s_line):
+                header.artist = s_line[6:].strip()
+            elif re.match(r"^Audio(?:\s|$)", s_line):
+                header.audio_path = s_line[5:].strip()
+            elif re.match(r"^Status(?:\s|$)", s_line):
+                header.status = s_line[6:].strip()
+            elif re.match(r"^Comments(?:\s|$)", s_line):
                 parsed_comments: List[str] = []
-                first = line[8:].lstrip(" \t").rstrip()
+                first = s_line[8:].lstrip(" \t").rstrip()
                 if first:
                     parsed_comments.append(first)
                 j = i + 1
@@ -481,6 +552,16 @@ class KbpHeader:
                     if cont.startswith("          ") and cont.strip():
                         parsed_comments.append(cont[10:].rstrip())
                         j += 1
+                    elif not cont.strip():
+                        # Preserve blank line inside multi-line comment only if followed by another indented continuation
+                        k = j + 1
+                        while k < n and not raw_lines[k].strip():
+                            k += 1
+                        if k < n and raw_lines[k].startswith("          ") and raw_lines[k].strip():
+                            parsed_comments.append("")
+                            j += 1
+                        else:
+                            break
                     else:
                         break
                 header.comments = parsed_comments
@@ -508,31 +589,32 @@ class KbpHeader:
         insert_after: Sequence[str] = (),
     ) -> None:
         """Update or insert a single-line field in `raw_lines` while preserving column padding."""
+        clean_val = str(value).replace("\r", " ").replace("\n", " ").strip()
+        pat = re.compile(rf"^(\s*{re.escape(field_name)})(\s+|$)")
         for i, line in enumerate(self.raw_lines):
-            if line.startswith(field_name):
-                rest = line[len(field_name) :]
-                pad_len = len(rest) - len(rest.lstrip(" \t"))
-                pad = rest[:pad_len] if pad_len > 0 else default_pad
-                self.raw_lines[i] = f"{field_name}{pad}{value}"
+            m = pat.match(line)
+            if m:
+                pad = m.group(2) if m.group(2) else default_pad
+                self.raw_lines[i] = f"{m.group(1)}{pad}{clean_val}"
                 return
         insert_at = len(self.raw_lines)
         if insert_after:
             for i, line in enumerate(self.raw_lines):
-                if any(line.startswith(prefix) for prefix in insert_after):
+                if any(re.match(rf"^\s*{re.escape(prefix)}(?:\s|$)", line) for prefix in insert_after):
                     insert_at = i + 1
-        self.raw_lines.insert(insert_at, f"{field_name}{default_pad}{value}")
+        self.raw_lines.insert(insert_at, f"{field_name}{default_pad}{clean_val}")
 
     def set_title(self, title: str) -> None:
-        self.title = str(title)
+        self.title = str(title).replace("\r", " ").replace("\n", " ").strip()
         self.set_field("Title", self.title, default_pad="     ")
 
     def set_artist(self, artist: str) -> None:
-        self.artist = str(artist)
+        self.artist = str(artist).replace("\r", " ").replace("\n", " ").strip()
         self.set_field("Artist", self.artist, default_pad="    ", insert_after=("Title",))
 
     def set_audio_path(self, path: str | Path) -> None:
         """Update the project's main audio path in both `audio_path` and `raw_lines`."""
-        new_path = str(path)
+        new_path = str(path).replace("\r", "").replace("\n", "").strip()
         self.audio_path = new_path
         self.set_field("Audio", new_path, default_pad="   ", insert_after=("Artist", "Title"))
 
@@ -630,16 +712,10 @@ class KbpHeader:
                 if style_end_idx is None:
                     style_end_idx = i
                 continue
-            if stripped.startswith("Style") and "," in stripped:
-                first_tok = stripped.split(",", 1)[0].strip()
-                if first_tok.startswith("Style"):
-                    try:
-                        s_idx = int(first_tok[5:])
-                    except ValueError:
-                        continue
-                    if s_idx > style.index:
-                        insert_at = i
-                        break
+            s_idx = _parse_style_header_index(stripped)
+            if s_idx is not None and s_idx > style.index:
+                insert_at = i
+                break
 
         if insert_at is None:
             insert_at = style_end_idx
@@ -713,18 +789,13 @@ class KbpHeader:
             return False
         style.name = cleaned
         for i, line in enumerate(self.raw_lines):
-            stripped = line.strip()
-            if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
+            s_idx = _parse_style_header_index(line.strip())
+            if s_idx == style.index:
                 raw_parts = line.split(",")
                 if len(raw_parts) >= 6:
-                    try:
-                        s_idx = int(raw_parts[0].strip()[5:])
-                    except ValueError:
-                        continue
-                    if s_idx == style.index:
-                        raw_parts[1] = cleaned
-                        self.raw_lines[i] = ",".join(raw_parts)
-                        break
+                    raw_parts[1] = cleaned
+                    self.raw_lines[i] = ",".join(raw_parts)
+                    break
         return True
 
     def set_style_names(
@@ -748,27 +819,20 @@ class KbpHeader:
         style = self.styles.pop(key)
         self.extended_palette.styles.pop(key, None)
         for i, line in enumerate(self.raw_lines):
-            stripped = line.strip()
-            if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
-                first_tok = stripped.split(",", 1)[0].strip()
-                if first_tok.startswith("Style"):
-                    try:
-                        s_idx = int(first_tok[5:])
-                    except ValueError:
-                        continue
-                    if s_idx == style.index:
-                        end = i + 1
-                        while (
-                            end < len(self.raw_lines)
-                            and end < i + 3
-                            and self.raw_lines[end].strip()
-                            and not self.raw_lines[end].strip().startswith("Style")
-                        ):
-                            end += 1
-                        if end < len(self.raw_lines) and not self.raw_lines[end].strip():
-                            end += 1
-                        del self.raw_lines[i:end]
-                        break
+            s_idx = _parse_style_header_index(line.strip())
+            if s_idx == style.index:
+                end = i + 1
+                while (
+                    end < len(self.raw_lines)
+                    and end < i + 3
+                    and self.raw_lines[end].strip()
+                    and not _STYLE_HEADER_STOP_RE.match(self.raw_lines[end].strip())
+                ):
+                    end += 1
+                if end < len(self.raw_lines) and not self.raw_lines[end].strip():
+                    end += 1
+                del self.raw_lines[i:end]
+                break
         return True
 
     def _sync_palette_and_style_lines_in_raw_lines(self) -> None:
@@ -806,40 +870,34 @@ class KbpHeader:
                 other_updated = True
                 i += 2
                 continue
-            if stripped.startswith("Style") and not stripped.startswith("StyleEnd") and "," in stripped:
-                first_tok = stripped.split(",", 1)[0].strip()
-                if first_tok.startswith("Style"):
-                    try:
-                        s_idx = int(first_tok[5:])
-                    except ValueError:
-                        i += 1
-                        continue
-                    st = styles_by_idx.get(s_idx)
-                    if st is not None:
-                        ln0 = self.raw_lines[i]
-                        ind0 = ln0[: len(ln0) - len(ln0.lstrip(" \t"))] or "  "
-                        self.raw_lines[i] = (
-                            f"{ind0}Style{st.index:02d},{st.name},"
-                            f"{st.text_color_idx},{st.outline_color_idx},"
-                            f"{st.wipe_color_idx},{st.wipe_outline_color_idx}"
+            s_idx = _parse_style_header_index(stripped)
+            if s_idx is not None:
+                st = styles_by_idx.get(s_idx)
+                if st is not None:
+                    ln0 = self.raw_lines[i]
+                    ind0 = ln0[: len(ln0) - len(ln0.lstrip(" \t"))] or "  "
+                    self.raw_lines[i] = (
+                        f"{ind0}Style{st.index:02d},{st.name},"
+                        f"{st.text_color_idx},{st.outline_color_idx},"
+                        f"{st.wipe_color_idx},{st.wipe_outline_color_idx}"
+                    )
+                    if i + 1 < len(self.raw_lines) and self.raw_lines[i + 1].strip():
+                        ln1 = self.raw_lines[i + 1]
+                        ind1 = ln1[: len(ln1) - len(ln1.lstrip(" \t"))] or "    "
+                        self.raw_lines[i + 1] = (
+                            f"{ind1}{st.font_name},{st.font_size},{st.font_style},{st.charset}"
                         )
-                        if i + 1 < len(self.raw_lines) and self.raw_lines[i + 1].strip():
-                            ln1 = self.raw_lines[i + 1]
-                            ind1 = ln1[: len(ln1) - len(ln1.lstrip(" \t"))] or "    "
-                            self.raw_lines[i + 1] = (
-                                f"{ind1}{st.font_name},{st.font_size},{st.font_style},{st.charset}"
-                            )
-                        if i + 2 < len(self.raw_lines) and self.raw_lines[i + 2].strip():
-                            ln2 = self.raw_lines[i + 2]
-                            ind2 = ln2[: len(ln2) - len(ln2.lstrip(" \t"))] or "    "
-                            ow = st.outline_widths
-                            sh = st.shadow_offset
-                            self.raw_lines[i + 2] = (
-                                f"{ind2}{ow[0]},{ow[1]},{ow[2]},{ow[3]},"
-                                f"{sh[0]},{sh[1]},{st.wiping},{st.uppercase}"
-                            )
-                        i += 3
-                        continue
+                    if i + 2 < len(self.raw_lines) and self.raw_lines[i + 2].strip():
+                        ln2 = self.raw_lines[i + 2]
+                        ind2 = ln2[: len(ln2) - len(ln2.lstrip(" \t"))] or "    "
+                        ow = st.outline_widths
+                        sh = st.shadow_offset
+                        self.raw_lines[i + 2] = (
+                            f"{ind2}{ow[0]},{ow[1]},{ow[2]},{ow[3]},"
+                            f"{sh[0]},{sh[1]},{st.wiping},{st.uppercase}"
+                        )
+                    i += 3
+                    continue
             i += 1
 
         if not pal_updated:
@@ -930,11 +988,7 @@ class KbpHeader:
 
     def set_background_rgb(self, rgb: Tuple[int, int, int]) -> None:
         """Set the background color (persisting 24-bit if Extended Palette is enabled and quantized slot 0 in KBP)."""
-        clamped = (
-            max(0, min(255, int(rgb[0]))),
-            max(0, min(255, int(rgb[1]))),
-            max(0, min(255, int(rgb[2]))),
-        )
+        clamped = clamp_rgb(rgb)
         if self.extended_palette.enabled:
             self.extended_palette.background_rgb = clamped
         self.rebuild_kbs_palette_and_raw_lines(bg_rgb=clamped)
@@ -954,18 +1008,11 @@ class KbpHeader:
         if st is None:
             return False
 
-        def _clamp(c: Tuple[int, int, int]) -> Tuple[int, int, int]:
-            return (
-                max(0, min(255, int(c[0]))),
-                max(0, min(255, int(c[1]))),
-                max(0, min(255, int(c[2]))),
-            )
-
         cur_t, cur_o, cur_w, cur_wo = self.effective_style_colors(key)
-        new_t = _clamp(text_rgb) if text_rgb is not None else cur_t
-        new_o = _clamp(outline_rgb) if outline_rgb is not None else cur_o
-        new_w = _clamp(wipe_rgb) if wipe_rgb is not None else cur_w
-        new_wo = _clamp(wipe_outline_rgb) if wipe_outline_rgb is not None else cur_wo
+        new_t = clamp_rgb(text_rgb) if text_rgb is not None else cur_t
+        new_o = clamp_rgb(outline_rgb) if outline_rgb is not None else cur_o
+        new_w = clamp_rgb(wipe_rgb) if wipe_rgb is not None else cur_w
+        new_wo = clamp_rgb(wipe_outline_rgb) if wipe_outline_rgb is not None else cur_wo
 
         if self.extended_palette.enabled:
             if self.extended_palette.background_rgb is None:
@@ -1085,7 +1132,8 @@ class Syllable:
         self.end = max(self.start, self.end + delta_cs)
 
     def format(self) -> str:
-        prefix = f"{self.text}/"
+        clean_text = self.text.replace("\r", "").replace("\n", "").replace("/", "{~}")
+        prefix = f"{clean_text}/"
         spaces = self.pad if self.pad > 0 else max(1, 15 - len(prefix))
         return f"{prefix}{' ' * spaces}{self.start}/{self.end}/{self.flag}"
 
@@ -1168,6 +1216,8 @@ class Line:
         return "".join(s.text for s in self.syllables)
 
     def shift(self, delta_cs: int) -> None:
+        if self.is_spacer:
+            return
         self.display_start = max(0, self.display_start + delta_cs)
         self.display_end = max(self.display_start, self.display_end + delta_cs)
         for s in self.syllables:
@@ -1195,11 +1245,15 @@ class Line:
             trailing_spaces = raw_text[len(stripped):]
             if len(stripped) >= 2:
                 cut = len(stripped) // 2
-                left_text = stripped[:cut]
-                right_text = stripped[cut:] + trailing_spaces
+                auto_left = stripped[:cut]
+                auto_right = stripped[cut:] + trailing_spaces
             else:
-                left_text = stripped
-                right_text = trailing_spaces or stripped
+                auto_left = stripped
+                auto_right = (stripped + trailing_spaces) if stripped else raw_text
+            if left_text is None:
+                left_text = auto_left
+            if right_text is None:
+                right_text = auto_right
 
         left = Syllable(text=left_text, start=syl.start, end=mid_cs, flag=syl.flag, is_glyph=syl.is_glyph)
         right = Syllable(text=right_text, start=mid_cs, end=syl.end, flag=syl.flag, is_glyph=syl.is_glyph)
@@ -1290,7 +1344,14 @@ class Line:
             nxt_start = self.syllables[0].start
             t0 = max(0, nxt_start - dur * count)
             avail = max(count, nxt_start - t0)
-            step = max(MIN_SYL_CS, min(dur, avail // count)) if nxt_start > t0 else dur
+            if nxt_start > t0:
+                step = min(dur, avail // count)
+                if avail >= MIN_SYL_CS * count:
+                    step = max(MIN_SYL_CS, step)
+                else:
+                    step = max(1, step)
+            else:
+                step = dur
         elif insert_idx >= len(self.syllables):
             t0 = self.syllables[-1].end
             step = dur
@@ -1327,9 +1388,10 @@ class Line:
                     nxt_syl.start += take_nxt
 
                 avail = max(0, nxt_syl.start - prev_syl.end)
-                # Stage 3: if both neighbors were too short, ripple minimal deficit right
+                # Stage 3: if both neighbors were too short (or already overlapping), ripple minimal deficit right
                 if avail < min_needed:
-                    shift_rem = min_needed - avail
+                    base_shift = max(0, prev_syl.end + min_needed - nxt_syl.start)
+                    shift_rem = base_shift
                     for j in range(insert_idx, len(self.syllables)):
                         cur_s = self.syllables[j]
                         next_gap = (
@@ -1363,8 +1425,8 @@ class Line:
         self.syllables[insert_idx:insert_idx] = new_syls
         if new_syls[0].start < self.display_start:
             self.display_start = new_syls[0].start
-        if new_syls[-1].end > self.display_end:
-            self.display_end = new_syls[-1].end + DEFAULT_CLEAR_HOLD_CS
+        if self.last_syl_end > self.display_end:
+            self.display_end = self.last_syl_end + DEFAULT_CLEAR_HOLD_CS
         return True
 
     def prepend_glyph(self, syl_idx: int, glyph_str: str, duration_cs: int) -> bool:
@@ -1377,6 +1439,8 @@ class Line:
         word = self.syllables[syl_idx]
         glyph_end = max(0, word.start)
         glyph_start = max(0, glyph_end - max(1, int(duration_cs)))
+        if glyph_end == glyph_start:
+            glyph_end = glyph_start + 1
         glyph_syl = Syllable(
             text=glyph_str,
             start=glyph_start,
@@ -1557,10 +1621,6 @@ class KbpProject:
     normalized_underscore_count: int = 0
 
     @property
-    def header_lines(self) -> List[str]:
-        return self.header.raw_lines
-
-    @property
     def total_duration_cs(self) -> int:
         if not self.pages:
             return 0
@@ -1594,13 +1654,13 @@ class KbpProject:
         issues: List[KbpIssue] = []
         pages: List[Page] = []
         for idx, p_start in enumerate(page_indices):
-            p_end = page_indices[idx + 1] - 1 if idx + 1 < len(page_indices) else len(raw_lines)
+            p_end = page_indices[idx + 1] if idx + 1 < len(page_indices) else len(raw_lines)
             page_lines: List[Line] = []
             cur_line: Optional[Line] = None
 
             for file_line_no, raw_l in enumerate(raw_lines[p_start + 1 : p_end], start=p_start + 2):
                 stripped = raw_l.strip()
-                if not stripped or stripped.startswith("---"):
+                if not stripped or (stripped.startswith("---") and "/" not in stripped):
                     continue
                 parts = raw_l.split("/")
                 if len(parts) >= 7 and parts[0] in ("L", "C", "R"):
@@ -1626,11 +1686,19 @@ class KbpProject:
                     )
                     page_lines.append(cur_line)
                 elif cur_line is not None and "/" in raw_l:
-                    slash_idx = raw_l.index("/")
-                    syl_text = raw_l[:slash_idx]
-                    rest = raw_l[slash_idx + 1 :]
-                    pad = len(rest) - len(rest.lstrip(" "))
-                    t_parts = rest.lstrip(" ").split("/")
+                    r_parts = raw_l.rsplit("/", 3)
+                    if len(r_parts) == 4:
+                        syl_text, start_raw, end_raw, flag_raw = r_parts
+                        stripped_s = start_raw.lstrip(" ")
+                        pad = len(start_raw) - len(stripped_s)
+                        t_parts = [stripped_s, end_raw, flag_raw]
+                        rest = f"{start_raw}/{end_raw}/{flag_raw}"
+                    else:
+                        slash_idx = raw_l.index("/")
+                        syl_text = raw_l[:slash_idx]
+                        rest = raw_l[slash_idx + 1 :]
+                        pad = len(rest) - len(rest.lstrip(" "))
+                        t_parts = rest.lstrip(" ").split("/")
                     try:
                         s_start = int(t_parts[0])
                         s_end = int(t_parts[1])
@@ -1825,7 +1893,7 @@ class KbpProject:
         target = Path(path) if path is not None else self.source_path
         if target is None:
             raise ValueError("No target path specified for saving.")
-        target.write_bytes(self.to_bytes())
+        atomic_write_bytes(target, self.to_bytes())
         self.source_path = target
         return target
 
@@ -1854,26 +1922,30 @@ class KbpProject:
             if syl_idx > 0:
                 return line.syllables[syl_idx - 1]
             for l_i in range(line_idx - 1, -1, -1):
-                if page.lines[l_i].syllables:
-                    return page.lines[l_i].syllables[-1]
+                cand = page.lines[l_i]
+                if not cand.is_spacer and cand.syllables:
+                    return cand.syllables[-1]
             for p_i in range(page_idx - 1, -1, -1):
                 prev_page = self.pages[p_i]
                 for l_i in range(len(prev_page.lines) - 1, -1, -1):
-                    if prev_page.lines[l_i].syllables:
-                        return prev_page.lines[l_i].syllables[-1]
+                    cand = prev_page.lines[l_i]
+                    if not cand.is_spacer and cand.syllables:
+                        return cand.syllables[-1]
             return None
 
         if direction > 0:
             if syl_idx + 1 < len(line.syllables):
                 return line.syllables[syl_idx + 1]
             for l_i in range(line_idx + 1, len(page.lines)):
-                if page.lines[l_i].syllables:
-                    return page.lines[l_i].syllables[0]
+                cand = page.lines[l_i]
+                if not cand.is_spacer and cand.syllables:
+                    return cand.syllables[0]
             for p_i in range(page_idx + 1, len(self.pages)):
                 next_page = self.pages[p_i]
                 for l_i in range(len(next_page.lines)):
-                    if next_page.lines[l_i].syllables:
-                        return next_page.lines[l_i].syllables[0]
+                    cand = next_page.lines[l_i]
+                    if not cand.is_spacer and cand.syllables:
+                        return cand.syllables[0]
             return None
 
         return None
@@ -1937,6 +2009,8 @@ class KbpProject:
         line.syllables = left_syls
         line.display_end = left_syls[-1].end + DEFAULT_CLEAR_HOLD_CS
         page.lines.insert(line_idx + 1, new_line)
+        if self.duet_mode:
+            self.apply_duet_zone_offsets()
         return True
 
     def join_lines(self, page_idx: int, line_idx: int) -> bool:
@@ -1960,12 +2034,25 @@ class KbpProject:
         else:
             return False
 
+        if next_line.is_spacer:
+            return True
+        if cur_line.is_spacer:
+            cur_line.align = next_line.align
+            cur_line.style = next_line.style
+            cur_line.display_start = next_line.display_start
+            cur_line.display_end = next_line.display_end
+            cur_line.extra_fields = list(next_line.extra_fields)
+            cur_line.syllables = list(next_line.syllables)
+            return True
+
         if cur_line.syllables and next_line.syllables:
             if not cur_line.syllables[-1].text.endswith(" "):
                 cur_line.syllables[-1].text += " "
         cur_line.syllables.extend(next_line.syllables)
         cur_line.display_start = min(cur_line.display_start, next_line.display_start)
         cur_line.display_end = max(cur_line.display_end, next_line.display_end)
+        if self.duet_mode:
+            self.apply_duet_zone_offsets()
         return True
 
     def remove_styles(self, letters: Sequence[str]) -> Tuple[List[str], int]:
@@ -2008,18 +2095,16 @@ class KbpProject:
         return (affected, reassigned_count)
 
     def pick_duplicate_style(self, lines: Sequence[Line]) -> str:
-        """Pick the next style letter after the highest style in ``lines`` (A→B→C→D→E→F→A)."""
-        letters = ["A", "B", "C", "D", "E", "F"]
-        for k in sorted(self.header.styles.keys()):
-            ku = k.upper()
-            if ku not in letters:
-                letters.append(ku)
+        """Pick the next style letter after the highest style in ``lines`` across defined styles (min A..D)."""
+        defined = {k.upper() for k in self.header.styles.keys() if k}
+        pool = defined if len(defined) >= 2 else (defined | {"A", "B", "C", "D"})
+        letters = sorted(pool, key=style_letter_to_index)
         if not lines:
-            return "B"
+            return letters[1]
         used = {(ln.style or "A").upper() for ln in lines}
         indices = [letters.index(st) for st in used if st in letters]
         if not indices:
-            return "B"
+            return letters[1]
         return letters[(max(indices) + 1) % len(letters)]
 
     def duplicate_line(
@@ -2038,10 +2123,12 @@ class KbpProject:
         src = page.lines[line_idx]
         new_line = deepcopy(src)
         if target_style is not None:
-            new_line.style = target_style
-        if shift_cs:
+            new_line.style = target_style.lower() if src.is_fixed else target_style.upper()
+        if shift_cs and not new_line.is_spacer:
             new_line.shift(shift_cs)
         page.lines.insert(line_idx + 1, new_line)
+        if self.duet_mode:
+            self.apply_duet_zone_offsets()
         return new_line
 
     def move_line(
@@ -2068,8 +2155,8 @@ class KbpProject:
                     page.lines[line_idx],
                     page.lines[line_idx - 1],
                 )
-                return (page_idx, line_idx - 1)
-            if page_idx > 0:
+                res = (page_idx, line_idx - 1)
+            elif page_idx > 0:
                 prev_page = self.pages[page_idx - 1]
                 line = page.lines.pop(0)
                 prev_page.lines.append(line)
@@ -2077,8 +2164,12 @@ class KbpProject:
                 new_l_idx = len(prev_page.lines) - 1
                 if not page.lines:
                     self.pages.pop(page_idx)
-                return (new_p_idx, new_l_idx)
-            return None
+                res = (new_p_idx, new_l_idx)
+            else:
+                return None
+            if self.duet_mode:
+                self.apply_duet_zone_offsets()
+            return res
 
         # delta > 0
         if line_idx + 1 < len(page.lines):
@@ -2086,8 +2177,8 @@ class KbpProject:
                 page.lines[line_idx + 1],
                 page.lines[line_idx],
             )
-            return (page_idx, line_idx + 1)
-        if page_idx + 1 < len(self.pages):
+            res = (page_idx, line_idx + 1)
+        elif page_idx + 1 < len(self.pages):
             next_page = self.pages[page_idx + 1]
             line = page.lines.pop(line_idx)
             next_page.lines.insert(0, line)
@@ -2096,8 +2187,12 @@ class KbpProject:
                 new_p_idx = page_idx
             else:
                 new_p_idx = page_idx + 1
-            return (new_p_idx, 0)
-        return None
+            res = (new_p_idx, 0)
+        else:
+            return None
+        if self.duet_mode:
+            self.apply_duet_zone_offsets()
+        return res
 
     def duplicate_page(
         self,
@@ -2131,13 +2226,19 @@ class KbpProject:
 
         if target_style is not None:
             for line in new_page.lines:
-                line.style = target_style
+                if line.is_spacer:
+                    continue
+                line.style = target_style.lower() if line.is_fixed else target_style.upper()
 
         if not in_place:
             ideal_start = max(0, new_page.first_syl_start - lead_in_cs)
             prev_line_start = 0
             for i, line in enumerate(new_page.lines):
-                prev_row_clear = (src.lines[i].display_end + 1) if i < len(src.lines) else 0
+                if line.is_spacer:
+                    line.display_start = 0
+                    line.display_end = 0
+                    continue
+                prev_row_clear = (src.lines[i].display_end + 1) if (i < len(src.lines) and not src.lines[i].is_spacer) else 0
                 line.display_start = max(ideal_start, prev_row_clear, prev_line_start)
                 if line.display_start > line.first_syl_start:
                     line.display_start = line.first_syl_start
@@ -2146,6 +2247,8 @@ class KbpProject:
                     line.display_end = line.last_syl_end + clear_hold_cs
 
         self.pages.insert(src_idx + 1, new_page)
+        if self.duet_mode:
+            self.apply_duet_zone_offsets()
         return new_page
 
     def add_line(
@@ -2168,9 +2271,15 @@ class KbpProject:
         insert_at = max(0, min(len(page.lines), after_line_idx + 1))
 
         if start_cs is None:
-            if 0 <= after_line_idx < len(page.lines) and page.lines[after_line_idx].syllables:
-                t0 = page.lines[after_line_idx].last_syl_end + 10
-            elif page.lines:
+            anchor_end: Optional[int] = None
+            for idx in range(min(after_line_idx, len(page.lines) - 1), -1, -1):
+                cand = page.lines[idx]
+                if not cand.is_spacer and cand.syllables:
+                    anchor_end = cand.last_syl_end
+                    break
+            if anchor_end is not None:
+                t0 = anchor_end + 10
+            elif page.non_spacer_lines:
                 t0 = page.last_syl_end + 10
             else:
                 t0 = 100
@@ -2223,6 +2332,8 @@ class KbpProject:
         del page.lines[line_idx]
         if not page.lines and len(self.pages) > 1:
             del self.pages[page_idx]
+        if self.duet_mode:
+            self.apply_duet_zone_offsets()
         return True
 
     def add_page(
@@ -2292,6 +2403,8 @@ class KbpProject:
         new_page = Page(lines=page.lines[cut:])
         page.lines = page.lines[:cut]
         self.pages.insert(page_idx + 1, new_page)
+        if self.duet_mode:
+            self.apply_duet_zone_offsets()
         return True
 
     def join_pages(self, page_idx: int) -> bool:
@@ -2480,17 +2593,21 @@ class KbpProject:
                 for k, i in enumerate(b_idx):
                     slot_for[i] = b_start + k
             else:
-                # A, B, and C all present on the same page
+                # A, B, and C all present on the same page: preserve reading order top-to-bottom
                 for k, i in enumerate(a_idx):
                     slot_for[i] = k
                 top_free = max(0, 3 - len(a_idx))
+                bot_free = max(0, 3 - len(b_idx))
                 if c_idx[0] < b_idx[0] and top_free > 0:
                     c_top = c_idx[:top_free]
                     c_bot = c_idx[top_free:]
+                elif len(c_idx) <= bot_free:
+                    c_top = []
+                    c_bot = c_idx
                 else:
-                    bot_free = max(0, 3 - len(b_idx))
-                    c_bot = c_idx[:bot_free]
-                    c_top = c_idx[bot_free:]
+                    top_take = min(top_free, len(c_idx) - bot_free)
+                    c_top = c_idx[:top_take]
+                    c_bot = c_idx[top_take:]
                 for k, i in enumerate(c_top):
                     slot_for[i] = len(a_idx) + k
                 bot_combined = sorted(b_idx + c_bot)
@@ -2684,33 +2801,14 @@ class KbpProject:
                 and page.timed_lines
                 and page.first_syl_start <= prev_page.last_syl_end + 250
             )
-
-            prev_line_start = 0
-            prev_zone_start: Dict[str, int] = {"top": 0, "bottom": 0}
-            for l_idx, line in enumerate(page.lines):
-                if line.is_spacer:
-                    line.display_start = 0
-                    line.display_end = 0
-                    continue
-                row_clear = self._prior_pages_row_clear_constraint(p_idx, l_idx)
-                if self.duet_mode:
-                    z = self.line_duet_zone(l_idx, line)
-                    line_ideal = ideal_start
-                    if allow_call_response_pull and z not in prev_zones and prev_page is not None:
-                        line_ideal = min(line_ideal, prev_page.display_start)
-                    start = max(line_ideal, row_clear, prev_zone_start[z])
-                else:
-                    start = max(ideal_start, row_clear, prev_line_start)
-                # Never appear after the line's own first syllable (or the next timed line for fixed labels)
-                cap = self._fixed_line_start_cap(page, l_idx) if line.is_fixed else line.first_syl_start
-                start = min(start, cap)
-                line.display_start = max(0, start)
-                if line.display_end < line.display_start:
-                    line.display_end = line.display_start
-                if self.duet_mode:
-                    prev_zone_start[self.line_duet_zone(l_idx, line)] = line.display_start
-                else:
-                    prev_line_start = line.display_start
+            self._assign_page_display_starts(
+                p_idx,
+                page,
+                ideal_start=ideal_start,
+                allow_call_response_pull=allow_call_response_pull,
+                prev_page=prev_page,
+                prev_zones=prev_zones,
+            )
 
     def is_optimized_lead_in_page(
         self,
@@ -2777,23 +2875,49 @@ class KbpProject:
 
         for p_idx in optimized_pages:
             page = self.pages[p_idx]
-            ideal_start = max(0, page.first_syl_start - optimized_lead_in_cs)
-            prev_line_start = 0
-            prev_zone_start: Dict[str, int] = {"top": 0, "bottom": 0}
-            for l_idx, line in enumerate(page.lines):
-                if line.is_spacer:
-                    line.display_start = 0
-                    line.display_end = 0
-                    continue
-                row_clear = self._prior_pages_row_clear_constraint(p_idx, l_idx)
-                z_prev = prev_zone_start[self.line_duet_zone(l_idx, line)] if self.duet_mode else prev_line_start
-                start = max(ideal_start, row_clear, z_prev)
-                cap = self._fixed_line_start_cap(page, l_idx) if line.is_fixed else line.first_syl_start
-                start = min(start, cap)
-                line.display_start = max(0, start)
-                if self.duet_mode:
-                    prev_zone_start[self.line_duet_zone(l_idx, line)] = line.display_start
-                else:
-                    prev_line_start = line.display_start
+            self._assign_page_display_starts(
+                p_idx,
+                page,
+                ideal_start=max(0, page.first_syl_start - optimized_lead_in_cs),
+                allow_call_response_pull=False,
+                prev_page=None,
+                prev_zones=set(),
+            )
 
         return optimized_pages
+
+    def _assign_page_display_starts(
+        self,
+        p_idx: int,
+        page: Page,
+        *,
+        ideal_start: int,
+        allow_call_response_pull: bool,
+        prev_page: Optional[Page],
+        prev_zones: Set[str],
+    ) -> None:
+        prev_line_start = 0
+        prev_zone_start: Dict[str, int] = {"top": 0, "bottom": 0}
+        for l_idx, line in enumerate(page.lines):
+            if line.is_spacer:
+                line.display_start = 0
+                line.display_end = 0
+                continue
+            row_clear = self._prior_pages_row_clear_constraint(p_idx, l_idx)
+            if self.duet_mode:
+                z = self.line_duet_zone(l_idx, line)
+                line_ideal = ideal_start
+                if allow_call_response_pull and z not in prev_zones and prev_page is not None:
+                    line_ideal = min(line_ideal, prev_page.display_start)
+                start = max(line_ideal, row_clear, prev_zone_start[z])
+            else:
+                start = max(ideal_start, row_clear, prev_line_start)
+            cap = self._fixed_line_start_cap(page, l_idx) if line.is_fixed else line.first_syl_start
+            start = min(start, cap)
+            line.display_start = max(0, start)
+            if line.display_end < line.display_start:
+                line.display_end = line.display_start
+            if self.duet_mode:
+                prev_zone_start[self.line_duet_zone(l_idx, line)] = line.display_start
+            else:
+                prev_line_start = line.display_start

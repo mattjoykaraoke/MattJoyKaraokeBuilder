@@ -4,8 +4,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+from .model import read_kbp_text
+from .video_export import find_external_exe, kill_process_tree
 
 
 def default_local_lyric_splitter_candidates() -> List[Path]:
@@ -29,16 +33,8 @@ def find_local_lyric_splitter_exe(
     Locate Local Lyric Splitter.exe, checking any saved user path first,
     then standard install paths. Returns None if not found.
     """
-    if configured_path:
-        p = Path(configured_path)
-        if p.is_file():
-            return p
-
     search_list = candidates if candidates is not None else default_local_lyric_splitter_candidates()
-    for cand in search_list:
-        if cand.is_file():
-            return cand
-    return None
+    return find_external_exe(configured_path, search_list, exe_names=("Local Lyric Splitter.exe",))
 
 
 def build_lls_cli_command(
@@ -76,12 +72,7 @@ def read_lls_output_lyrics(out_dir: str | Path) -> str:
         raise RuntimeError("Local Lyric Splitter exited without generating a .txt lyrics file.")
 
     txt_path = txt_files[0]
-    raw = txt_path.read_bytes()
-    try:
-        content = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        content = raw.decode("cp1252", errors="replace")
-
+    content = read_kbp_text(txt_path, allow_bom=True)
     content = content.replace("\r\n", "\n").replace("\r", "\n")
 
     if not content.strip():
@@ -96,12 +87,13 @@ def run_local_lyric_splitter(
     audio_path: str = "",
     timeout_sec: float = 120.0,
     process_holder: Optional[Dict[str, Any]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> str:
     """
     Run Local Lyric Splitter silently via CLI to fetch, clean, and syllable-split lyrics.
     Returns the resulting slash-delimited lyrics text.
     """
-    exe = Path(exe_path)
+    exe = Path(exe_path).resolve()
     if not exe.is_file():
         raise FileNotFoundError(f"Local Lyric Splitter executable not found:\n{exe}")
 
@@ -110,10 +102,17 @@ def run_local_lyric_splitter(
     if not artist_clean or not song_clean:
         raise ValueError("Both Artist and Title are required to run Local Lyric Splitter.")
 
+    resolved_audio = ""
+    if audio_path and audio_path.strip():
+        ap = Path(audio_path.strip())
+        resolved_audio = str(ap.resolve()) if ap.exists() else audio_path.strip()
+
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
     with tempfile.TemporaryDirectory(prefix="kbp_lls_") as tmp_dir:
-        cmd = build_lls_cli_command(exe, artist_clean, song_clean, tmp_dir, audio_path=audio_path)
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Local Lyric Splitter was cancelled.")
+        cmd = build_lls_cli_command(exe, artist_clean, song_clean, tmp_dir, audio_path=resolved_audio)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -126,18 +125,26 @@ def run_local_lyric_splitter(
         )
         if process_holder is not None:
             process_holder["proc"] = proc
+        if cancel_event and cancel_event.is_set():
+            kill_process_tree(proc)
 
         try:
             stdout, stderr = proc.communicate(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
             raise RuntimeError(
                 f"Local Lyric Splitter timed out after {int(timeout_sec)} seconds."
             ) from None
         finally:
             if process_holder is not None:
                 process_holder.pop("proc", None)
+
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Local Lyric Splitter was cancelled.")
 
         if proc.returncode != 0:
             detail = "\n".join(part.strip() for part in (stderr, stdout) if part and part.strip()).strip()

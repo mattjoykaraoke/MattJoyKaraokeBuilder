@@ -41,10 +41,8 @@ from ..model import (
     DEFAULT_KBP_STYLE_NAMES,
     DUET_KBP_STYLE_NAMES,
     MAX_KBP_STYLES,
-    KbpExtendedPalette,
     KbpHeader,
     KbpStyle,
-    KbpStyleExtendedColors,
     kbs12_to_rgb,
     next_available_style_up,
     rgb_to_12bit_hex,
@@ -928,7 +926,6 @@ class ProjectSettingsDialog(QDialog):
 
         self._bg_color_btn = QPushButton("", card)
         self._bg_color_btn.setFixedSize(42, 22)
-        self._bg_color_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._bg_color_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._bg_color_btn.setToolTip("Click to change the 16:9 background color (exported via kbputils_background_1.0)")
         self._bg_color_btn.clicked.connect(self._on_pick_background_color)
@@ -940,11 +937,10 @@ class ProjectSettingsDialog(QDialog):
         bg_row.addStretch(1)
 
         self._extended_palette_cb = QCheckBox("Extended Palette (24-bit)", card)
-        self._extended_palette_cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._extended_palette_cb.setChecked(bool(self._header.extended_palette.enabled))
         self._extended_palette_cb.setToolTip(
             "Off = KBS Compatibility Mode (12-bit 0–15 RGB).\n"
-            "On = Full 24-bit RGB saved in .mjkp && exported verbatim to .ass (closest 12-bit saved in .kbp)."
+            "On = Full 24-bit RGB saved in .mjkp & exported verbatim to .ass (closest 12-bit saved in .kbp)."
         )
         self._extended_palette_cb.toggled.connect(self._on_extended_palette_toggled)
         bg_row.addWidget(self._extended_palette_cb)
@@ -1326,13 +1322,14 @@ class ProjectSettingsDialog(QDialog):
                 "KBS Compatibility Mode (12-bit RGB 0–15): colors match identically across .kbp, 16:9 preview, and .ass."
             )
         self._revert_colors_btn.setEnabled(self.has_appearance_changes())
-        if self.isVisible():
-            self._update_styles_scroll_height()
 
     def _revert_colors_to_original(self) -> None:
         cur_margins = self.margins()
         self._header = deepcopy(self._orig_header)
         self._header.margins = cur_margins
+        # Keep previously deleted styles removed so reverting colors doesn't resurrect them
+        for rem_lt in list(self._removed_styles):
+            self._header.remove_style(rem_lt)
         for lt in list(self._style_name_edits.keys()):
             self._refresh_style_row_appearance(lt)
         self._refresh_palette_controls()
@@ -1552,7 +1549,7 @@ class ProjectSettingsDialog(QDialog):
                 continue
             orig_st = self._orig_header.styles.get(lt)
             if orig_st is None:
-                continue
+                return True
             if (
                 st.font_name != orig_st.font_name
                 or st.font_size != orig_st.font_size
@@ -1603,9 +1600,9 @@ class ProjectSettingsDialog(QDialog):
 
     def _update_styles_state(self) -> None:
         has_empty = any(
-            lt in self._orig_header.styles
-            and lt not in self._removed_styles
+            lt not in self._removed_styles
             and not sanitize_style_name(ed.text())
+            and (lt in self._orig_header.styles or lt in self._header.styles)
             for lt, ed in self._style_name_edits.items()
         )
         if has_empty:
@@ -1619,7 +1616,9 @@ class ProjectSettingsDialog(QDialog):
 
         self._add_style_btn.setEnabled(self._next_available_style_letter() is not None)
         self._revert_colors_btn.setEnabled(self.has_appearance_changes())
-        if self.isVisible():
+        cur_row_count = len(self._style_name_edits)
+        if self.isVisible() and cur_row_count != getattr(self, "_last_scroll_row_count", -1):
+            self._last_scroll_row_count = cur_row_count
             self._update_styles_scroll_height()
 
         can_reset = any(

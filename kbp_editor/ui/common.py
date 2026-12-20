@@ -1,16 +1,119 @@
 from __future__ import annotations
 
 import sys
+import weakref
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 import numpy as np
-from PySide6.QtCore import Qt, QLineF
+from PySide6.QtCore import QLineF, QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+from .. import APP_SETTINGS_APP, APP_SETTINGS_ORG
 from ..audio import WaveformData
 from ..model import KbpHeader, KbpStyle
+
+
+def make_app_settings() -> QSettings:
+    """Return the canonical QSettings instance for Matt Joy Karaoke Builder."""
+    return QSettings(APP_SETTINGS_ORG, APP_SETTINGS_APP)
+
+
+def escape_qt_mnemonic(text: str) -> str:
+    """Escape literal ampersands for Qt widgets/actions that interpret '&' as a mnemonic."""
+    return str(text).replace("&", "&&")
+
+
+def nice_time_step_cs(px_per_cs: float) -> int:
+    """Choose a readable major time-ruler tick interval (in centiseconds) for `px_per_cs`."""
+    candidates = [10, 25, 50, 100, 200, 500, 1000, 1500, 3000, 6000]
+    for c in candidates:
+        if c * px_per_cs >= 70:
+            return c
+    return 6000
+
+
+def paint_time_grid_and_ruler(
+    painter: QPainter,
+    *,
+    x_offset: int,
+    width: int,
+    ruler_h: int,
+    total_h: int,
+    scroll_left_cs: float,
+    px_per_cs: float,
+    clip_left: Optional[float] = None,
+    clip_right: Optional[float] = None,
+    draw_minor_grid: bool = False,
+) -> None:
+    """Shared time-ruler and vertical grid-line renderer used by timeline canvases."""
+    view_w = max(0, width - x_offset)
+    if view_w <= 0 or px_per_cs <= 0:
+        return
+    step_cs = nice_time_step_cs(px_per_cs)
+    end_cs = scroll_left_cs + view_w / px_per_cs
+
+    left_cs = scroll_left_cs
+    right_cs = end_cs
+    if clip_left is not None and clip_right is not None:
+        left_cs = max(scroll_left_cs, scroll_left_cs + (clip_left - x_offset) / px_per_cs - step_cs)
+        right_cs = min(end_cs, scroll_left_cs + (clip_right - x_offset) / px_per_cs + step_cs)
+
+    painter.save()
+    painter.setClipRect(x_offset, 0, view_w, total_h)
+    painter.setFont(QFont("Segoe UI", 8))
+    painter.fillRect(x_offset, 0, view_w, ruler_h, QColor(24, 28, 35))
+    painter.setPen(QColor(52, 59, 72))
+    painter.drawLine(x_offset, ruler_h - 1, width, ruler_h - 1)
+
+    first_tick = max(0, int(left_cs // step_cs) * step_cs)
+    minor_step = step_cs // 2 if (draw_minor_grid and step_cs >= 50) else 0
+    if minor_step > 0:
+        painter.setPen(QPen(QColor(34, 38, 46), 1))
+        mt = max(0, int(left_cs // minor_step) * minor_step)
+        while mt <= right_cs + minor_step:
+            mx = x_offset + (mt - scroll_left_cs) * px_per_cs
+            if mx >= x_offset - 1 and mx <= width + 1:
+                painter.drawLine(QLineF(mx, ruler_h, mx, total_h))
+            mt += minor_step
+
+    grid_pen = QPen(QColor(42, 47, 57), 1)
+    tick_pen = QPen(QColor(150, 162, 180), 1)
+    t = first_tick
+    while t <= right_cs + step_cs:
+        x = x_offset + (t - scroll_left_cs) * px_per_cs
+        if x >= x_offset - 60 and x <= width + 60:
+            painter.setPen(grid_pen)
+            painter.drawLine(QLineF(x, ruler_h, x, total_h))
+            painter.setPen(tick_pen)
+            painter.drawLine(QLineF(x, ruler_h - 6, x, ruler_h))
+            painter.drawText(QRectF(x + 3, 2, 72, ruler_h - 4), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, format_time_cs(t, pad_minutes=True, precision=0 if step_cs >= 100 else 1))
+        t += step_cs
+    painter.restore()
+
+
+def repaint_playhead_strip(
+    widget: QWidget,
+    old_x: float,
+    new_x: float,
+    *,
+    min_x: float = 0.0,
+    pad: int = 8,
+) -> None:
+    """Repaint only narrow vertical strips around old/new playhead X positions."""
+    if abs(new_x - old_x) < 0.25:
+        return
+    w = widget.width()
+    h = widget.height()
+    if w <= 0 or h <= 0:
+        return
+    if old_x >= min_x - pad and old_x <= w + pad:
+        ox = max(0, int(old_x) - pad)
+        widget.update(ox, 0, min(w - ox, pad * 2 + 2), h)
+    if new_x >= min_x - pad and new_x <= w + pad:
+        nx = max(0, int(new_x) - pad)
+        widget.update(nx, 0, min(w - nx, pad * 2 + 2), h)
 
 
 VIDEO_LOGICAL_W = 1920.0
@@ -171,18 +274,26 @@ def format_time_cs(
     precision: int = 2,
 ) -> str:
     """Format centiseconds into MM:SS.xx (with optional '(N cs)' suffix)."""
-    sec = max(0.0, float(cs)) / 100.0
-    mins = int(sec // 60)
-    rem = sec % 60
-    min_str = f"{mins:02d}" if pad_minutes else f"{mins}"
+    clamped = max(0.0, float(cs))
     if precision <= 0:
-        time_str = f"{min_str}:{int(rem):02d}"
+        total_units = int(round(clamped / 100.0))
+        mins, secs = divmod(total_units, 60)
+        min_str = f"{mins:02d}" if pad_minutes else f"{mins}"
+        time_str = f"{min_str}:{secs:02d}"
     elif precision == 1:
-        time_str = f"{min_str}:{rem:04.1f}"
+        total_tenths = int(round(clamped / 10.0))
+        mins, rem_tenths = divmod(total_tenths, 600)
+        secs, tenths = divmod(rem_tenths, 10)
+        min_str = f"{mins:02d}" if pad_minutes else f"{mins}"
+        time_str = f"{min_str}:{secs:02d}.{tenths}"
     else:
-        time_str = f"{min_str}:{rem:05.2f}"
+        total_cs = int(round(clamped))
+        mins, rem_cs = divmod(total_cs, 6000)
+        secs, frac = divmod(rem_cs, 100)
+        min_str = f"{mins:02d}" if pad_minutes else f"{mins}"
+        time_str = f"{min_str}:{secs:02d}.{frac:02d}"
     if include_cs_suffix:
-        return f"{time_str} ({int(round(cs))} cs)"
+        return f"{time_str} ({int(round(clamped))} cs)"
     return time_str
 
 
@@ -265,7 +376,7 @@ def draw_waveform_layer(
     half_ratio: float = 0.45,
 ) -> None:
     """Vectorized NumPy peak-envelope bar renderer shared across all timeline and minimap widgets."""
-    if wf is None or len(wf.peaks) == 0 or width <= 0 or height <= 0:
+    if wf is None or len(wf.peaks) == 0 or wf.buckets_per_sec <= 0 or width <= 0 or height <= 0:
         return
     peaks = wf.peaks
     n = len(peaks)
@@ -312,10 +423,14 @@ class WaveformTileCache:
         self._tile_start_cs: float = 0.0
         self._tile_span_cs: float = 0.0
         self._tile_key: Optional[Tuple] = None
+        self._last_main_ref: Optional[weakref.ref[WaveformData]] = None
+        self._last_vocal_ref: Optional[weakref.ref[WaveformData]] = None
 
     def invalidate(self) -> None:
         self._tile_pm = None
         self._tile_key = None
+        self._last_main_ref = None
+        self._last_vocal_ref = None
 
     def paint(
         self,
@@ -335,20 +450,31 @@ class WaveformTileCache:
         if width <= 0 or height <= 0 or (main_wf is None and vocal_wf is None):
             return False
 
+        dev = painter.device()
+        dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None and hasattr(dev, "devicePixelRatioF") else 1.0
         span_cs = width / max(1e-6, px_per_cs)
         margin_cs = 8.0 / max(1e-6, px_per_cs)
-        key = (height, round(px_per_cs, 5), id(main_wf), id(vocal_wf), self._step_px)
+        main_same = (main_wf is None and self._last_main_ref is None) or (
+            main_wf is not None and self._last_main_ref is not None and self._last_main_ref() is main_wf
+        )
+        vocal_same = (vocal_wf is None and self._last_vocal_ref is None) or (
+            vocal_wf is not None and self._last_vocal_ref is not None and self._last_vocal_ref() is vocal_wf
+        )
+        key = (height, round(px_per_cs, 5), round(dpr, 2), self._step_px)
         need_rebuild = (
             self._tile_pm is None
-            or self._tile_pm.width() < width
+            or not main_same
+            or not vocal_same
+            or int(round(self._tile_pm.width() / max(1.0, self._tile_pm.devicePixelRatio()))) < width
             or self._tile_key != key
             or (scroll_left_cs - margin_cs) < self._tile_start_cs
             or (scroll_left_cs + span_cs + margin_cs) > (self._tile_start_cs + self._tile_span_cs)
         )
         if need_rebuild:
-            tile_w = max(width * 3, 1200)
+            tile_w = min(max(width * 3, 1200), max(width, 6000))
             tile_start = scroll_left_cs - span_cs * 0.75
-            pm = QPixmap(tile_w, height)
+            pm = QPixmap(max(1, int(round(tile_w * dpr))), max(1, int(round(height * dpr))))
+            pm.setDevicePixelRatio(dpr)
             pm.fill(QColor(15, 17, 22))
             p = QPainter(pm)
             p.setPen(QColor(45, 50, 60))
@@ -382,15 +508,18 @@ class WaveformTileCache:
             self._tile_start_cs = tile_start
             self._tile_span_cs = tile_w / max(1e-6, px_per_cs)
             self._tile_key = key
+            self._last_main_ref = weakref.ref(main_wf) if main_wf is not None else None
+            self._last_vocal_ref = weakref.ref(vocal_wf) if vocal_wf is not None else None
 
         if self._tile_pm is not None:
+            pm_logical_w = int(round(self._tile_pm.width() / max(1.0, self._tile_pm.devicePixelRatio())))
             src_x = max(
                 0,
                 min(
-                    self._tile_pm.width() - width,
+                    pm_logical_w - width,
                     int(round((scroll_left_cs - self._tile_start_cs) * px_per_cs)),
                 ),
             )
-            painter.drawPixmap(0, top, self._tile_pm, src_x, 0, width, height)
+            painter.drawPixmap(QRectF(0, top, width, height), self._tile_pm, QRectF(src_x * dpr, 0, width * dpr, height * dpr))
             return True
         return False

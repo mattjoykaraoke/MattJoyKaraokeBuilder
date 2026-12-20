@@ -102,12 +102,16 @@ def test_preview_canvas_does_not_autoshrink_and_respects_guides_and_ignore():
     w = float(canvas.width())
     h = float(canvas.height())
     scale = w / 1920.0
-    _pm_s, _pm_s2, _xs, syl_widths_short, overflow_short = canvas._get_line_render(
-        proj.pages[0].lines[0], 0, 2, w, h, scale, 0.0, 0.0, 1.0
+    _pm_s, _pm_s2, _dx_s, _dy_s, xs_s, end_xs_s, _pad_s = canvas._get_line_render(
+        proj.pages[0].lines[0], 0, w, h, scale, 0.0, 0.0, 1.0
     )
-    _pm_l, _pm_l2, _xl, syl_widths_long, overflow_long = canvas._get_line_render(
-        proj.pages[0].lines[1], 1, 2, w, h, scale, 0.0, 0.0, 1.0
+    overflow_short = any(canvas._last_render_flags)
+    syl_widths_short = [ex - xs_s for ex in end_xs_s]
+    _pm_l, _pm_l2, _dx_l, _dy_l, xs_l, end_xs_l, _pad_l = canvas._get_line_render(
+        proj.pages[0].lines[1], 1, w, h, scale, 0.0, 0.0, 1.0
     )
+    overflow_long = any(canvas._last_render_flags)
+    syl_widths_long = [ex - xs_l for ex in end_xs_l]
 
     assert overflow_short is False
     assert overflow_long is True
@@ -154,7 +158,7 @@ def test_floating_preview_hud_click_and_button_toggle_guides(tmp_path, monkeypat
     ini_path = str(tmp_path / "preview_settings.ini")
     monkeypatch.setattr(
         pw_mod,
-        "QSettings",
+        "make_app_settings",
         lambda *_args, **_kwargs: QSettings(ini_path, QSettings.Format.IniFormat),
     )
 
@@ -364,8 +368,8 @@ def test_preview_canvas_oversized_progress_bar_renders_on_fixed_row_grid():
     w = float(canvas.width())
     h = float(canvas.height())
     scale = w / 1920.0
-    unwiped_pm, wiped_pm, _xs, _syl_widths, _overflow = canvas._get_line_render(
-        proj.pages[0].lines[1], 1, 2, w, h, scale, 0.0, 0.0, 1.0
+    unwiped_pm, wiped_pm, _dx, _dy, _xs, _end_xs, _pad = canvas._get_line_render(
+        proj.pages[0].lines[1], 1, w, h, scale, 0.0, 0.0, 1.0
     )
 
     for pm in (unwiped_pm, wiped_pm):
@@ -463,8 +467,10 @@ def test_preview_canvas_vertical_overflow_and_margin_updates():
 
     w, h = float(canvas.width()), float(canvas.height())
     scale = w / 1920.0
-    _pm5, _pm5w, x5, _sw5, over5 = canvas._get_line_render(proj.pages[0].lines[5], 5, 7, w, h, scale, 0.0, 0.0, 1.0)
-    _pm6, _pm6w, x6, _sw6, over6 = canvas._get_line_render(proj.pages[0].lines[6], 6, 7, w, h, scale, 0.0, 0.0, 1.0)
+    _pm5, _pm5w, _dx5, _dy5, x5, _end5, _pad5 = canvas._get_line_render(proj.pages[0].lines[5], 5, w, h, scale, 0.0, 0.0, 1.0)
+    over5 = any(canvas._last_render_flags)
+    _pm6, _pm6w, _dx6, _dy6, x6, _end6, _pad6 = canvas._get_line_render(proj.pages[0].lines[6], 6, w, h, scale, 0.0, 0.0, 1.0)
+    over6 = any(canvas._last_render_flags)
     assert over5 is False
     assert over6 is True
 
@@ -476,9 +482,10 @@ def test_preview_canvas_vertical_overflow_and_margin_updates():
     proj.pages[0].lines[6].align = "L"
     proj.header.set_margins(10, 2, 7, 0)
     canvas.invalidate_cache()
-    _pm6_new, _pm6w_new, x6_new, _sw6_new, over6_new = canvas._get_line_render(
-        proj.pages[0].lines[6], 6, 7, w, h, scale, 0.0, 0.0, 1.0
+    _pm6_new, _pm6w_new, _dx6n, _dy6n, x6_new, _end6n, _pad6n = canvas._get_line_render(
+        proj.pages[0].lines[6], 6, w, h, scale, 0.0, 0.0, 1.0
     )
+    over6_new = any(canvas._last_render_flags)
     assert over6_new is False
     assert x6_new == pytest.approx((6.0 + 10.0) * (1920.0 / 300.0) * scale, abs=0.5)
 
@@ -816,7 +823,7 @@ def test_wiping_settings_dialog_define_style_e_and_add_style_g(monkeypatch, tmp_
         ass_txt = out_ass.read_text(encoding="utf_8_sig")
         assert "Style: Style05_Harmony," in ass_txt
         assert "Style: Style07_Guitar Solo," in ass_txt
-        assert "Dialogue: 0,0:00:00.80,0:00:04.80,Style05_Harmony," in ass_txt
+        assert "Dialogue: 0,0:00:01.00,0:00:05.00,Style05_Harmony," in ass_txt
 
         undone = history.undo()
         assert undone is not None
@@ -1162,9 +1169,10 @@ def test_project_settings_style_editor_preview_revert_and_typeface_warnings(tmp_
         img = QImage(640, 360, QImage.Format.Format_ARGB32)
         canvas.render(img)
         assert img.pixelColor(630, 350).getRgb()[:3] == (12, 34, 56)
-        pm_u, pm_w, _xs, _sw, over_u = canvas._get_line_render(
-            proj.pages[0].lines[5], 5, 6, 640.0, 360.0, 640.0 / 1920.0, 0.0, 0.0, 1.0
+        pm_u, pm_w, _dxu, _dyu, _xs, _end_xs, _pad = canvas._get_line_render(
+            proj.pages[0].lines[5], 5, 640.0, 360.0, 640.0 / 1920.0, 0.0, 0.0, 1.0
         )
+        over_u = any(canvas._last_render_flags)
         assert over_u is True
         img_u = pm_u.toImage()
         img_w = pm_w.toImage()
@@ -1196,8 +1204,8 @@ def test_mainwindow_option1_sibling_and_standalone_mjkp_workflow(tmp_path, monke
 
     settings_ini = str(tmp_path / "mw_settings.ini")
     reg_path = tmp_path / "saved_projects.json"
-    monkeypatch.setattr(mw_mod, "QSettings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
-    monkeypatch.setattr(tsv_mod, "QSettings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(mw_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(tsv_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
     monkeypatch.setattr(
         mw_mod,
         "register_saved_project",

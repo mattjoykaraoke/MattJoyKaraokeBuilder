@@ -140,8 +140,8 @@ def test_preview_and_finishing_outline_wipe_toggles_stay_synced(tmp_path: Path, 
 
     settings_ini = str(tmp_path / "mw_settings.ini")
     reg_path = tmp_path / "saved_projects.json"
-    monkeypatch.setattr(mw_mod, "QSettings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
-    monkeypatch.setattr(tsv_mod, "QSettings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(mw_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(tsv_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
     monkeypatch.setattr(
         mw_mod,
         "register_saved_project",
@@ -169,7 +169,7 @@ def test_preview_and_finishing_outline_wipe_toggles_stay_synced(tmp_path: Path, 
 
         # Grab wiped pixmap with outline wipe OFF
         pm_off = win.preview_win.canvas._get_line_render(
-            proj.pages[0].lines[0], 0, 1, 512.0, 288.0, 512.0 / 1920.0, 0.0, 0.0, 1.0
+            proj.pages[0].lines[0], 0, 512.0, 288.0, 512.0 / 1920.0, 0.0, 0.0, 1.0
         )[1].toImage()
 
         # Toggle from the 16:9 preview button -> updates project + Finishing checkbox
@@ -178,7 +178,7 @@ def test_preview_and_finishing_outline_wipe_toggles_stay_synced(tmp_path: Path, 
         assert win.finishing_view._outline_wipe_cb.isChecked() is True
 
         pm_on = win.preview_win.canvas._get_line_render(
-            proj.pages[0].lines[0], 0, 1, 512.0, 288.0, 512.0 / 1920.0, 0.0, 0.0, 1.0
+            proj.pages[0].lines[0], 0, 512.0, 288.0, 512.0 / 1920.0, 0.0, 0.0, 1.0
         )[1].toImage()
         assert pm_off != pm_on
 
@@ -232,7 +232,7 @@ def test_ffmpeg_libass_renders_distinct_outline_wipe_colors(tmp_path: Path):
             "-map",
             "[s1]",
             "-ss",
-            "2.2",
+            "2.4",
             "-frames:v",
             "1",
             "-y",

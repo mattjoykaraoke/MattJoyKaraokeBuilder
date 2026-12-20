@@ -20,13 +20,19 @@ from .model import (
     Page,
     SEPARATOR,
     Syllable,
+    atomic_write_bytes,
+    atomic_write_text,
     encode_syllable_underscores,
     extract_kbp_header_lines,
     normalize_syllable_underscores,
     parse_line_to_syllables,
     read_kbp_text,
+    rgb_to_12bit_hex,
 )
 from .themes import ThemeStore, apply_theme_to_header
+
+_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
 DEFAULT_KBP_HEADER_LINES: List[str] = [
@@ -293,22 +299,15 @@ class TapSyncDraft:
         return "Untitled Draft"
 
     def default_archive_filename(self) -> str:
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", self.display_name).strip("_")[:48] or "draft"
-        return f"{slug}_{self.draft_id}.mjkp"
+        slug = _SLUG_RE.sub("_", self.display_name).strip("_")[:48] or "draft"
+        safe_id = _SAFE_ID_RE.sub("", str(self.draft_id))[:16] or "draft"
+        return f"{slug}_{safe_id}.mjkp"
 
     def flat_lines(self) -> List[Tuple[int, int, TapLine]]:
         out: List[Tuple[int, int, TapLine]] = []
         for p_idx, page in enumerate(self.pages):
             for l_idx, line in enumerate(page.lines):
                 out.append((p_idx, l_idx, line))
-        return out
-
-    def flat_syllables(self) -> List[Tuple[int, int, int, TapSyllable]]:
-        out: List[Tuple[int, int, int, TapSyllable]] = []
-        for p_idx, page in enumerate(self.pages):
-            for l_idx, line in enumerate(page.lines):
-                for s_idx, syl in enumerate(line.syllables):
-                    out.append((p_idx, l_idx, s_idx, syl))
         return out
 
     def total_syllables(self) -> int:
@@ -330,11 +329,20 @@ class TapSyncDraft:
     def can_save_as_unsynced_kbp(self) -> bool:
         """
         True when this draft can be saved losslessly as an unsynced LYRICSV2 .kbp file
-        (no synced timestamps and no Duet Mode / non-default per-line styles).
+        (no synced timestamps, no Duet Mode, no non-default styles/align, no extended palette,
+        no outline wipe, and no vocal stem link).
         """
         if not self.pages or self.has_any_sync or self.duet_mode:
             return False
-        return all((ln.style or "A").upper() == "A" for p in self.pages for ln in p.lines)
+        if self.outline_wipe_enabled or self.vocal_path:
+            return False
+        if isinstance(self.extended_palette, dict) and self.extended_palette.get("enabled"):
+            return False
+        return all(
+            (ln.style or "A") == "A" and (ln.align or "C").upper() == "C"
+            for p in self.pages
+            for ln in p.lines
+        )
 
     def is_line_in_pass(self, line: TapLine, duet_pass: Optional[int] = None) -> bool:
         """True if `line` is active during `duet_pass` (always True when duet_mode is False)."""
@@ -526,17 +534,17 @@ class TapSyncDraft:
 
     @staticmethod
     def _resolve_audio_path(raw_audio: str, kbp_dir: Path) -> str:
-        """Resolve an audio path from a KBP header (supports absolute, relative, and moved-sibling paths)."""
+        """Resolve an audio path from a KBP header (supports relative, absolute, and moved-sibling paths)."""
         cleaned = raw_audio.strip().strip('"')
         if not cleaned:
             return ""
         cand = Path(cleaned)
-        if cand.exists() and cand.is_file():
-            return str(cand)
         if not cand.is_absolute():
             rel = (kbp_dir / cand).resolve()
             if rel.exists() and rel.is_file():
                 return str(rel)
+        if cand.exists() and cand.is_file():
+            return str(cand)
         # Sibling fallback if the folder was moved/renamed alongside the .kbp
         sibling = kbp_dir / cand.name
         if sibling.exists() and sibling.is_file():
@@ -596,19 +604,14 @@ class TapSyncDraft:
     def save_json(self, path: str | Path) -> Path:
         self.updated_at = datetime.now().isoformat(timespec="seconds")
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        return target
+        return atomic_write_text(target, json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
 
     def save_unsynced_kbp(self, path: str | Path) -> Path:
         """Write this unsynced draft as a LYRICSV2 .kbp file, preserving HEADERV2 styles and metadata."""
         header = self.resolve_header()
-        if self.title:
-            header.set_title(self.title)
-        if self.artist:
-            header.set_artist(self.artist)
-        if self.audio_path:
-            header.set_audio_path(self.audio_path)
+        header.set_title(self.title)
+        header.set_artist(self.artist)
+        header.set_audio_path(self.audio_path)
         header.ensure_default_comments()
         self.raw_header_lines = list(header.raw_lines)
 
@@ -622,9 +625,7 @@ class TapSyncDraft:
         out.append("")
 
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes("\r\n".join(out).encode("utf-8"))
-        return target
+        return atomic_write_bytes(target, "\r\n".join(out).encode("utf-8"))
 
     @classmethod
     def load_json(cls, path: str | Path) -> "TapSyncDraft":
@@ -641,17 +642,21 @@ class TapSyncDraft:
         payload = self.to_dict()
         payload["bundle_audio_rel"] = ""
         payload["bundle_vocal_rel"] = ""
+        # Strip private local absolute paths from portable bundle metadata
+        payload["audio_path"] = ""
+        payload["vocal_path"] = ""
+        payload["template_kbp_path"] = ""
 
         with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             if include_audio and self.audio_path and Path(self.audio_path).is_file():
                 ap = Path(self.audio_path)
                 rel = f"audio/{ap.name}"
-                zf.write(ap, rel)
+                zf.write(ap, rel, compress_type=zipfile.ZIP_STORED)
                 payload["bundle_audio_rel"] = rel
             if include_audio and self.vocal_path and Path(self.vocal_path).is_file():
                 vp = Path(self.vocal_path)
                 rel_v = f"vocal/{vp.name}"
-                zf.write(vp, rel_v)
+                zf.write(vp, rel_v, compress_type=zipfile.ZIP_STORED)
                 payload["bundle_vocal_rel"] = rel_v
             zf.writestr("project.mjkp", json.dumps(payload, indent=2, ensure_ascii=False))
         return target
@@ -664,25 +669,42 @@ class TapSyncDraft:
         """
         dest = Path(extract_dir)
         dest.mkdir(parents=True, exist_ok=True)
+        dest_resolved = dest.resolve()
         with zipfile.ZipFile(zip_path, "r") as zf:
-            # Safe extraction (guard against zip-slip)
+            # Safe extraction (guard against zip-slip including prefix collisions)
             for member in zf.infolist():
-                resolved = (dest / member.filename).resolve()
-                if not str(resolved).startswith(str(dest.resolve())):
+                resolved = (dest_resolved / member.filename).resolve()
+                if not resolved.is_relative_to(dest_resolved):
                     continue
-                zf.extract(member, dest)
+                zf.extract(member, dest_resolved)
 
-        sync_path = dest / "project.mjkp"
+        sync_path = dest_resolved / "project.mjkp"
         if not sync_path.exists():
             raise ValueError("Bundle does not contain project.mjkp")
         raw = json.loads(sync_path.read_text(encoding="utf-8"))
         draft = cls.from_dict(raw)
-        rel_a = str(raw.get("bundle_audio_rel", ""))
-        rel_v = str(raw.get("bundle_vocal_rel", ""))
-        if rel_a and (dest / rel_a).is_file():
-            draft.audio_path = str((dest / rel_a).resolve())
-        if rel_v and (dest / rel_v).is_file():
-            draft.vocal_path = str((dest / rel_v).resolve())
+        rel_a = str(raw.get("bundle_audio_rel", "")).strip()
+        rel_v = str(raw.get("bundle_vocal_rel", "")).strip()
+        if rel_a:
+            cand_a = (dest_resolved / rel_a).resolve()
+            if cand_a.is_relative_to(dest_resolved) and cand_a.is_file():
+                draft.audio_path = str(cand_a)
+                # Keep header/synced_kbp_text audio path in sync with extracted file
+                if draft.raw_header_lines:
+                    hdr = KbpHeader.parse(draft.raw_header_lines)
+                    hdr.set_audio_path(draft.audio_path)
+                    draft.raw_header_lines = list(hdr.raw_lines)
+                if draft.synced_kbp_text:
+                    try:
+                        sp = KbpProject.from_text(draft.synced_kbp_text, auto_repair=False)
+                        sp.header.set_audio_path(draft.audio_path)
+                        draft.synced_kbp_text = sp.to_bytes().decode("utf-8")
+                    except Exception:
+                        pass
+        if rel_v:
+            cand_v = (dest_resolved / rel_v).resolve()
+            if cand_v.is_relative_to(dest_resolved) and cand_v.is_file():
+                draft.vocal_path = str(cand_v)
         draft.save_json(sync_path)
         return draft, sync_path
 
@@ -706,7 +728,7 @@ class TapSyncDraft:
         parsed = KbpHeader.parse(base_lines)
         st0 = parsed.get_style("A")
         bg_rgb = parsed.color(parsed.border_color_idx, (0, 0, 0))
-        bg_hex = f"{round(bg_rgb[0] / 17):X}{round(bg_rgb[1] / 17):X}{round(bg_rgb[2] / 17):X}"
+        bg_hex = rgb_to_12bit_hex(bg_rgb)
         font_line = f"    {st0.font_name},{st0.font_size},{st0.font_style},{st0.charset}"
         ow = st0.outline_widths
         sh = st0.shadow_offset
@@ -757,7 +779,18 @@ class TapSyncDraft:
         if header_lines is None and self.raw_header_lines:
             header_lines = list(self.raw_header_lines)
         if self.duet_mode:
-            header_lines = self._apply_duet_styles_to_header_lines(header_lines)
+            already_duet = False
+            if header_lines is not None:
+                parsed_check = KbpHeader.parse(header_lines)
+                st_a = parsed_check.styles.get("A")
+                st_b = parsed_check.styles.get("B")
+                if st_a and st_b and (
+                    (st_a.name == "Singer 1" and st_b.name == "Singer 2")
+                    or (st_a.name.lower() not in ("default", "") and st_b.name.lower() not in ("male", ""))
+                ):
+                    already_duet = True
+            if not already_duet:
+                header_lines = self._apply_duet_styles_to_header_lines(header_lines)
         elif header_lines is None:
             header_lines = list(DEFAULT_KBP_HEADER_LINES)
             used_builtin_default = True
@@ -815,7 +848,11 @@ class TapSyncDraft:
                     fk = new_ln.full_text.strip()
                     sb = style_by_full.get(fk)
                     if sb:
-                        sb.pop(0)
+                        target_pair = (prev_ln.style, prev_ln.align)
+                        if target_pair in sb:
+                            sb.remove(target_pair)
+                        else:
+                            sb.pop(0)
                     continue
 
                 fk = new_ln.full_text.strip()
@@ -825,6 +862,7 @@ class TapSyncDraft:
                     new_ln.style = st
                     new_ln.align = al
 
+        self.synced_kbp_text = None
         if not parsed_pages:
             del self.pages[page_idx]
             focus_idx = min(page_idx, len(self.pages) - 1) if self.pages else 0
@@ -841,12 +879,9 @@ class TapSyncDraft:
         after the last synced timestamp so the resulting KBP is always valid.
         """
         header = self.resolve_header()
-        if self.title:
-            header.set_title(self.title)
-        if self.artist:
-            header.set_artist(self.artist)
-        if self.audio_path:
-            header.set_audio_path(self.audio_path)
+        header.set_title(self.title)
+        header.set_artist(self.artist)
+        header.set_audio_path(self.audio_path)
         header.ensure_default_comments()
 
         built_pages: List[Page] = []
@@ -856,21 +891,54 @@ class TapSyncDraft:
             for t_line in t_page.lines:
                 if not t_line.syllables:
                     continue
+                is_spacer_line = all(
+                    not ts.text.strip() and (ts.start_cs or 0) == 0 and (ts.end_cs or 0) == 0
+                    for ts in t_line.syllables
+                )
+                is_fixed_line = bool(t_line.style) and t_line.style.islower()
+                if is_spacer_line:
+                    built_lines.append(
+                        Line(
+                            align=t_line.align,
+                            style=t_line.style,
+                            display_start=0,
+                            display_end=0,
+                            syllables=[Syllable(text="", start=0, end=0)],
+                        )
+                    )
+                    continue
+                if is_fixed_line and all(ts.start_cs is None or ts.start_cs == 0 for ts in t_line.syllables):
+                    syls_fixed = [
+                        Syllable(text=normalize_syllable_underscores(ts.text), start=0, end=0)
+                        for ts in t_line.syllables
+                    ]
+                    built_lines.append(
+                        Line(
+                            align=t_line.align,
+                            style=t_line.style,
+                            display_start=0,
+                            display_end=0,
+                            syllables=syls_fixed,
+                        )
+                    )
+                    continue
+
                 syls: List[Syllable] = []
                 n_s = len(t_line.syllables)
                 for i, ts in enumerate(t_line.syllables):
-                    start = ts.start_cs if ts.start_cs is not None else cursor_cs
-                    if ts.end_cs is not None and ts.end_cs > start:
-                        end = ts.end_cs
-                    elif i + 1 < n_s and t_line.syllables[i + 1].start_cs is not None and t_line.syllables[i + 1].start_cs > start:
-                        end = t_line.syllables[i + 1].start_cs
+                    raw_start = ts.start_cs if ts.start_cs is not None else cursor_cs
+                    start = max(0, raw_start)
+                    if ts.end_cs is not None and ts.end_cs > raw_start:
+                        end = max(start + 1, ts.end_cs)
+                    elif i + 1 < n_s and t_line.syllables[i + 1].start_cs is not None and t_line.syllables[i + 1].start_cs > raw_start:
+                        end = max(start + 1, t_line.syllables[i + 1].start_cs)
                     else:
                         end = start + max(10, default_tail_cs)
                     syls.append(
                         Syllable(
                             text=normalize_syllable_underscores(ts.text),
-                            start=max(0, start),
-                            end=max(start + 1, end),
+                            start=start,
+                            end=end,
                         )
                     )
                     cursor_cs = end
@@ -895,25 +963,26 @@ class TapSyncDraft:
         return proj
 
 
-def default_drafts_dir() -> Path:
+def _app_data_dir(subdir: str = "", *, create: bool = True) -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-    d = Path(base) / "MattJoyKaraokeBuilder" / "drafts"
-    d.mkdir(parents=True, exist_ok=True)
+    d = Path(base) / "MattJoyKaraokeBuilder"
+    if subdir:
+        d = d / subdir
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def default_autosaves_dir() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-    d = Path(base) / "MattJoyKaraokeBuilder" / "autosaves"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def default_drafts_dir(*, create: bool = True) -> Path:
+    return _app_data_dir("drafts", create=create)
+
+
+def default_autosaves_dir(*, create: bool = True) -> Path:
+    return _app_data_dir("autosaves", create=create)
 
 
 def default_saved_projects_registry() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-    d = Path(base) / "MattJoyKaraokeBuilder"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "saved_projects.json"
+    return _app_data_dir() / "saved_projects.json"
 
 
 def register_saved_project(path: str | Path, registry_path: Optional[Path] = None) -> None:
@@ -931,10 +1000,9 @@ def register_saved_project(path: str | Path, registry_path: Optional[Path] = Non
                 items = [str(x) for x in raw if x]
         except Exception:
             items = []
-    items = [p for p in items if p.lower() != norm.lower()]
+    items = [p for p in items if p.lower() != norm.lower() and Path(p).is_file()]
     items.insert(0, norm)
-    reg.parent.mkdir(parents=True, exist_ok=True)
-    reg.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(reg, json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def unregister_saved_projects(paths: List[str | Path], registry_path: Optional[Path] = None) -> None:
@@ -961,7 +1029,7 @@ def unregister_saved_projects(paths: List[str | Path], registry_path: Optional[P
             k = str(x).lower()
         if k not in remove_keys:
             kept.append(x)
-    reg.write_text(json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(reg, json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def list_saved_projects(registry_path: Optional[Path] = None) -> List[Path]:
@@ -987,19 +1055,14 @@ def list_saved_projects(registry_path: Optional[Path] = None) -> List[Path]:
     return out
 
 
-def list_archived_drafts(drafts_dir: Optional[Path] = None) -> List[Tuple[Path, TapSyncDraft]]:
-    """Return all .mjkp drafts in a folder sorted newest-first."""
-    return list_autosave_drafts(autosaves_dir=drafts_dir, include_legacy=False)
-
-
 def list_autosave_drafts(
     autosaves_dir: Optional[Path] = None,
     include_legacy: bool = True,
 ) -> List[Tuple[Path, TapSyncDraft]]:
     """Return background Tap Sync autosaves sorted newest-first (optionally including legacy drafts/)."""
-    folders: List[Path] = [autosaves_dir or default_autosaves_dir()]
+    folders: List[Path] = [autosaves_dir or default_autosaves_dir(create=False)]
     if include_legacy and autosaves_dir is None:
-        legacy = default_drafts_dir()
+        legacy = default_drafts_dir(create=False)
         if legacy.exists() and legacy not in folders:
             folders.append(legacy)
     entries: List[Tuple[float, Path, TapSyncDraft]] = []

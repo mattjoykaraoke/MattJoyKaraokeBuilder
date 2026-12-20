@@ -13,6 +13,15 @@ class HistoryEntry:
     snapshot: KbpProject
 
 
+def _snapshot_project(project: KbpProject) -> KbpProject:
+    """Deep-copy a project without transient file-metadata so Undo/Redo never rewinds source_path."""
+    snap = deepcopy(project)
+    snap.source_path = None
+    snap.load_issues = []
+    snap.normalized_underscore_count = 0
+    return snap
+
+
 class HistoryManager:
     """Bounded snapshot-based Undo/Redo stack for KbpProject."""
 
@@ -20,12 +29,12 @@ class HistoryManager:
         self._stack: List[HistoryEntry] = []
         self._index: int = -1
         self._saved_index: int = -1
-        self._max_entries: int = max_entries
+        self._max_entries: int = max(1, int(max_entries))
         if initial is not None:
             self.reset(initial)
 
     def reset(self, project: KbpProject, label: str = "Load Project") -> None:
-        self._stack = [HistoryEntry(label=label, snapshot=deepcopy(project))]
+        self._stack = [HistoryEntry(label=label, snapshot=_snapshot_project(project))]
         self._index = 0
         self._saved_index = 0
 
@@ -35,8 +44,8 @@ class HistoryManager:
             self._stack = self._stack[: self._index + 1]
             if self._saved_index > self._index:
                 self._saved_index = -1
-        self._stack.append(HistoryEntry(label=label, snapshot=deepcopy(project)))
-        if self._max_entries > 0 and len(self._stack) > self._max_entries:
+        self._stack.append(HistoryEntry(label=label, snapshot=_snapshot_project(project)))
+        if len(self._stack) > self._max_entries:
             overflow = len(self._stack) - self._max_entries
             del self._stack[:overflow]
             if self._saved_index >= 0:

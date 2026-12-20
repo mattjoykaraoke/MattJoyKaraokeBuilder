@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QRectF, QUrl
@@ -107,12 +106,18 @@ class _LicensesDialog(QDialog):
     def _enable_code_block_wrapping(view: QTextBrowser) -> None:
         """Clear nonBreakableLines set by setMarkdown() on fenced code blocks so they wrap to viewport width."""
         block = view.document().begin()
-        while block.isValid():
-            bf = block.blockFormat()
-            if bf.nonBreakableLines():
-                bf.setNonBreakableLines(False)
-                QTextCursor(block).setBlockFormat(bf)
-            block = block.next()
+        cur = QTextCursor(view.document())
+        cur.beginEditBlock()
+        try:
+            while block.isValid():
+                bf = block.blockFormat()
+                if bf.nonBreakableLines():
+                    bf.setNonBreakableLines(False)
+                    cur.setPosition(block.position())
+                    cur.setBlockFormat(bf)
+                block = block.next()
+        finally:
+            cur.endEditBlock()
 
     @staticmethod
     def _open_external_url(url: QUrl) -> None:
@@ -171,7 +176,7 @@ class AboutDialog(QDialog):
             f"<b>Created by:</b> {APP_AUTHOR}<br>"
             f"<b>GitHub:</b> <a href='{APP_GITHUB_URL}' style='color: #60a5fa;'>{APP_GITHUB_URL}</a><br>"
             f"<b>Contact:</b> <a href='mailto:{APP_EMAIL}' style='color: #60a5fa;'>{APP_EMAIL}</a><br>"
-            "<b>License:</b> Proprietary — All Rights Reserved © 2026 Matt Joy<br>"
+            f"<b>License:</b> Proprietary — All Rights Reserved © 2026 {APP_AUTHOR}<br>"
             "<span style='color: #94a3b8;'>Uses LGPL / BSD / MIT open-source libraries (see Attribution)</span>",
             self,
         )

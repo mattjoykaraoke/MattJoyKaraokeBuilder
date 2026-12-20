@@ -4,7 +4,7 @@ from copy import deepcopy
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QSettings, QTimer, Qt, QLineF, QPoint, QRectF, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QTimer, Qt, QLineF, QPoint, QRectF, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -46,13 +46,17 @@ from ..model import (
 from .common import (
     BORDER_NEAR_RATIO,
     BORDER_OVERFLOW_RATIO,
+    VIDEO_CDG_SCALE_X,
     WaveformTileCache,
-    format_time_cs,
     line_vertical_bounds_16_9,
+    make_app_settings,
     make_ribbon_divider,
     make_ribbon_section,
     measure_line_16_9,
+    paint_time_grid_and_ruler,
+    repaint_playhead_strip,
     style_palette,
+    video_safe_bounds,
 )
 from .project_settings_dialog import ProjectSettingsDialog
 
@@ -369,8 +373,6 @@ class SplitSyllableDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Split Syllable")
         self.setMinimumWidth(420)
-        self._syl = syl
-        self._raw_text = syl.text
         self._stripped = syl.text.rstrip(" ")
         self._trailing = syl.text[len(self._stripped) :]
 
@@ -508,6 +510,7 @@ class _WipingTimelineCanvas(QWidget):
         self._sublane_cache_proj_id: int = 0
 
         self._drag_mode: Optional[str] = None  # "scrub", "left", "right", "move", "group_move", "pan"
+        self._drag_button: Optional[Qt.MouseButton] = None
         self._drag_page_idx: int = 0
         self._drag_line_idx: int = 0
         self._drag_syl_idx: int = -1
@@ -539,8 +542,65 @@ class _WipingTimelineCanvas(QWidget):
         self._edge_scroll_timer.setInterval(EDGE_SCROLL_INTERVAL_MS)
         self._edge_scroll_timer.timeout.connect(self._on_edge_scroll_tick)
 
+        self._font_badge = QFont("Segoe UI", 7, QFont.Weight.Bold)
+        self._font_line_norm = QFont("Segoe UI", 8)
+        self._font_line_bold = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        self._font_syl = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        self._font_syl_time = QFont("Consolas", 7)
+        self._pen_band_sep = QPen(QColor(58, 65, 80), 1)
+        self._pen_page_dash = QPen(QColor(75, 135, 110, 160), 1, Qt.PenStyle.DashLine)
+        self._pen_badge_border = QPen(QColor(110, 190, 150), 1)
+        self._pen_playhead = QPen(QColor(255, 70, 90), 2.0)
+        self._pen_playhead_snap = QPen(QColor(255, 220, 60), 2.5)
+        self._pen_border_snap = QPen(QColor(56, 232, 255), 2.5)
+        self._color_handle = QColor(255, 255, 255, 170)
+
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def _abort_drag(self, revert: bool = True) -> None:
+        self._stop_edge_scroll()
+        if self._drag_mode is None:
+            return
+        if revert and self.project is not None:
+            for (p_i, l_i, s_i), (orig_s, orig_e) in self._drag_orig_syls.items():
+                ln = self.get_line(p_i, l_i)
+                if ln and 0 <= s_i < len(ln.syllables):
+                    ln.syllables[s_i].start = orig_s
+                    ln.syllables[s_i].end = orig_e
+            for (p_i, l_i), (orig_ds, orig_de) in self._drag_orig_lines.items():
+                ln = self.get_line(p_i, l_i)
+                if ln:
+                    ln.display_start = orig_ds
+                    ln.display_end = orig_de
+            for (p_i, l_i), orig_st in self._drag_orig_styles.items():
+                ln = self.get_line(p_i, l_i)
+                if ln:
+                    ln.style = orig_st
+            if self._drag_orig_syls or self._drag_orig_lines or self._drag_orig_styles:
+                self.invalidate_layout_cache()
+        if self._drag_mode == "pan":
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._drag_mode = None
+        self._drag_button = None
+        self._drag_last_pos = None
+        self._drag_changed = False
+        self._drag_style_changed = False
+        self._drag_hover_style = None
+        self._drag_sticky_neighbor = None
+        self._drag_sticky_left = None
+        self._drag_sticky_right = None
+        self._drag_orig_prev_end = None
+        self._drag_orig_next_start = None
+        self._drag_collapse_target = None
+        self._drag_orig_syls.clear()
+        self._drag_orig_lines.clear()
+        self._drag_orig_styles.clear()
+        self._snapped_to_playhead = False
+        self._snapped_border_cs = None
+        self._right_press_pos = None
+        self._right_panned = False
+        self.update()
 
     def invalidate_wave_cache(self) -> None:
         self._wave_tile.invalidate()
@@ -563,7 +623,7 @@ class _WipingTimelineCanvas(QWidget):
         used_styles: Set[str] = {"A", "B", "C"}
         for p_idx, page in enumerate(self.project.pages):
             for l_idx, line in enumerate(page.lines):
-                if not line.syllables:
+                if line.is_spacer or not line.syllables:
                     continue
                 if line.style:
                     used_styles.add(line.style.upper())
@@ -624,7 +684,7 @@ class _WipingTimelineCanvas(QWidget):
 
     def select_whole_line(self, p_idx: int, l_idx: int, center: bool = False) -> None:
         line = self.get_line(p_idx, l_idx)
-        if not line or not line.syllables:
+        if not line or line.is_spacer or not line.syllables:
             return
         self.page_idx = p_idx
         self.line_idx = l_idx
@@ -642,16 +702,21 @@ class _WipingTimelineCanvas(QWidget):
             return
         page = self.project.pages[p_idx]
         coords: Set[Tuple[int, int, int]] = set()
+        first_line_idx: Optional[int] = None
         for l_i, line in enumerate(page.lines):
+            if line.is_spacer or not line.syllables:
+                continue
+            if first_line_idx is None:
+                first_line_idx = l_i
             for s_i in range(len(line.syllables)):
                 coords.add((p_idx, l_i, s_i))
-        if not coords:
+        if not coords or first_line_idx is None:
             return
         self.page_idx = p_idx
-        self.line_idx = 0
+        self.line_idx = first_line_idx
         self.selected_syl = 0
         self.selected_syls = coords
-        self._anchor_syl = (p_idx, 0, 0)
+        self._anchor_syl = (p_idx, first_line_idx, 0)
         if center:
             mid = (page.first_syl_start + page.last_syl_end) * 0.5
             self.center_on_cs(mid)
@@ -746,12 +811,14 @@ class _WipingTimelineCanvas(QWidget):
         if self._drag_mode == "move":
             if s_idx > 0:
                 prev_syl = line.syllables[s_idx - 1]
-                self._drag_orig_prev_end = prev_syl.end
+                if self._drag_orig_prev_end is None:
+                    self._drag_orig_prev_end = prev_syl.end
                 if abs(prev_syl.end - syl.start) <= 2:
                     self._drag_sticky_left = s_idx - 1
             if s_idx + 1 < len(line.syllables):
                 next_syl = line.syllables[s_idx + 1]
-                self._drag_orig_next_start = next_syl.start
+                if self._drag_orig_next_start is None:
+                    self._drag_orig_next_start = next_syl.start
                 if abs(next_syl.start - syl.end) <= 2:
                     self._drag_sticky_right = s_idx + 1
         elif self._drag_mode == "left" and s_idx > 0:
@@ -915,44 +982,42 @@ class _WipingTimelineCanvas(QWidget):
 
         # If the active line's own remove time differs from the page's remove time, show it too
         cur_line = self.current_line()
-        if cur_line is not None and abs(cur_line.display_end - page.display_end) > 5:
+        if cur_line is not None and not cur_line.is_spacer and abs(cur_line.display_end - page.display_end) > 5:
             _draw_marker(cur_line.display_end, QColor(251, 146, 60), f"L{self.line_idx + 1} REM", RULER_H + 22, width=1.2)
 
     def _paint_grid(self, painter: QPainter, w: int, h: int) -> None:
-        steps = (5, 10, 25, 50, 100, 200, 500, 1000)
-        step_cs = next((s for s in steps if s * self.px_per_cs >= 28.0), steps[-1])
         clip = painter.clipBoundingRect()
-        left_px = max(0.0, clip.left() - 2.0) if not clip.isEmpty() else 0.0
-        right_px = min(float(w), clip.right() + 2.0) if not clip.isEmpty() else float(w)
-        start_cs = int(self.x_to_cs(left_px) // step_cs) * step_cs
-        end_cs = int(self.x_to_cs(right_px)) + step_cs
-        painter.setPen(QPen(QColor(38, 42, 50), 1))
-        for t in range(start_cs, end_cs + 1, step_cs):
-            x = int(self.cs_to_x(t))
-            painter.drawLine(x, RULER_H, x, h)
+        clip_left = max(0.0, clip.left() - 2.0) if not clip.isEmpty() else None
+        clip_right = min(float(w), clip.right() + 2.0) if not clip.isEmpty() else None
+        paint_time_grid_and_ruler(
+            painter,
+            x_offset=0,
+            width=w,
+            ruler_h=RULER_H,
+            total_h=h,
+            scroll_left_cs=self.scroll_x_cs,
+            px_per_cs=self.px_per_cs,
+            clip_left=clip_left,
+            clip_right=clip_right,
+            draw_minor_grid=True,
+        )
 
     def _paint_ruler(self, painter: QPainter, w: int) -> None:
         clip = painter.clipBoundingRect()
         if not clip.isEmpty() and clip.top() > RULER_H:
             return
-        painter.fillRect(0, 0, w, RULER_H, QColor(33, 37, 44))
-        painter.setPen(QColor(70, 75, 86))
-        painter.drawLine(0, RULER_H - 1, w, RULER_H - 1)
-        painter.setFont(QFont("Segoe UI", 8))
-
-        steps = (5, 10, 25, 50, 100, 200, 500, 1000)
-        step_cs = next((s for s in steps if s * self.px_per_cs >= 78.0), steps[-1])
-        left_px = max(0.0, clip.left() - 80.0) if not clip.isEmpty() else 0.0
-        right_px = min(float(w), clip.right() + 8.0) if not clip.isEmpty() else float(w)
-        start_cs = int(self.x_to_cs(left_px) // step_cs) * step_cs
-        end_cs = int(self.x_to_cs(right_px)) + step_cs
-        for t in range(start_cs, end_cs + 1, step_cs):
-            x = int(self.cs_to_x(t))
-            painter.setPen(QColor(100, 108, 120))
-            painter.drawLine(x, RULER_H - 7, x, RULER_H - 1)
-            lbl = format_time_cs(t, pad_minutes=False)
-            painter.setPen(QColor(190, 198, 210))
-            painter.drawText(x + 3, 0, 70, RULER_H - 4, Qt.AlignmentFlag.AlignVCenter, lbl)
+        paint_time_grid_and_ruler(
+            painter,
+            x_offset=0,
+            width=w,
+            ruler_h=RULER_H,
+            total_h=RULER_H,
+            scroll_left_cs=self.scroll_x_cs,
+            px_per_cs=self.px_per_cs,
+            clip_left=max(0.0, clip.left() - 80.0) if not clip.isEmpty() else None,
+            clip_right=min(float(w), clip.right() + 8.0) if not clip.isEmpty() else None,
+            draw_minor_grid=False,
+        )
 
     def _paint_waveform(self, painter: QPainter, w: int, top: int, height: int) -> None:
         if w <= 0 or height <= 0:
@@ -987,26 +1052,30 @@ class _WipingTimelineCanvas(QWidget):
 
         vis_start = self.scroll_x_cs - 60.0
         vis_end = self.scroll_x_cs + self.view_span_cs() + 60.0
+        clip = painter.clipBoundingRect()
+        clip_left = max(0.0, clip.left()) if not clip.isEmpty() else 0.0
+        clip_right = min(float(w), clip.right()) if not clip.isEmpty() else float(w)
 
         # Subtle vertical page marker + draggable Page badge (P1, P2, ...) at visible page starts
         for p_idx, page in enumerate(self.project.pages):
-            if page.lines:
+            if any(not ln.is_spacer and ln.syllables for ln in page.lines):
                 px = self.cs_to_x(page.first_syl_start)
-                if -40 <= px <= w + 40:
-                    painter.setPen(QPen(QColor(75, 135, 110, 160), 1, Qt.PenStyle.DashLine))
+                if clip_left - 40 <= px <= clip_right + 40:
+                    painter.setPen(self._pen_page_dash)
                     painter.drawLine(int(px), top - 6, int(px), top + height)
                     badge_rect = QRectF(max(2.0, px - 2.0), top - 16.0, 34.0, 15.0)
                     page_all_sel = bool(self.selected_syls) and all(
                         (p_idx, li, si) in self.selected_syls
                         for li, ln in enumerate(page.lines)
+                        if not ln.is_spacer
                         for si in range(len(ln.syllables))
-                    ) and any(ln.syllables for ln in page.lines)
+                    ) and any(not ln.is_spacer and ln.syllables for ln in page.lines)
                     badge_bg = QColor(235, 140, 35) if page_all_sel else QColor(42, 68, 58)
                     badge_fg = QColor(15, 18, 24) if page_all_sel else QColor(170, 235, 200)
                     painter.fillRect(badge_rect, badge_bg)
-                    painter.setPen(QPen(QColor(110, 190, 150), 1))
+                    painter.setPen(self._pen_badge_border)
                     painter.drawRect(badge_rect)
-                    painter.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+                    painter.setFont(self._font_badge)
                     painter.setPen(badge_fg)
                     painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, f"P{p_idx + 1}")
                     self._rendered_page_badges.append((badge_rect, p_idx))
@@ -1045,7 +1114,7 @@ class _WipingTimelineCanvas(QWidget):
             band_bg = QColor(fill_c.red(), fill_c.green(), fill_c.blue(), 42 if is_hover else (14 if idx_st % 2 == 1 else 6))
             painter.fillRect(QRectF(0.0, y_top, float(w), band_h), band_bg)
             if idx_st > 0:
-                painter.setPen(QPen(QColor(58, 65, 80), 1))
+                painter.setPen(self._pen_band_sep)
                 painter.drawLine(0, int(y_top), w, int(y_top))
 
             # Left-edge track indicator badge ([A], [B], [C]...)
@@ -1053,7 +1122,7 @@ class _WipingTimelineCanvas(QWidget):
             painter.fillRect(st_badge, QColor(fill_c.red(), fill_c.green(), fill_c.blue(), 170))
             painter.setPen(QPen(border_c, 1))
             painter.drawRect(st_badge)
-            painter.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+            painter.setFont(self._font_badge)
             painter.setPen(QColor(245, 248, 255))
             painter.drawText(st_badge, Qt.AlignmentFlag.AlignCenter, f"[{st}]")
 
@@ -1066,7 +1135,7 @@ class _WipingTimelineCanvas(QWidget):
                     if st == "B"
                     else f"{st_disp} track"
                 )
-                painter.setFont(QFont("Segoe UI", 8))
+                painter.setFont(self._font_line_norm)
                 painter.setPen(QColor(lbl_c.red(), lbl_c.green(), lbl_c.blue(), 95))
                 painter.drawText(QRectF(34.0, y_top, float(w - 40), band_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hint_txt)
 
@@ -1088,7 +1157,7 @@ class _WipingTimelineCanvas(QWidget):
                 lbl_w = max(160.0, self.cs_to_x(line.last_syl_end) - lbl_x + 40.0)
                 hdr_rect = QRectF(lbl_x, lane_top, lbl_w, label_h)
                 self._rendered_line_headers.append((hdr_rect, p_idx, l_idx))
-                painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold if (is_sel_line or line_all_sel) else QFont.Weight.Normal))
+                painter.setFont(self._font_line_bold if (is_sel_line or line_all_sel) else self._font_line_norm)
                 painter.setPen(QColor(251, 191, 36) if (line_all_sel or is_sel_line) else lbl_c)
                 line_tag = f"P{p_idx + 1} L{l_idx + 1} [{line.style}] {line.full_text.strip()}"
                 painter.drawText(hdr_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line_tag)
@@ -1096,7 +1165,7 @@ class _WipingTimelineCanvas(QWidget):
                 for s_idx, syl in enumerate(line.syllables):
                     x0 = self.cs_to_x(syl.start)
                     x1 = self.cs_to_x(syl.end)
-                    if x1 < -20 or x0 > w + 20:
+                    if x1 < clip_left - 20 or x0 > clip_right + 20:
                         continue
                     bw = max(6.0, x1 - x0)
 
@@ -1121,15 +1190,15 @@ class _WipingTimelineCanvas(QWidget):
                     painter.setPen(QPen(border, 2 if is_sel else 1))
                     painter.drawRect(rect)
 
-                    painter.fillRect(QRectF(x0, block_y, 3, block_h), QColor(255, 255, 255, 170))
-                    painter.fillRect(QRectF(x0 + bw - 3, block_y, 3, block_h), QColor(255, 255, 255, 170))
+                    painter.fillRect(QRectF(x0, block_y, 3, block_h), self._color_handle)
+                    painter.fillRect(QRectF(x0 + bw - 3, block_y, 3, block_h), self._color_handle)
 
-                    painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+                    painter.setFont(self._font_syl)
                     painter.setPen(QColor(15, 18, 24) if is_sel else QColor(240, 245, 252))
                     painter.drawText(rect.adjusted(3, 2, -3, -16), Qt.AlignmentFlag.AlignCenter, syl.text.strip() or "␣")
 
                     if bw >= 42:
-                        painter.setFont(QFont("Consolas", 7))
+                        painter.setFont(self._font_syl_time)
                         painter.drawText(rect.adjusted(2, block_h - 16, -2, -2), Qt.AlignmentFlag.AlignCenter, f"{syl.start}-{syl.end}")
 
             cur_y = y_bot
@@ -1140,7 +1209,7 @@ class _WipingTimelineCanvas(QWidget):
             if -4 <= bx <= self.width() + 4:
                 painter.save()
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.setPen(QPen(QColor(56, 232, 255), 2.5))
+                painter.setPen(self._pen_border_snap)
                 painter.drawLine(QLineF(bx, float(RULER_H), bx, float(h)))
                 painter.restore()
         x = self.cs_to_x(self.playhead_cs)
@@ -1148,10 +1217,7 @@ class _WipingTimelineCanvas(QWidget):
         if -4 <= x <= self.width() + 4:
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if self._snapped_to_playhead:
-                painter.setPen(QPen(QColor(255, 220, 60), 2.5))
-            else:
-                painter.setPen(QPen(QColor(255, 70, 90), 2.0))
+            painter.setPen(self._pen_playhead_snap if self._snapped_to_playhead else self._pen_playhead)
             painter.drawLine(QLineF(x, 0.0, x, float(h)))
             painter.restore()
 
@@ -1179,7 +1245,8 @@ class _WipingTimelineCanvas(QWidget):
             d_left = abs(x - rect.left())
             d_right = abs(x - rect.right())
             min_d = min(d_left, d_right)
-            if min_d <= HANDLE_PX:
+            hit_px = min(HANDLE_PX, max(2.0, rect.width() * 0.25)) if rect.width() <= HANDLE_PX * 2 else HANDLE_PX
+            if min_d <= hit_px:
                 edge_mode = "left" if d_left <= d_right else "right"
                 inside = rect.left() <= x <= rect.right()
                 rank = (
@@ -1209,6 +1276,8 @@ class _WipingTimelineCanvas(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self.project:
             return
+        if self._drag_mode is not None:
+            return
         pos = event.position()
         mods = event.modifiers()
         ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
@@ -1216,6 +1285,7 @@ class _WipingTimelineCanvas(QWidget):
 
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._drag_mode = "pan"
+            self._drag_button = event.button()
             self._pan_start_x = pos.x()
             self._pan_start_scroll = self.scroll_x_cs
             if event.button() == Qt.MouseButton.RightButton:
@@ -1230,6 +1300,7 @@ class _WipingTimelineCanvas(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
 
+        self._drag_button = Qt.MouseButton.LeftButton
         self._last_left_press_time = time.monotonic()
         self._last_left_press_coord = None
         self._last_left_dragged = False
@@ -1360,6 +1431,17 @@ class _WipingTimelineCanvas(QWidget):
         self._drag_orig_next_start = None
 
         syl = line.syllables[s_idx]
+        self._drag_orig_syls = {(p_idx, l_idx, s_idx): (syl.start, syl.end)}
+        if s_idx > 0:
+            self._drag_orig_syls[(p_idx, l_idx, s_idx - 1)] = (
+                line.syllables[s_idx - 1].start,
+                line.syllables[s_idx - 1].end,
+            )
+        if s_idx + 1 < len(line.syllables):
+            self._drag_orig_syls[(p_idx, l_idx, s_idx + 1)] = (
+                line.syllables[s_idx + 1].start,
+                line.syllables[s_idx + 1].end,
+            )
         if mode == "move":
             self._drag_offset_cs = self.x_to_cs(pos.x()) - syl.start
             if s_idx > 0:
@@ -1494,8 +1576,10 @@ class _WipingTimelineCanvas(QWidget):
                 if hover_style is not None:
                     for (p_i, l_i) in self._drag_orig_lines:
                         line = self.get_line(p_i, l_i)
-                        if line and line.style != hover_style:
-                            line.style = hover_style
+                        if line and not line.is_spacer:
+                            target_st = hover_style.lower() if line.is_fixed else hover_style.upper()
+                            if line.style != target_st:
+                                line.style = target_st
                     self._drag_style_changed = any(
                         (ln := self.get_line(p_i, l_i)) is not None and ln.style != self._drag_orig_styles.get((p_i, l_i))
                         for p_i, l_i in self._drag_orig_lines
@@ -1639,14 +1723,14 @@ class _WipingTimelineCanvas(QWidget):
                 syl.end = new_end
                 if prev_syl is not None:
                     if self._drag_sticky_left is not None:
-                        prev_syl.end = new_start
+                        prev_syl.end = max(prev_syl.start + 1, new_start)
                     else:
-                        prev_syl.end = min(orig_prev_end, new_start)
+                        prev_syl.end = max(prev_syl.start + 1, min(orig_prev_end, new_start))
                 if next_syl is not None:
                     if self._drag_sticky_right is not None:
-                        next_syl.start = new_end
+                        next_syl.start = min(next_syl.end - 1, new_end)
                     else:
-                        next_syl.start = max(orig_next_start, new_end)
+                        next_syl.start = min(next_syl.end - 1, max(orig_next_start, new_end))
                 self._drag_changed = True
 
         if self._drag_changed:
@@ -1655,6 +1739,10 @@ class _WipingTimelineCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._drag_mode is None:
+            return
+        if self._drag_button is not None and event.button() != self._drag_button:
+            return
         self._stop_edge_scroll()
         self._drag_last_pos = None
         was_snapped = self._snapped_to_playhead or (self._snapped_border_cs is not None)
@@ -1708,6 +1796,7 @@ class _WipingTimelineCanvas(QWidget):
         if self._drag_changed or self._drag_style_changed:
             self._last_left_dragged = True
         self._drag_mode = None
+        self._drag_button = None
         self._drag_changed = False
         self._drag_style_changed = False
         self._drag_sticky_neighbor = None
@@ -1756,30 +1845,34 @@ class _WipingTimelineCanvas(QWidget):
             event.accept()
             return
         if key == Qt.Key.Key_Escape:
-            if self.word_adjust_mode:
+            if self._drag_mode is not None:
+                self._abort_drag(revert=True)
+            elif self.word_adjust_mode:
                 self.word_adjust_exit_requested.emit()
             else:
                 self.clear_selection()
             event.accept()
             return
         if self.word_adjust_mode:
-            step = 5 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1
-            if key == Qt.Key.Key_Q:
-                self.word_nudge_requested.emit("left", -step)
-                event.accept()
-                return
-            if key == Qt.Key.Key_W:
-                self.word_nudge_requested.emit("left", step)
-                event.accept()
-                return
-            if key == Qt.Key.Key_Left:
-                self.word_nudge_requested.emit("right", -step)
-                event.accept()
-                return
-            if key == Qt.Key.Key_Right:
-                self.word_nudge_requested.emit("right", step)
-                event.accept()
-                return
+            mods = event.modifiers()
+            if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)):
+                step = 5 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1
+                if key == Qt.Key.Key_Q:
+                    self.word_nudge_requested.emit("left", -step)
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_W:
+                    self.word_nudge_requested.emit("left", step)
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_Left:
+                    self.word_nudge_requested.emit("right", -step)
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_Right:
+                    self.word_nudge_requested.emit("right", step)
+                    event.accept()
+                    return
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_requested.emit()
             event.accept()
@@ -1866,8 +1959,12 @@ class _WipingTimelineCanvas(QWidget):
         self.set_scroll_x_cs(new_scroll)
         self._apply_drag_at(self._drag_last_pos)
 
+    def focusOutEvent(self, event) -> None:
+        self._abort_drag(revert=True)
+        super().focusOutEvent(event)
+
     def hideEvent(self, event) -> None:
-        self._stop_edge_scroll()
+        self._abort_drag(revert=True)
         super().hideEvent(event)
 
 
@@ -1957,7 +2054,8 @@ class LyricsWipingView(QWidget):
         self._word_adjust_active: bool = False
         self._saved_px_per_cs: float = DEFAULT_WIPING_PX_PER_CS
         self._saved_scroll_x_cs: float = 0.0
-        self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._settings = make_app_settings()
+        self._tree_fresh_for_mutation: bool = False
         self._sticky_key_held: bool = False
         self._sticky_key_origin: bool = True
         self._sticky_key_press_time: float = 0.0
@@ -2215,6 +2313,18 @@ class LyricsWipingView(QWidget):
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
+            self.destroyed.connect(self._on_destroyed_remove_filter)
+
+    @staticmethod
+    def _on_destroyed_remove_filter(obj=None) -> None:
+        if obj is None:
+            return
+        cur = QApplication.instance()
+        if cur is not None:
+            try:
+                cur.removeEventFilter(obj)
+            except RuntimeError:
+                pass
 
     @property
     def auto_reset_display_enabled(self) -> bool:
@@ -2233,6 +2343,7 @@ class LyricsWipingView(QWidget):
         self.auto_reset_display_changed.emit(checked)
 
     def set_project(self, project: Optional[KbpProject], preserve_view: bool = False) -> None:
+        self.canvas._abort_drag(revert=False)
         if not preserve_view and self._word_adjust_active:
             self.exit_word_adjust_mode(restore_view=False)
 
@@ -2372,16 +2483,35 @@ class LyricsWipingView(QWidget):
         else:
             item.setForeground(0, QBrush(QColor(232, 236, 244)))
 
+    def _emit_fresh_mutation(self, label: str) -> None:
+        self._tree_fresh_for_mutation = True
+        try:
+            self.project_mutated.emit(label)
+        finally:
+            self._tree_fresh_for_mutation = False
+
     def _line_border_details(
         self, line: Line, ignored: bool = False, row_idx: Optional[int] = None
     ) -> Tuple[str, int, str, bool, bool]:
         if line.is_spacer or not self.project:
             return "ok", 0, "", False, False
-        line_w, usable_w, style_used = measure_line_16_9(line.full_text, self.project.header, line.style)
+        safe_x_left, safe_x_right, usable_w = video_safe_bounds(self.project.header)
+        line_w, _, style_used = measure_line_16_9(line.full_text, self.project.header, line.style)
         ratio = line_w / usable_w if usable_w > 0 else 0.0
         pct = int(round(ratio * 100))
         font_desc = f"{style_used.font_name} {style_used.font_size}pt"
-        is_h_over = ratio > BORDER_OVERFLOW_RATIO
+        shift_px = float(line.offset_x or 0) * VIDEO_CDG_SCALE_X
+        align_u = (line.align or "C").upper()
+        if align_u == "L":
+            left_x = safe_x_left + shift_px
+            right_x = left_x + line_w
+        elif align_u == "R":
+            right_x = safe_x_right + shift_px
+            left_x = right_x - line_w
+        else:
+            left_x = (safe_x_left + safe_x_right - line_w) * 0.5 + shift_px
+            right_x = left_x + line_w
+        is_h_over = (ratio > BORDER_OVERFLOW_RATIO) or (left_x < safe_x_left - 0.5) or (right_x > safe_x_right + 0.5)
         is_v_over = False
         if row_idx is not None:
             _, _, is_v_over = line_vertical_bounds_16_9(
@@ -2776,14 +2906,7 @@ class LyricsWipingView(QWidget):
         if old_x is None:
             self.canvas.update()
             return
-        if abs(new_x - old_x) < 0.25:
-            return
-        h = self.canvas.height()
-        w = self.canvas.width()
-        for px in (old_x, new_x):
-            left = max(0, int(px) - 6)
-            if left < w:
-                self.canvas.update(QRect(left, 0, min(14, w - left), h))
+        repaint_playhead_strip(self.canvas, old_x, new_x, min_x=0.0, pad=6)
 
     def jump_to_cs(self, cs: float) -> None:
         self.canvas.center_on_cs(cs)
@@ -2936,16 +3059,6 @@ class LyricsWipingView(QWidget):
         menu.addSeparator()
         first_ln = self.canvas.get_line(*sorted_coords[0]) if sorted_coords else None
         self._add_style_submenu(menu, first_ln)
-
-    def _next_page_duplicate_style(self, p_idx: int) -> str:
-        if self.project and 0 <= p_idx < len(self.project.pages):
-            return self.project.pick_duplicate_style(self.project.pages[p_idx].lines)
-        return "B"
-
-    def _next_line_duplicate_style(self, cur_ln: Optional[Line]) -> str:
-        if self.project and cur_ln is not None:
-            return self.project.pick_duplicate_style([cur_ln])
-        return "B"
 
     def _populate_line_menu(self, menu: QMenu, p_idx: int, l_idx: int) -> None:
         act_play = QAction("▶ Play Line", self)
@@ -3227,6 +3340,44 @@ class LyricsWipingView(QWidget):
                 self._cancel_sticky_key_hold()
             return False
         if etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and isinstance(event, QKeyEvent):
+            # Always release held Sticky S even if a popup menu or modal dialog opened mid-hold
+            if etype == QEvent.Type.KeyRelease and event.key() == Qt.Key.Key_S and self._sticky_key_held:
+                return self._handle_sticky_key_release(event)
+            if (
+                etype == QEvent.Type.KeyPress
+                and self._word_adjust_active
+                and watched is self._line_tree
+                and self.isVisible()
+                and QApplication.activeModalWidget() is None
+                and QApplication.activePopupWidget() is None
+            ):
+                mods = event.modifiers()
+                if not (
+                    mods
+                    & (
+                        Qt.KeyboardModifier.ControlModifier
+                        | Qt.KeyboardModifier.AltModifier
+                        | Qt.KeyboardModifier.MetaModifier
+                    )
+                ):
+                    key = event.key()
+                    step = 5 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1
+                    if key == Qt.Key.Key_Q:
+                        self._nudge_current_word("left", -step)
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_W:
+                        self._nudge_current_word("left", step)
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_Left:
+                        self._nudge_current_word("right", -step)
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_Right:
+                        self._nudge_current_word("right", step)
+                        event.accept()
+                        return True
             if event.key() == Qt.Key.Key_S and isinstance(watched, QWidget) and self.isVisible():
                 if watched.window() is self.window():
                     if QApplication.activeModalWidget() is None and QApplication.activePopupWidget() is None:
@@ -3278,7 +3429,7 @@ class LyricsWipingView(QWidget):
 
     def _edit_syl(self) -> None:
         line = self.canvas.current_line()
-        if not line:
+        if not line or line.is_spacer:
             return
         idx = self.canvas.selected_syl
         if not (0 <= idx < len(line.syllables)):
@@ -3331,7 +3482,7 @@ class LyricsWipingView(QWidget):
 
     def _prepend_glyph(self, glyph_str: str, duration_cs: int) -> None:
         line = self.canvas.current_line()
-        if not line or not line.syllables:
+        if not line or line.is_spacer or not line.syllables:
             return
         idx = self.canvas.selected_syl
         if not (0 <= idx < len(line.syllables)):
@@ -3345,7 +3496,7 @@ class LyricsWipingView(QWidget):
 
     def _add_word(self) -> None:
         line = self.canvas.current_line()
-        if not line:
+        if not line or line.is_spacer:
             return
         dlg = AddWordDialog(self.canvas.playhead_cs, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -3430,7 +3581,7 @@ class LyricsWipingView(QWidget):
             new_l_idx = l_idx + 1
             self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=new_l_idx)
             self.canvas.select_whole_line(p_idx, new_l_idx, center=False)
-            self.project_mutated.emit(f"Duplicate Line (P{p_idx + 1} L{l_idx + 1})")
+            self._emit_fresh_mutation(f"Duplicate Line (P{p_idx + 1} L{l_idx + 1})")
 
     def _move_selected_line(self, delta: int) -> None:
         if not self.project:
@@ -3443,7 +3594,7 @@ class LyricsWipingView(QWidget):
         self._rebuild_tree(preserve_view=True, target_page=new_p, target_line=new_l)
         self.canvas.select_whole_line(new_p, new_l, center=False)
         direction = "Up" if delta < 0 else "Down"
-        self.project_mutated.emit(f"Move Line {direction} (P{new_p + 1} L{new_l + 1})")
+        self._emit_fresh_mutation(f"Move Line {direction} (P{new_p + 1} L{new_l + 1})")
 
     def _previous_timed_line(self, p_idx: int, l_idx: int) -> Optional[Line]:
         if not self.project or not (0 <= p_idx < len(self.project.pages)):
@@ -3573,7 +3724,7 @@ class LyricsWipingView(QWidget):
         new_p_idx = p_idx + 1
         self._rebuild_tree(preserve_view=True, target_page=new_p_idx, target_line=0)
         self.canvas.select_whole_page(new_p_idx, center=False)
-        self.project_mutated.emit(f"Duplicate Page {p_idx + 1} (in place)")
+        self._emit_fresh_mutation(f"Duplicate Page {p_idx + 1} (in place)")
 
     def _insert_blank_line_at(self, p_idx: int, insert_idx: int) -> None:
         if not self.project or not self.project.pages:
@@ -3583,7 +3734,7 @@ class LyricsWipingView(QWidget):
             self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=insert_idx)
             self._sync_style_combo()
             self.canvas.update()
-            self.project_mutated.emit(f"Add Blank Spacer Line (P{p_idx + 1} L{insert_idx + 1})")
+            self._emit_fresh_mutation(f"Add Blank Spacer Line (P{p_idx + 1} L{insert_idx + 1})")
 
     def _add_blank_line_before(self) -> None:
         if not self.project or not self.project.pages:
@@ -3617,7 +3768,7 @@ class LyricsWipingView(QWidget):
         ):
             self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=insert_idx)
             self.canvas.select_whole_line(p_idx, insert_idx, center=False)
-            self.project_mutated.emit(f"Add Line (P{p_idx + 1} L{insert_idx + 1})")
+            self._emit_fresh_mutation(f"Add Line (P{p_idx + 1} L{insert_idx + 1})")
 
     def _delete_line(self) -> None:
         if not self.project:
@@ -3628,7 +3779,7 @@ class LyricsWipingView(QWidget):
             new_l = min(l_idx, max(0, len(self.project.pages[new_p].lines) - 1))
             self._rebuild_tree(preserve_view=True, target_page=new_p, target_line=new_l)
             self.canvas.update()
-            self.project_mutated.emit(f"Delete Line (P{p_idx + 1} L{l_idx + 1})")
+            self._emit_fresh_mutation(f"Delete Line (P{p_idx + 1} L{l_idx + 1})")
 
     def _add_page(self) -> None:
         if not self.project:
@@ -3648,7 +3799,7 @@ class LyricsWipingView(QWidget):
         new_p = min(p_idx + 1, len(self.project.pages) - 1)
         self._rebuild_tree(preserve_view=True, target_page=new_p, target_line=0)
         self.canvas.select_whole_page(new_p, center=True)
-        self.project_mutated.emit(f"Add Page {new_p + 1}")
+        self._emit_fresh_mutation(f"Add Page {new_p + 1}")
 
     def _split_page(self) -> None:
         if not self.project:
@@ -3657,7 +3808,7 @@ class LyricsWipingView(QWidget):
         if self.project.split_page(p_idx, l_idx):
             self._rebuild_tree(preserve_view=True, target_page=p_idx + 1, target_line=0)
             self.canvas.update()
-            self.project_mutated.emit(f"Split Page {p_idx + 1}")
+            self._emit_fresh_mutation(f"Split Page {p_idx + 1}")
 
     def _join_page(self) -> None:
         if not self.project:
@@ -3666,7 +3817,7 @@ class LyricsWipingView(QWidget):
         if self.project.join_pages(p_idx):
             self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=0)
             self.canvas.update()
-            self.project_mutated.emit(f"Join Page {p_idx + 1} & {p_idx + 2}")
+            self._emit_fresh_mutation(f"Join Page {p_idx + 1} & {p_idx + 2}")
 
     def _delete_page(self) -> None:
         if not self.project:
@@ -3676,7 +3827,7 @@ class LyricsWipingView(QWidget):
             new_p = min(p_idx, max(0, len(self.project.pages) - 1))
             self._rebuild_tree(preserve_view=True, target_page=new_p, target_line=0)
             self.canvas.update()
-            self.project_mutated.emit(f"Delete Page {p_idx + 1}")
+            self._emit_fresh_mutation(f"Delete Page {p_idx + 1}")
 
     def _reset_page_displays(self, p_idx: int) -> None:
         if not self.project:
@@ -3693,7 +3844,7 @@ class LyricsWipingView(QWidget):
             self.project.reset_windows(page_indices=[p_idx])
             self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=l_idx)
             self.canvas.update()
-            self.project_mutated.emit(f"Split Line (P{p_idx + 1} L{l_idx + 1})")
+            self._emit_fresh_mutation(f"Split Line (P{p_idx + 1} L{l_idx + 1})")
 
     def _join_line(self) -> None:
         if not self.project:
@@ -3703,7 +3854,7 @@ class LyricsWipingView(QWidget):
             self.project.reset_windows()
             self._rebuild_tree(preserve_view=True, target_page=p_idx, target_line=l_idx)
             self.canvas.update()
-            self.project_mutated.emit(f"Join Line (P{p_idx + 1} L{l_idx + 1})")
+            self._emit_fresh_mutation(f"Join Line (P{p_idx + 1} L{l_idx + 1})")
 
     def _reset_displays(self) -> None:
         if not self.project:
@@ -3714,12 +3865,12 @@ class LyricsWipingView(QWidget):
 
     def _play_current_line(self) -> None:
         line = self.canvas.current_line()
-        if line:
+        if line and not line.is_spacer and line.syllables:
             self.play_line_requested.emit(max(0, line.first_syl_start - 15), line.last_syl_end)
 
     def _current_syllable(self) -> Optional[Tuple[int, int, int, Line, Syllable]]:
         line = self.canvas.current_line()
-        if not line or not line.syllables:
+        if not line or line.is_spacer or not line.syllables:
             return None
         s_idx = self.canvas.selected_syl
         if not (0 <= s_idx < len(line.syllables)):
@@ -3983,38 +4134,41 @@ class LyricsWipingView(QWidget):
             appearance_changed = dlg.apply_appearance_to(self.project.header)
 
             any_style_change = bool(removed or renamed or appearance_changed)
+            rebuilt_tree = False
             if margins_changed or any_style_change:
                 if margins_changed or reassigned_count > 0 or appearance_changed:
                     self._rebuild_tree(preserve_view=True)
                     self.canvas.invalidate_layout_cache()
+                    rebuilt_tree = True
                 self._refresh_style_combo_items()
                 self.canvas.update()
                 self.margins_preview_changed.emit()
             else:
                 self.margins_preview_changed.emit()
 
+            emit_fn = self._emit_fresh_mutation if rebuilt_tree else self.project_mutated.emit
             if margins_changed and any_style_change:
-                self.project_mutated.emit("Update Project Settings (Margins, Styles)")
+                emit_fn("Update Project Settings (Margins, Styles)")
             elif margins_changed:
-                self.project_mutated.emit(
+                emit_fn(
                     f"Update Margins (Top {new_m[2]}, Spacing {new_m[3]})"
                 )
             elif (renamed and removed) or ((renamed or removed) and appearance_changed):
-                self.project_mutated.emit("Update Project Settings (Styles)")
+                emit_fn("Update Project Settings (Styles)")
             elif removed:
                 if len(removed) == 1:
                     lbl = f"Remove Style [{removed[0]}]"
                 else:
                     lbl = f"Remove Styles ({', '.join(f'[{lt}]' for lt in removed)})"
-                self.project_mutated.emit(lbl)
+                emit_fn(lbl)
             elif renamed:
                 if len(renamed) == 1:
                     lbl = f"Rename Style [{renamed[0]}]"
                 else:
                     lbl = f"Rename Styles ({', '.join(f'[{lt}]' for lt in renamed)})"
-                self.project_mutated.emit(lbl)
+                emit_fn(lbl)
             elif appearance_changed:
-                self.project_mutated.emit("Update Style Appearance")
+                emit_fn("Update Style Appearance")
         else:
             self.project.header = orig_header
             self.margins_preview_changed.emit()
@@ -4026,6 +4180,7 @@ class LyricsWipingView(QWidget):
         p_idx, l_idx, s_idx, line, syl = cur
         if line.nudge_syllable_border(s_idx, edge, delta_cs, sticky=self.canvas.sticky_borders):
             self._mark_sticky_key_acted()
+            self.canvas.invalidate_layout_cache()
             self.canvas.update()
             self._refresh_word_adjust_bar()
             edge_lbl = "Start" if edge == "left" else "End"

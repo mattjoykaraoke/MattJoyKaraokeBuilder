@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 import soundfile as sf
 from PySide6.QtCore import QIODevice, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer
+from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer
 
 
 class _PcmStreamDevice(QIODevice):
@@ -15,6 +16,7 @@ class _PcmStreamDevice(QIODevice):
 
     def __init__(self, data: bytes, sr: int, channels: int, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
+        self._lock = threading.Lock()
         self._data: bytes = data
         self._mv = memoryview(data)
         self.sr: int = max(1, sr)
@@ -26,50 +28,57 @@ class _PcmStreamDevice(QIODevice):
 
     @property
     def duration_ms(self) -> float:
-        total_frames = len(self._mv) // self.frame_bytes
-        return (total_frames / self.sr) * 1000.0
+        with self._lock:
+            total_frames = len(self._mv) // self.frame_bytes
+            return (total_frames / self.sr) * 1000.0
 
     def set_data(self, data: bytes, sr: int, channels: int) -> None:
-        self._data = data
-        self._mv = memoryview(data)
-        self.sr = max(1, sr)
-        self.channels = max(1, channels)
-        self.frame_bytes = self.channels * 2
-        self.pos_bytes = min(self.pos_bytes, len(self._mv))
-        self.eof = False
+        with self._lock:
+            self._data = data
+            self._mv = memoryview(data)
+            self.sr = max(1, sr)
+            self.channels = max(1, channels)
+            self.frame_bytes = self.channels * 2
+            clamped = min(self.pos_bytes, len(self._mv))
+            self.pos_bytes = (clamped // self.frame_bytes) * self.frame_bytes
+            self.eof = False
 
     def seek_ms(self, pos_ms: float) -> float:
-        total_frames = len(self._mv) // self.frame_bytes
-        frame = max(0, min(total_frames, int(round((pos_ms / 1000.0) * self.sr))))
-        self.pos_bytes = frame * self.frame_bytes
-        self.eof = frame >= total_frames
-        return (frame / self.sr) * 1000.0
+        with self._lock:
+            total_frames = len(self._mv) // self.frame_bytes
+            frame = max(0, min(total_frames, int(round((pos_ms / 1000.0) * self.sr))))
+            self.pos_bytes = frame * self.frame_bytes
+            self.eof = frame >= total_frames
+            return (frame / self.sr) * 1000.0
 
     def isSequential(self) -> bool:
         return True
 
     def bytesAvailable(self) -> int:
         # Always report data available so QAudioSink stays active/suspended and never needs a slow reopen
-        return max(32768, len(self._mv) - self.pos_bytes) + super().bytesAvailable()
+        with self._lock:
+            rem = max(0, len(self._mv) - self.pos_bytes)
+        return max(32768, rem) + super().bytesAvailable()
 
     def readData(self, maxlen: int) -> bytes:
         if maxlen <= 0:
             return b""
-        # Keep frame alignment
-        req = (maxlen // self.frame_bytes) * self.frame_bytes
-        if req <= 0:
-            return b""
-        rem = len(self._mv) - self.pos_bytes
-        if rem <= 0:
-            self.eof = True
-            return bytes(req)
-        n = min(req, rem)
-        chunk = self._mv[self.pos_bytes : self.pos_bytes + n].tobytes()
-        self.pos_bytes += n
-        if n < req:
-            self.eof = True
-            chunk += bytes(req - n)
-        return chunk
+        with self._lock:
+            # Keep frame alignment
+            req = (maxlen // self.frame_bytes) * self.frame_bytes
+            if req <= 0:
+                return b""
+            rem = len(self._mv) - self.pos_bytes
+            if rem <= 0:
+                self.eof = True
+                return bytes(req)
+            n = min(req, rem)
+            chunk = self._mv[self.pos_bytes : self.pos_bytes + n].tobytes()
+            self.pos_bytes += n
+            if n < req:
+                self.eof = True
+                chunk += bytes(req - n)
+            return chunk
 
     def writeData(self, data) -> int:
         return -1
@@ -103,6 +112,8 @@ class WaveformData:
         data, sr = sf.read(str(path), dtype="float32", always_2d=True)
         sr = max(1, int(sr))
         buckets_per_sec = max(1, int(buckets_per_sec))
+        if not np.all(np.isfinite(data)):
+            data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
         mono_signed = data.mean(axis=1)
         mono = np.abs(mono_signed)
         total_samples = len(mono)
@@ -119,10 +130,14 @@ class WaveformData:
             if max_val > 1e-6:
                 peaks = peaks / max_val
 
-        # Compact mono int16 PCM (~22 kHz) for <5 ms latency audio scrubbing
+        # Compact mono int16 PCM (~22 kHz) with box-average downsampling to reduce aliasing (even SR only)
         if sr >= 40000 and sr % 2 == 0:
-            pcm_f = mono_signed[::2]
-            scrub_sr = sr // 2
+            factor = max(2, int(sr // 22050))
+            if sr % factor != 0:
+                factor = 2
+            trimmed_len = (total_samples // factor) * factor
+            pcm_f = mono_signed[:trimmed_len].reshape(-1, factor).mean(axis=1)
+            scrub_sr = sr // factor
         else:
             pcm_f = mono_signed
             scrub_sr = sr
@@ -130,9 +145,24 @@ class WaveformData:
 
         # Full-quality int16 PCM buffer for instant-start, sample-accurate 1.0x QAudioSink playback
         play_pcm: Optional[bytes] = None
-        play_channels = min(2, data.shape[1]) if data.ndim == 2 else 1
+        in_channels = data.shape[1] if data.ndim == 2 else 1
+        play_channels = 2 if in_channels >= 2 else 1
         if duration_sec <= 1200.0 and total_samples > 0 and sr > 0:
-            play_arr = data[:, :play_channels] if data.ndim == 2 else data
+            if in_channels > 2:
+                # Fold extra surround channels evenly into L/R stereo instead of dropping them
+                left = data[:, 0].copy()
+                right = data[:, 1].copy()
+                for ch_i in range(2, in_channels):
+                    weight = 0.7071 if ch_i == 2 else 0.5
+                    if ch_i % 2 == 0:
+                        left += data[:, ch_i] * weight
+                        if ch_i == 2:
+                            right += data[:, ch_i] * weight
+                    else:
+                        right += data[:, ch_i] * weight
+                play_arr = np.column_stack((left, right))
+            else:
+                play_arr = data[:, :play_channels] if data.ndim == 2 else data
             play_pcm = np.ascontiguousarray(
                 np.clip(play_arr * 32767.0, -32768.0, 32767.0).astype(np.int16)
             ).tobytes()
@@ -213,6 +243,8 @@ class AudioEngine(QObject):
         self._scrub_io: Optional[QIODevice] = None
         self._scrub_sink_sr: int = 0
         self._last_scrub_grain_wall: float = 0.0
+        self._fade_ramp_cache: Dict[int, np.ndarray] = {}
+        self._pending_media_seek_ms: Optional[int] = None
 
         self._stop_at_cs: Optional[float] = None
         self._poll_timer = QTimer(self)
@@ -222,6 +254,37 @@ class AudioEngine(QObject):
 
         self._player.playbackStateChanged.connect(self._on_playback_state)
         self._player.positionChanged.connect(self._on_backend_position)
+        self._player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self._media_devices = QMediaDevices(self)
+        self._media_devices.audioOutputsChanged.connect(self._on_audio_outputs_changed)
+
+    def _on_audio_outputs_changed(self) -> None:
+        was_playing = self.is_playing
+        cur_ms = self.smooth_position_cs * 10.0
+        self._teardown_pcm()
+        self._stop_scrub_sink(dispose=True)
+        if was_playing and self._can_use_pcm():
+            self._start_pcm_at(cur_ms)
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            if self._pending_media_seek_ms is not None:
+                target = self._pending_media_seek_ms
+                self._pending_media_seek_ms = None
+                self._player.setPosition(target)
+
+    def shutdown(self) -> None:
+        """Stop timers and tear down QAudioSink/QIODevice safely prior to window destruction."""
+        self._poll_timer.stop()
+        self._seek_debounce_timer.stop()
+        self._pending_seek_ms = None
+        self._pending_media_seek_ms = None
+        self._teardown_pcm()
+        self._stop_scrub_sink(dispose=True)
+        try:
+            self._player.stop()
+        except Exception:
+            pass
 
     def _reanchor(self, pos_ms: float) -> None:
         now = time.perf_counter()
@@ -268,9 +331,11 @@ class AudioEngine(QObject):
         self.main_path = None
         self.main_waveform = None
         if not self.use_vocal_audio:
-            self._player.setSource(QUrl())
-            if self.vocal_waveform is None:
-                self._teardown_pcm()
+            self._teardown_pcm()
+            if self.vocal_path and self.vocal_path.exists():
+                self._player.setSource(QUrl.fromLocalFile(str(self.vocal_path)))
+            else:
+                self._player.setSource(QUrl())
         self.duration_cs = self.vocal_waveform.duration_cs if self.vocal_waveform is not None else 0
         self.waveform_loaded.emit()
 
@@ -282,12 +347,11 @@ class AudioEngine(QObject):
         self.vocal_waveform = None
         if self.use_vocal_audio:
             self.use_vocal_audio = False
+            self._teardown_pcm()
             if self.main_path and self.main_path.exists():
                 self._player.setSource(QUrl.fromLocalFile(str(self.main_path)))
             else:
                 self._player.setSource(QUrl())
-        if self.main_waveform is None:
-            self._teardown_pcm()
         self.duration_cs = self.main_waveform.duration_cs if self.main_waveform is not None else 0
         self.waveform_loaded.emit()
 
@@ -332,9 +396,13 @@ class AudioEngine(QObject):
         if enabled and self.vocal_path and self.vocal_path.exists():
             self.use_vocal_audio = True
             self._player.setSource(QUrl.fromLocalFile(str(self.vocal_path)))
+            if self.vocal_waveform is not None:
+                self.duration_cs = self.vocal_waveform.duration_cs
         elif not enabled and self.main_path and self.main_path.exists():
             self.use_vocal_audio = False
             self._player.setSource(QUrl.fromLocalFile(str(self.main_path)))
+            if self.main_waveform is not None:
+                self.duration_cs = self.main_waveform.duration_cs
         else:
             return
         self._reanchor(pos_ms)
@@ -345,7 +413,14 @@ class AudioEngine(QObject):
                     self._poll_timer.start()
             else:
                 self._stop_pcm()
-                self._player.setPosition(int(round(pos_ms)))
+                target_int = int(round(pos_ms))
+                self._pending_media_seek_ms = target_int
+                self._seek_target_ms = float(target_int)
+                self._seek_guard_until = time.perf_counter() + 0.35
+                self._awaiting_audio_start = True
+                self._play_start_wall = time.perf_counter()
+                self._play_start_pos_ms = pos_ms
+                self._player.setPosition(target_int)
                 self._player.play()
 
     @property
@@ -423,6 +498,8 @@ class AudioEngine(QObject):
             and self._pcm_stream is not None
             and self._pcm_sink_sr == wf.play_sr
             and self._pcm_sink_ch == wf.play_channels
+            and self._pcm_sink.state() != QAudio.State.StoppedState
+            and self._pcm_sink.error() == QAudio.Error.NoError
         ):
             if self._pcm_stream._data is not wf.play_pcm:
                 self._pcm_stream.set_data(wf.play_pcm, wf.play_sr, wf.play_channels)
@@ -437,6 +514,8 @@ class AudioEngine(QObject):
             fmt.setSampleRate(wf.play_sr)
             fmt.setChannelCount(wf.play_channels)
             fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if not dev.isFormatSupported(fmt):
+                return False
 
             stream = _PcmStreamDevice(wf.play_pcm, wf.play_sr, wf.play_channels, self)
             sink = QAudioSink(dev, fmt, self)
@@ -444,6 +523,12 @@ class AudioEngine(QObject):
             # 25 ms hardware buffer for instantaneous start/stop without underruns
             sink.setBufferSize(max(2048, int(wf.play_sr * wf.play_channels * 2 * 0.025)))
             sink.start(stream)
+            if sink.error() != QAudio.Error.NoError or sink.state() == QAudio.State.StoppedState:
+                sink.stop()
+                sink.deleteLater()
+                stream.close()
+                stream.deleteLater()
+                return False
             sink.suspend()
 
             self._pcm_stream = stream
@@ -463,9 +548,16 @@ class AudioEngine(QObject):
         try:
             actual_start_ms = self._pcm_stream.seek_ms(pos_ms)
             self._pcm_sink.setVolume(self._output.volume())
-            self._pcm_base_processed_us = int(self._pcm_sink.processedUSecs())
-            if not self._pcm_active:
+            # Reset hardware buffer so stale pre-pause/pre-seek audio never bleeds on resume/seek
+            if self._pcm_active or abs(actual_start_ms - self._pcm_hw_pos_ms) > 1.0:
+                self._pcm_sink.reset()
+                self._pcm_sink.start(self._pcm_stream)
+                if self._pcm_sink.error() != QAudio.Error.NoError or self._pcm_sink.state() == QAudio.State.StoppedState:
+                    self._teardown_pcm()
+                    return False
+            else:
                 self._pcm_sink.resume()
+            self._pcm_base_processed_us = int(self._pcm_sink.processedUSecs())
 
             now = time.perf_counter()
             self._pcm_active = True
@@ -485,20 +577,29 @@ class AudioEngine(QObject):
         if not self.scrub_audio_enabled:
             self._stop_scrub_sink()
 
-    def _stop_scrub_sink(self) -> None:
+    def _stop_scrub_sink(self, *, dispose: bool = False) -> None:
         if self._scrub_sink is not None:
             try:
                 self._scrub_sink.stop()
             except Exception:
                 pass
+            if dispose:
+                self._scrub_sink.deleteLater()
+                self._scrub_sink = None
+                self._scrub_sink_sr = 0
             self._scrub_io = None
 
     def _ensure_scrub_sink(self, sr: int) -> Optional[QIODevice]:
         if sr <= 0:
             return None
-        if self._scrub_sink is not None and self._scrub_sink_sr == sr and self._scrub_io is not None:
+        if (
+            self._scrub_sink is not None
+            and self._scrub_sink_sr == sr
+            and self._scrub_io is not None
+            and self._scrub_sink.error() == QAudio.Error.NoError
+        ):
             return self._scrub_io
-        self._stop_scrub_sink()
+        self._stop_scrub_sink(dispose=True)
         try:
             dev = QMediaDevices.defaultAudioOutput()
             if dev.isNull():
@@ -507,15 +608,19 @@ class AudioEngine(QObject):
             fmt.setSampleRate(sr)
             fmt.setChannelCount(1)
             fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if not dev.isFormatSupported(fmt):
+                return None
             self._scrub_sink = QAudioSink(dev, fmt, self)
             self._scrub_sink.setVolume(self._output.volume())
             self._scrub_sink.setBufferSize(max(2048, int(sr * 2 * 0.12)))
             self._scrub_io = self._scrub_sink.start()
+            if self._scrub_sink.error() != QAudio.Error.NoError:
+                self._stop_scrub_sink(dispose=True)
+                return None
             self._scrub_sink_sr = sr
             return self._scrub_io
         except Exception:
-            self._scrub_sink = None
-            self._scrub_io = None
+            self._stop_scrub_sink(dispose=True)
             return None
 
     def play_scrub_grain(self, cs: float) -> None:
@@ -540,9 +645,12 @@ class AudioEngine(QObject):
         if len(chunk) < 16:
             return
 
-        # Apply smooth 8 ms cosine fade-in/out to prevent clicks/pops
+        # Apply smooth 8 ms cosine fade-in/out to prevent clicks/pops (cached per fade length)
         fade = min(len(chunk) // 4, max(8, int(sr * 0.008)))
-        ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32)))
+        ramp = self._fade_ramp_cache.get(fade)
+        if ramp is None:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32)))
+            self._fade_ramp_cache[fade] = ramp
         chunk[:fade] *= ramp
         chunk[-fade:] *= ramp[::-1]
         pcm_bytes = np.clip(chunk, -32768.0, 32767.0).astype(np.int16).tobytes()
@@ -610,14 +718,6 @@ class AudioEngine(QObject):
                     self._play_start_pos_ms = cur_ms
                     self._player.play()
 
-    def set_volume(self, vol: float) -> None:
-        v = max(0.0, min(1.0, vol))
-        self._output.setVolume(v)
-        if self._scrub_sink is not None:
-            self._scrub_sink.setVolume(v)
-        if self._pcm_sink is not None:
-            self._pcm_sink.setVolume(v)
-
     def play(self) -> None:
         self._stop_scrub_sink()
         self._stop_at_cs = None
@@ -673,8 +773,10 @@ class AudioEngine(QObject):
         self._stop_scrub_sink()
         self._seek_debounce_timer.stop()
         self._pending_seek_ms = None
-        self._stop_at_cs = float(max(start_cs + 1, end_cs))
-        pos_ms = float(max(0, start_cs) * 10)
+        safe_start = max(0, int(start_cs))
+        safe_end = max(safe_start + 1, int(end_cs))
+        self._stop_at_cs = float(safe_end)
+        pos_ms = float(safe_start * 10)
         if self._can_use_pcm() and self._start_pcm_at(pos_ms):
             self._player.pause()
             self._poll_timer.start()
@@ -683,13 +785,16 @@ class AudioEngine(QObject):
         self._stop_pcm()
         self._seek_target_ms = pos_ms
         self._seek_guard_until = time.perf_counter() + 0.22
-        self._player.setPosition(int(round(pos_ms)))
+        if not self._player.source().isEmpty():
+            self._player.setPosition(int(round(pos_ms)))
         self._reanchor(pos_ms)
         self._awaiting_audio_start = not self._player.source().isEmpty()
         self._play_start_wall = time.perf_counter()
         self._play_start_pos_ms = pos_ms
         self._player.play()
         self._poll_timer.start()
+        if self._player.source().isEmpty():
+            self.state_changed.emit(True)
 
     def _on_poll(self) -> None:
         now = time.perf_counter()

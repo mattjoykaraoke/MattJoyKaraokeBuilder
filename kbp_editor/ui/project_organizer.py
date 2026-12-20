@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import os
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..model import KbpProject
+from ..model import KbpProject, clean_filename_part
 from ..tap_sync import (
     TapSyncDraft,
     default_autosaves_dir,
@@ -32,6 +33,7 @@ from ..tap_sync import (
     register_saved_project,
     unregister_saved_projects,
 )
+from .common import make_app_settings
 
 
 def _fmt_mtime(path: Path) -> str:
@@ -68,8 +70,6 @@ class ProjectOrganizerDialog(QDialog):
         # Autosave tab entries: (path, TapSyncDraft)
         self._autosave_entries: List[Tuple[Path, TapSyncDraft]] = []
         self.selected_project_path: Optional[Path] = None
-        # Backward-compatible alias
-        self.selected_draft_path: Optional[Path] = None
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
@@ -91,10 +91,7 @@ class ProjectOrganizerDialog(QDialog):
         self._tabs.currentChanged.connect(self._update_tab_buttons)
         root.addWidget(self._tabs, 1)
 
-        # Keep ._table pointing to autosave table when callers inspect autosaves, or active table via helper
-        self._table = self._autosave_table
-
-        self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._settings = make_app_settings()
         row_opts = QHBoxLayout()
         self._inc_audio_cb = QCheckBox("Include main audio && vocal stem when exporting .zip bundle", self)
         self._inc_audio_cb.setChecked(self._settings.value("bundle_include_audio", True, type=bool))
@@ -280,24 +277,16 @@ class ProjectOrganizerDialog(QDialog):
         return [(self._autosave_entries[r][0], self._autosave_entries[r][1].display_name) for r in rows]
 
     def _current_path(self) -> Optional[Path]:
-        if self._is_saved_tab():
-            row = self._saved_table.currentRow()
-            if 0 <= row < len(self._saved_entries):
-                return self._saved_entries[row][0]
-            sel = self._selected_entries()
-            return sel[0][0] if sel else None
-        row = self._autosave_table.currentRow()
-        if 0 <= row < len(self._autosave_entries):
-            return self._autosave_entries[row][0]
         sel = self._selected_entries()
-        return sel[0][0] if sel else None
+        if sel:
+            return sel[0][0]
+        return None
 
     def _open_selected(self) -> None:
         path = self._current_path()
         if path is None:
             return
         self.selected_project_path = path
-        self.selected_draft_path = path
         self.accept()
 
     def _export_selected(self) -> None:
@@ -309,19 +298,47 @@ class ProjectOrganizerDialog(QDialog):
                 draft = TapSyncDraft.load_json(path)
             else:
                 draft = TapSyncDraft.from_kbp_file(path)
+                # Fall back to QSettings-stored vocal stem when exporting a .kbp without sibling .mjkp
+                if not draft.vocal_path:
+                    try:
+                        raw_map = str(self._settings.value("vocal_stems_json", "{}") or "{}")
+                        vmap = json.loads(raw_map)
+                        if isinstance(vmap, dict):
+                            key = str(path.resolve()).lower()
+                            for k, v in vmap.items():
+                                if str(k).lower() == key and v:
+                                    draft.vocal_path = str(v)
+                                    break
+                    except Exception:
+                        pass
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not load project for export:\n{exc}")
             return
-        default_name = f"{draft.display_name}.zip"
+        stem = clean_filename_part(draft.display_name) or "project"
+        default_name = f"{stem}.zip"
         out_path, _ = QFileDialog.getSaveFileName(self, "Export Project Bundle", default_name, "Project Bundle (*.zip)")
         if not out_path:
             return
+        if not out_path.lower().endswith(".zip"):
+            out_path = out_path + ".zip"
+        inc_audio = self._inc_audio_cb.isChecked()
+        missing_notes: List[str] = []
+        if inc_audio:
+            if draft.audio_path and not Path(draft.audio_path).is_file():
+                missing_notes.append(f"Main audio not found: {draft.audio_path}")
+            if draft.vocal_path and not Path(draft.vocal_path).is_file():
+                missing_notes.append(f"Vocal stem not found: {draft.vocal_path}")
         try:
-            draft.export_bundle_zip(out_path, include_audio=self._inc_audio_cb.isChecked())
+            draft.export_bundle_zip(out_path, include_audio=inc_audio)
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not export project bundle:\n{exc}")
             return
-        QMessageBox.information(self, "Bundle Exported", f"Exported portable project bundle to:\n{out_path}")
+        msg = f"Exported portable project bundle to:\n{out_path}"
+        if missing_notes:
+            msg += "\n\nNote (not included):\n" + "\n".join(missing_notes)
+            QMessageBox.warning(self, "Bundle Exported (Missing Audio)", msg)
+        else:
+            QMessageBox.information(self, "Bundle Exported", msg)
 
     def _import_bundle(self) -> None:
         zip_path, _ = QFileDialog.getOpenFileName(self, "Import Project Bundle", "", "Project Bundle (*.zip)")
@@ -331,15 +348,19 @@ class ProjectOrganizerDialog(QDialog):
         if not dest_dir:
             return
         try:
-            folder_name = Path(zip_path).stem
+            folder_name = clean_filename_part(Path(zip_path).stem) or "imported_project"
             target_dir = Path(dest_dir) / folder_name
+            if target_dir.exists() and any(target_dir.iterdir()):
+                idx = 2
+                while (Path(dest_dir) / f"{folder_name} ({idx})").exists():
+                    idx += 1
+                target_dir = Path(dest_dir) / f"{folder_name} ({idx})"
             _draft, json_path = TapSyncDraft.import_bundle_zip(zip_path, target_dir)
             register_saved_project(json_path, self._registry_path)
         except Exception as exc:
             QMessageBox.critical(self, "Import Failed", f"Could not import project bundle:\n{exc}")
             return
         self.selected_project_path = json_path
-        self.selected_draft_path = json_path
         self.accept()
 
     def _delete_selected(self) -> None:
@@ -423,7 +444,4 @@ class ProjectOrganizerDialog(QDialog):
             self._refresh_tables()
 
     def _open_folder(self) -> None:
-        try:
-            os.startfile(str(self._autosaves_dir))
-        except Exception:
-            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._autosaves_dir)))

@@ -133,28 +133,33 @@ Manage explicitly saved `.kbp` projects, Tap Sync drafts, and companion **`Synce
 
 ## Getting Started
 
+### Windows Installer (Recommended)
+Download and run the latest `MattJoyKaraokeBuilder_Setup_vX.Y.Z.exe` installer from the [GitHub Releases](https://github.com/MattJoyKaraoke/MattJoyKaraokeBuilder/releases) page.
+
 ### Requirements
-- **Python 3.11+** (tested on Python 3.13, Windows)
-- Dependencies listed in [`requirements.txt`](requirements.txt): `PySide6`, `numpy`, `soundfile`, `kbputils`
+- **Python 3.12+** (tested on Python 3.13 / 3.14, Windows) — only needed when running from source
+- Runtime dependencies listed in [`requirements.txt`](requirements.txt): `PySide6-Addons` (`>=6.12.0,!=6.12.1`, includes `PySide6-Essentials` and `QtMultimedia`; `6.12.1` is excluded due to a `QPlainTextEdit.document()` hang on Windows), `numpy`, `soundfile`, `kbputils`
+- Development/testing dependencies listed in [`requirements-dev.txt`](requirements-dev.txt): `pytest`, `pyinstaller`
 - **Optional Companion Tools:**
   - [Local Lyric Splitter](https://github.com/mattjoykaraoke/LocalLyricSplitter) — for automatic lyric fetching and syllable splitting in Tap Sync
   - [ChromaLyric](https://github.com/mattjoykaraoke/ChromaLyric) — for visual `.ass` karaoke styling from the Finishing tab
   - [FFmpeg](https://ffmpeg.org/) — for rendering 1080p 60 fps `.mp4` / transparent `.mov` karaoke videos and prepending title cards
 
-### Installation & Running from Source
+### Running from Source (Advanced Users)
 ```powershell
-git clone https://github.com/MattJoyKaraoke/Advanced-KBP-Editor.git
-cd Advanced-KBP-Editor
+git clone https://github.com/MattJoyKaraoke/MattJoyKaraokeBuilder.git
+cd MattJoyKaraokeBuilder
 python -m venv venv
 .\venv\Scripts\pip install -r requirements.txt
 .\venv\Scripts\python main.py
 ```
 
-On Windows, you can also launch directly using [`run.bat`](run.bat) (or drop a `.kbp` file onto `run.bat` / the app window).
+You can also pass a `.kbp`, `.mjkp`, or `.txt` file path directly to `main.py` (or drag and drop it onto the app window).
 
 ### Running Tests
 ```powershell
-.\venv\Scripts\pytest -v
+.\venv\Scripts\pip install -r requirements-dev.txt
+.\venv\Scripts\python -m pytest -v
 ```
 
 ---

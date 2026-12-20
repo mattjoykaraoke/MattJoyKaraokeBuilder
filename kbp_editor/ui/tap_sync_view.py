@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import threading
 from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QEvent, QObject, QSettings, QThread, Qt, QLineF, QRectF, QUrl, Signal
@@ -10,7 +11,6 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
-    QFontMetrics,
     QFontMetricsF,
     QKeyEvent,
     QKeySequence,
@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
 
 from ..audio import AudioEngine
 from ..local_lyric_splitter import find_local_lyric_splitter_exe, run_local_lyric_splitter
-from ..model import KbpHeader, KbpProject, KbpStyle, Line, Page, Syllable, parse_line_to_syllables, read_kbp_text, suggest_project_filename
+from ..model import KbpHeader, KbpProject, Line, Page, Syllable, parse_line_to_syllables, read_kbp_text, suggest_project_filename
 from ..tap_sync import (
     TapLine,
     TapPage,
@@ -56,14 +56,14 @@ from ..tap_sync import (
     default_drafts_dir,
     register_saved_project,
 )
+from ..video_export import kill_process_tree
 from .common import (
     BORDER_NEAR_RATIO,
     BORDER_OVERFLOW_RATIO,
-    VIDEO_CDG_SCALE_X,
-    VIDEO_LOGICAL_W,
     WaveformTileCache,
     format_time_cs,
     line_vertical_bounds_16_9,
+    make_app_settings,
     make_ribbon_divider,
     make_ribbon_section,
     make_video_font,
@@ -73,11 +73,6 @@ from .common import (
 )
 from .project_organizer import ProjectOrganizerDialog
 
-
-_VIDEO_LOGICAL_W = VIDEO_LOGICAL_W
-_VIDEO_CDG_SCALE_X = VIDEO_CDG_SCALE_X
-_BORDER_NEAR_RATIO = BORDER_NEAR_RATIO
-_BORDER_OVERFLOW_RATIO = BORDER_OVERFLOW_RATIO
 
 _SYNC_BTN_IDLE_STYLE = (
     "QPushButton { background-color: #dc2626; color: #ffffff; font-weight: bold; }"
@@ -93,11 +88,6 @@ _PAUSE_BTN_ACTIVE_STYLE = (
     "QPushButton { background-color: #b45309; color: #ffffff; font-weight: bold; }"
     "QPushButton:hover { background-color: #d97706; }"
 )
-
-
-_video_usable_width = video_usable_width
-_make_video_font = make_video_font
-_measure_line_16_9 = measure_line_16_9
 
 
 class _LocalLyricSplitterWorker(QThread):
@@ -120,16 +110,15 @@ class _LocalLyricSplitterWorker(QThread):
         self._song = song
         self._audio_path = audio_path
         self._process_holder: Dict[str, object] = {}
+        self._cancel_event = threading.Event()
         self._cancelled: bool = False
 
     def cancel(self) -> None:
         self._cancelled = True
+        self._cancel_event.set()
         proc = self._process_holder.get("proc")
         if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            kill_process_tree(proc)
 
     def run(self) -> None:
         try:
@@ -139,11 +128,12 @@ class _LocalLyricSplitterWorker(QThread):
                 self._song,
                 audio_path=self._audio_path,
                 process_holder=self._process_holder,
+                cancel_event=self._cancel_event,
             )
-            if not self._cancelled:
+            if not self._cancelled and not self._cancel_event.is_set():
                 self.succeeded.emit(lyrics)
         except Exception as exc:
-            if not self._cancelled:
+            if not self._cancelled and not self._cancel_event.is_set():
                 self.failed.emit(str(exc))
 
 
@@ -163,7 +153,7 @@ class _LyricsInputDialog(QDialog):
         self.setWindowTitle("Obtain / Enter Lyrics for Tap Sync")
         self.resize(640, 560)
         self._draft = draft
-        self._settings = settings or QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._settings = settings or make_app_settings()
         self._lls_worker: Optional[_LocalLyricSplitterWorker] = None
 
         layout = QVBoxLayout(self)
@@ -324,9 +314,11 @@ class _LyricsInputDialog(QDialog):
         )
         self._lls_worker.succeeded.connect(self._on_lls_succeeded)
         self._lls_worker.failed.connect(self._on_lls_failed)
+        self._lls_worker.finished.connect(self._lls_worker.deleteLater)
         self._lls_worker.start()
 
     def _on_lls_succeeded(self, lyrics: str) -> None:
+        self._lls_worker = None
         self._text_edit.setPlainText(lyrics)
         self._set_lls_busy(
             False,
@@ -336,13 +328,18 @@ class _LyricsInputDialog(QDialog):
         self._text_edit.setFocus()
 
     def _on_lls_failed(self, error_msg: str) -> None:
+        self._lls_worker = None
         self._set_lls_busy(False, "Local Lyric Splitter failed.", "#fca5a5")
         QMessageBox.warning(self, "Local Lyric Splitter Failed", error_msg)
 
     def _stop_lls_worker(self) -> None:
-        if self._lls_worker is not None and self._lls_worker.isRunning():
-            self._lls_worker.cancel()
-            self._lls_worker.wait(2000)
+        worker = self._lls_worker
+        self._lls_worker = None
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            if not worker.wait(3000):
+                worker.terminate()
+                worker.wait(500)
 
     def reject(self) -> None:
         self._stop_lls_worker()
@@ -457,7 +454,7 @@ class _PageLyricsEditDialog(QDialog):
             non_empty_count += 1
             cur_chunk.append(stripped)
             rendered = "".join(parse_line_to_syllables(stripped))
-            line_w, usable_w, style_used = _measure_line_16_9(rendered, self._header, self._default_style)
+            line_w, usable_w, style_used = measure_line_16_9(rendered, self._header, self._default_style)
             ratio = line_w / usable_w if usable_w > 0 else 0.0
             if ratio > max_ratio:
                 max_ratio = ratio
@@ -488,8 +485,8 @@ class _PageLyricsEditDialog(QDialog):
                 v_over_chunks.append((c_idx, len(chunk)))
 
         pct = int(round(max_ratio * 100))
-        is_h_over = max_ratio > _BORDER_OVERFLOW_RATIO
-        is_h_near = max_ratio >= _BORDER_NEAR_RATIO
+        is_h_over = max_ratio > BORDER_OVERFLOW_RATIO
+        is_h_near = max_ratio >= BORDER_NEAR_RATIO
         is_v_over = len(v_over_chunks) > 0
 
         if is_h_over and is_v_over:
@@ -597,6 +594,9 @@ class _RollingTeleprompterWidget(QWidget):
         self._cached_counts = None
         self._cached_header = None
 
+    def invalidate_counts_only(self) -> None:
+        self._cached_counts = None
+
     def _ensure_header(self) -> KbpHeader:
         did = id(self.draft)
         if self._cached_header is None or self._cached_draft_id != did:
@@ -605,18 +605,14 @@ class _RollingTeleprompterWidget(QWidget):
 
     def _ensure_draft_cache(self) -> Tuple[List[Tuple[int, int, TapLine]], int, int]:
         did = id(self.draft)
-        if self._cached_flat_lines is None or self._cached_counts is None or self._cached_draft_id != did:
+        if self._cached_flat_lines is None or self._cached_draft_id != did:
             self._cached_flat_lines = self.draft.flat_lines()
-            self._cached_counts = (self.draft.synced_syllables(), self.draft.total_syllables())
             self._cached_header = self.draft.resolve_header()
+            self._cached_counts = (self.draft.synced_syllables(), self.draft.total_syllables())
             self._cached_draft_id = did
+        elif self._cached_counts is None:
+            self._cached_counts = (self.draft.synced_syllables(), self.draft.total_syllables())
         return self._cached_flat_lines, self._cached_counts[0], self._cached_counts[1]
-
-    def reset_scroll(self) -> None:
-        if self.preview_flat_idx is not None:
-            self.preview_flat_idx = None
-            self.update()
-            self.preview_scrolled.emit()
 
     def _cursor_flat_index(self, flat_lines: List[Tuple[int, int, TapLine]]) -> int:
         focus_coord = self.cursor or self.open_coord
@@ -785,7 +781,7 @@ class _RollingTeleprompterWidget(QWidget):
 
         # Compute 16:9 safe-area vertical border geometry scaled from the active KBP style font
         header = self._ensure_header()
-        usable_w_1080 = _video_usable_width(header)
+        usable_w_1080 = video_usable_width(header)
         gutter = 76.0 if self.duet_mode else max(44.0, w * 0.06)
         max_guide_w = max(200.0, w - 2.0 * gutter)
         guide_scale = min(max_guide_w / usable_w_1080, 0.46)
@@ -794,17 +790,17 @@ class _RollingTeleprompterWidget(QWidget):
         guide_right_x = guide_left_x + guide_w
 
         _, _, active_line_obj = flat_lines[active_flat_idx]
-        active_video_w, _, active_style = _measure_line_16_9(
+        active_video_w, _, active_style = measure_line_16_9(
             active_line_obj.full_text, header, active_line_obj.style
         )
         active_ratio = active_video_w / usable_w_1080 if usable_w_1080 > 0 else 0.0
 
         # Draw thin vertical 16:9 page borders spanning the lyric preview area
-        if active_ratio > _BORDER_OVERFLOW_RATIO:
+        if active_ratio > BORDER_OVERFLOW_RATIO:
             guide_pen_color = QColor(239, 68, 68, 215)
             guide_active_color = QColor(248, 113, 113, 245)
             guide_lbl_color = QColor(252, 165, 165)
-        elif active_ratio >= _BORDER_NEAR_RATIO:
+        elif active_ratio >= BORDER_NEAR_RATIO:
             guide_pen_color = QColor(245, 158, 11, 185)
             guide_active_color = QColor(251, 191, 36, 235)
             guide_lbl_color = QColor(253, 230, 138)
@@ -821,9 +817,9 @@ class _RollingTeleprompterWidget(QWidget):
 
         # Subtle bottom caption showing the active font & 16:9 width percentage
         pct = int(round(active_ratio * 100))
-        if active_ratio > _BORDER_OVERFLOW_RATIO:
+        if active_ratio > BORDER_OVERFLOW_RATIO:
             fit_suffix = f"{pct}% — Exceeds 16:9 border!"
-        elif active_ratio >= _BORDER_NEAR_RATIO:
+        elif active_ratio >= BORDER_NEAR_RATIO:
             fit_suffix = f"{pct}% — Near 16:9 border"
         else:
             fit_suffix = f"{pct}%"
@@ -916,11 +912,11 @@ class _RollingTeleprompterWidget(QWidget):
             line_style = header.get_style(st_upper)
             if is_active_line:
                 # Active line uses the exact KBP style font scaled 1:1 with the 16:9 vertical borders
-                font = _make_video_font(line_style, scale=guide_scale)
+                font = make_video_font(line_style, scale=guide_scale)
             else:
                 # Upcoming/previous lines scale down for visual hierarchy while keeping style family
                 rel_scale = guide_scale * (0.68 if rel == 1 else 0.58)
-                font = _make_video_font(line_style, scale=rel_scale)
+                font = make_video_font(line_style, scale=rel_scale)
             painter.setFont(font)
             fm = QFontMetricsF(font)
 
@@ -1151,10 +1147,17 @@ class _TapWaveformStrip(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self._drag_scroll_left_cs = None
+            self.update()
+
+    def focusOutEvent(self, event) -> None:
         if self._dragging:
             self._dragging = False
             self._drag_scroll_left_cs = None
             self.update()
+        super().focusOutEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta().y()
@@ -1213,7 +1216,8 @@ class TapSyncView(QWidget):
         self._pending_seek_cs: Optional[float] = None
         self._draft_file_path: Optional[Path] = None
         self._source_kbp_path: Optional[Path] = None
-        self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._cached_header: Optional[KbpHeader] = None
+        self._settings = make_app_settings()
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._build_ui()
@@ -1331,7 +1335,7 @@ class TapSyncView(QWidget):
         self._btn_back_line.setToolTip(
             "Restart current line (or step back to previous line if pressed again), erasing subsequent syncs and rewinding to the previous line's end"
         )
-        self._btn_back_line.clicked.connect(self.restart_or_back_line)
+        self._btn_back_line.clicked.connect(lambda: self.restart_or_back_line(confirm_if_idle=True))
         tap_r1.addWidget(self._btn_back_line)
 
         self._btn_retap = QPushButton("Re-tap Line (R)", ribbon)
@@ -1913,12 +1917,21 @@ class TapSyncView(QWidget):
     def _autosave(self) -> None:
         self.archive_current_draft()
 
+    def _invalidate_header_cache(self) -> None:
+        self._cached_header = None
+
+    def _get_resolved_header(self) -> KbpHeader:
+        if self._cached_header is None:
+            self._cached_header = self.draft.resolve_header()
+        return self._cached_header
+
     def _apply_draft(self, draft: TapSyncDraft, load_audio: bool = True, clear_history: bool = True) -> bool:
         if self._is_syncing:
             self.stop_syncing()
         if clear_history:
             self._clear_edit_history()
         self.draft = draft
+        self._invalidate_header_cache()
         self._teleprompter.draft = draft
         self._teleprompter.preview_flat_idx = None
         self._teleprompter.invalidate_cache()
@@ -2210,6 +2223,7 @@ class TapSyncView(QWidget):
             self._settings.setValue("default_template_kbp", path)
             self._settings.sync()
             self._refresh_template_btn()
+            self._invalidate_header_cache()
             self._teleprompter.invalidate_cache()
             self._rebuild_tree()
             self._teleprompter.update()
@@ -2257,6 +2271,7 @@ class TapSyncView(QWidget):
         val = bool(enabled)
         if self.draft.duet_mode != val:
             self.draft.duet_mode = val
+            self._invalidate_header_cache()
             self._clear_edit_history()
             self._set_dirty(True)
         self._duet_btn.blockSignals(True)
@@ -2290,6 +2305,7 @@ class TapSyncView(QWidget):
         if self._is_syncing:
             self.stop_syncing()
         self.draft.duet_mode = True
+        self._invalidate_header_cache()
         self._duet_setup_mode = True
         self._duet_btn.blockSignals(True)
         self._duet_btn.setChecked(True)
@@ -2518,7 +2534,7 @@ class TapSyncView(QWidget):
         self._line_tree.clear()
         self._item_by_coord.clear()
         hdr_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
-        header = self.draft.resolve_header()
+        header = self._get_resolved_header()
         for p_idx, page in enumerate(self.draft.pages):
             has_v_over = any(
                 line_vertical_bounds_16_9(l_idx, header, ln.style)[2]
@@ -2572,13 +2588,13 @@ class TapSyncView(QWidget):
         header: Optional[KbpHeader] = None,
         row_idx: Optional[int] = None,
     ) -> None:
-        hdr = header if header is not None else self.draft.resolve_header()
-        line_w, usable_w, style_used = _measure_line_16_9(line.full_text, hdr, line.style)
+        hdr = header if header is not None else self._get_resolved_header()
+        line_w, usable_w, style_used = measure_line_16_9(line.full_text, hdr, line.style)
         ratio = line_w / usable_w if usable_w > 0 else 0.0
         pct = int(round(ratio * 100))
         is_v_over = row_idx is not None and line_vertical_bounds_16_9(row_idx, hdr, line.style)[2]
         page_hint = f" — Double-click to edit Page {p_idx + 1}" if p_idx is not None else ""
-        if ratio > _BORDER_OVERFLOW_RATIO and is_v_over and row_idx is not None:
+        if ratio > BORDER_OVERFLOW_RATIO and is_v_over and row_idx is not None:
             item.setToolTip(
                 0,
                 f"16:9 width: {pct}% ({style_used.font_name} {style_used.font_size}pt) "
@@ -2590,12 +2606,12 @@ class TapSyncView(QWidget):
                 f"16:9 width: {pct}% ({style_used.font_name} {style_used.font_size}pt) "
                 f"— Exceeds 16:9 vertical border (line {row_idx + 1} outside safe height)!{page_hint}",
             )
-        elif ratio > _BORDER_OVERFLOW_RATIO:
+        elif ratio > BORDER_OVERFLOW_RATIO:
             item.setToolTip(
                 0,
                 f"16:9 width: {pct}% ({style_used.font_name} {style_used.font_size}pt) — Exceeds 16:9 border!{page_hint}",
             )
-        elif ratio >= _BORDER_NEAR_RATIO:
+        elif ratio >= BORDER_NEAR_RATIO:
             item.setToolTip(
                 0,
                 f"16:9 width: {pct}% ({style_used.font_name} {style_used.font_size}pt) — Close to 16:9 border{page_hint}",
@@ -2631,9 +2647,9 @@ class TapSyncView(QWidget):
             item.setForeground(0, QBrush(QColor(110, 231, 183)))
         elif st == "partial":
             item.setForeground(0, QBrush(QColor(251, 191, 36)))
-        elif ratio > _BORDER_OVERFLOW_RATIO or is_v_over:
+        elif ratio > BORDER_OVERFLOW_RATIO or is_v_over:
             item.setForeground(0, QBrush(QColor(252, 165, 165)))
-        elif ratio >= _BORDER_NEAR_RATIO:
+        elif ratio >= BORDER_NEAR_RATIO:
             item.setForeground(0, QBrush(QColor(253, 230, 138)))
         else:
             item.setForeground(0, QBrush(QColor(203, 213, 225)))
@@ -2643,7 +2659,7 @@ class TapSyncView(QWidget):
         if item is not None and 0 <= p_idx < len(self.draft.pages) and 0 <= l_idx < len(self.draft.pages[p_idx].lines):
             line = self.draft.pages[p_idx].lines[l_idx]
             item.setText(0, self._format_tree_line(line))
-            self._style_tree_item(item, line, p_idx=p_idx, row_idx=l_idx)
+            self._style_tree_item(item, line, p_idx=p_idx, header=self._get_resolved_header(), row_idx=l_idx)
 
     def _highlight_cursor_in_tree(self) -> None:
         focus = self._cursor or self._open_coord
@@ -2721,7 +2737,7 @@ class TapSyncView(QWidget):
         dlg = _PageLyricsEditDialog(
             page_idx=page_idx,
             page=page,
-            header=self.draft.resolve_header(),
+            header=self._get_resolved_header(),
             focus_line_idx=line_idx,
             parent=self,
         )
@@ -2736,6 +2752,7 @@ class TapSyncView(QWidget):
 
         self._push_undo_snapshot(f"Edit Page {page_idx + 1} Lyrics")
         focus_page_idx, inserted = self.draft.replace_page_from_text(page_idx, dlg.lyrics_text)
+        self._invalidate_header_cache()
         self._open_coord = None
         self._last_released_coord = None
         self._punch_line = None
@@ -2774,7 +2791,7 @@ class TapSyncView(QWidget):
             self.status_message.emit(f"Updated Page {page_idx + 1} lyrics", 3000)
         self.setFocus()
 
-    def _sync_visuals(self) -> None:
+    def _sync_visuals(self, *, timestamps_only: bool = False) -> None:
         self._teleprompter.cursor = self._cursor
         self._teleprompter.open_coord = self._open_coord
         self._teleprompter.is_syncing = self._is_syncing
@@ -2784,7 +2801,10 @@ class TapSyncView(QWidget):
         self._teleprompter.duet_pass = self.draft.duet_pass
         self._teleprompter.duet_setup_mode = self._duet_setup_mode
         self._teleprompter.punch_line = self._punch_line
-        self._teleprompter.invalidate_cache()
+        if timestamps_only:
+            self._teleprompter.invalidate_counts_only()
+        else:
+            self._teleprompter.invalidate_cache()
         self._teleprompter.update()
         self._waveform.update()
         self._update_duet_ui()
@@ -2821,7 +2841,7 @@ class TapSyncView(QWidget):
         if p_idx is None or not (0 <= p_idx < len(self.draft.pages)):
             return None, None, ""
         t_page = self.draft.pages[p_idx]
-        header = self.draft.resolve_header()
+        header = self._get_resolved_header()
         built_lines: List[Line] = []
         unsynced_base = 10**9
         for t_line in t_page.lines:
@@ -3086,7 +3106,7 @@ class TapSyncView(QWidget):
             self.status_message.emit(f"Cued re-tap for P{p_i + 1} L{l_i + 1} — press Shift+Space when ready", 3500)
             self.setFocus()
 
-    def restart_or_back_line(self) -> None:
+    def restart_or_back_line(self, *, confirm_if_idle: bool = False) -> None:
         """
         KBS-style Back / Restart Line (Left Arrow):
         - If the current line has any tapped syllables, erases this line and all subsequent lines.
@@ -3126,6 +3146,22 @@ class TapSyncView(QWidget):
             target_idx = cur_idx
         else:
             target_idx = max(0, cur_idx - 1)
+
+        if confirm_if_idle and not self._is_syncing:
+            synced_to_wipe = sum(1 for i in range(target_idx, len(flat_lines)) if flat_lines[i][2].first_start_cs is not None)
+            if synced_to_wipe > 0:
+                tp_q, tl_q, _ = flat_lines[target_idx]
+                reply = QMessageBox.question(
+                    self,
+                    "Confirm Back Line",
+                    f"Going back to P{tp_q + 1} L{tl_q + 1} will clear timestamps on "
+                    f"{synced_to_wipe} synced line{'s' if synced_to_wipe != 1 else ''} from that point forward.\n\n"
+                    "Continue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
 
         # Erase target line and everything subsequent so continuous resyncing stays clean
         for i in range(target_idx, len(flat_lines)):
@@ -3172,15 +3208,22 @@ class TapSyncView(QWidget):
         if coord is None:
             return
         p_i, l_i = coord
-        self.draft.pages[p_i].lines[l_i].clear_timing()
+        target_line = self.draft.pages[p_i].lines[l_i]
+        target_line.clear_timing()
         self._clear_edit_history()
         self._set_dirty(True)
         self._update_tree_line(p_i, l_i)
-        self._cursor = (p_i, l_i, 0)
+        if self.draft.duet_mode and not self.draft.is_line_in_pass(target_line):
+            self._cursor = (
+                self.draft.first_unsynced_coord_for_pass(self.draft.duet_pass)
+                or self.draft.first_coord_for_pass(self.draft.duet_pass)
+            )
+        else:
+            self._cursor = (p_i, l_i, 0)
         self._open_coord = None
         self._last_released_coord = None
         self._autosave()
-        self._sync_visuals()
+        self._sync_visuals(timestamps_only=True)
         self.history_changed.emit()
 
     def _clear_all_syncs(self) -> None:
@@ -3204,12 +3247,15 @@ class TapSyncView(QWidget):
                 self._update_tree_line(p_i, l_i)
         self._clear_edit_history()
         self._set_dirty(True)
-        self._cursor = (0, 0, 0) if (self.draft.pages and self.draft.pages[0].lines and self.draft.pages[0].lines[0].syllables) else None
+        if self.draft.duet_mode:
+            self._cursor = self.draft.first_coord_for_pass(self.draft.duet_pass)
+        else:
+            self._cursor = (0, 0, 0) if (self.draft.pages and self.draft.pages[0].lines and self.draft.pages[0].lines[0].syllables) else None
         self._open_coord = None
         self._last_released_coord = None
         self._punch_line = None
         self._autosave()
-        self._sync_visuals()
+        self._sync_visuals(timestamps_only=True)
         self.history_changed.emit()
         self.status_message.emit("Cleared all sync timestamps — ready to restart from syllable 1", 4000)
         self.setFocus()
@@ -3262,7 +3308,7 @@ class TapSyncView(QWidget):
             if self._cursor is not None and self._punch_line is not None and (self._cursor[0], self._cursor[1]) != self._punch_line:
                 self._cursor = None
 
-        self._sync_visuals()
+        self._sync_visuals(timestamps_only=True)
 
     def _end_current_phrase(self) -> None:
         if self._open_coord is None:
@@ -3282,11 +3328,11 @@ class TapSyncView(QWidget):
             self.stop_syncing()
             if finished_punch:
                 self._cursor = self.draft.first_unsynced_coord()
-                self._sync_visuals()
+                self._sync_visuals(timestamps_only=True)
             elif finished_song:
                 self._on_pass_or_song_finished()
             return
-        self._sync_visuals()
+        self._sync_visuals(timestamps_only=True)
 
     def _on_pass_or_song_finished(self) -> None:
         if self.draft.duet_mode:
@@ -3347,7 +3393,7 @@ class TapSyncView(QWidget):
         self._cursor = target
         self._open_coord = None
         self._space_held_coord = None
-        self._sync_visuals()
+        self._sync_visuals(timestamps_only=True)
 
     def _build_kbp(self) -> None:
         if self._locked:
@@ -3425,12 +3471,20 @@ class TapSyncView(QWidget):
                     return True
         return super().eventFilter(watched, event)
 
+    def focusOutEvent(self, event) -> None:
+        self._space_held_coord = None
+        super().focusOutEvent(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.isAutoRepeat():
             event.accept()
             return
         key = event.key()
-        is_shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        mods = event.modifiers()
+        is_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        has_cmd_mod = bool(
+            mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+        )
         if self._locked:
             if key == Qt.Key.Key_Space:
                 if is_shift:
@@ -3449,15 +3503,15 @@ class TapSyncView(QWidget):
             super().keyPressEvent(event)
             return
         if self.draft.duet_mode and self._duet_setup_mode:
-            if key in (Qt.Key.Key_1, Qt.Key.Key_A):
+            if not has_cmd_mod and key in (Qt.Key.Key_1, Qt.Key.Key_A):
                 self._assign_duet_style_to_selection("A", advance_line=True)
                 event.accept()
                 return
-            if key in (Qt.Key.Key_2, Qt.Key.Key_B):
+            if not has_cmd_mod and key in (Qt.Key.Key_2, Qt.Key.Key_B):
                 self._assign_duet_style_to_selection("B", advance_line=True)
                 event.accept()
                 return
-            if key in (Qt.Key.Key_3, Qt.Key.Key_C):
+            if not has_cmd_mod and key in (Qt.Key.Key_3, Qt.Key.Key_C):
                 self._assign_duet_style_to_selection("C", advance_line=True)
                 event.accept()
                 return
@@ -3499,17 +3553,15 @@ class TapSyncView(QWidget):
             self._step_preview_line(-1 if key == Qt.Key.Key_Up else 1)
             event.accept()
             return
-        if key == Qt.Key.Key_Left:
-            self.restart_or_back_line()
+        if key == Qt.Key.Key_Left and not has_cmd_mod:
+            self.restart_or_back_line(confirm_if_idle=True)
             event.accept()
             return
-        if key == Qt.Key.Key_Backspace or (
-            key == Qt.Key.Key_Z and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-        ):
+        if not has_cmd_mod and (key == Qt.Key.Key_Backspace or key == Qt.Key.Key_Z):
             self._undo_last_tap()
             event.accept()
             return
-        if key == Qt.Key.Key_Z and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+        if key == Qt.Key.Key_Z and bool(mods & Qt.KeyboardModifier.ControlModifier):
             if self._is_syncing or self.draft.has_any_sync:
                 self.status_message.emit(
                     "Ctrl+Z is disabled during tap sync — press Z (or Backspace) without Ctrl to undo the last tap.",
@@ -3517,10 +3569,10 @@ class TapSyncView(QWidget):
                 )
             event.accept()
             return
-        if key == Qt.Key.Key_Y and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier) and self._is_syncing:
+        if key == Qt.Key.Key_Y and bool(mods & Qt.KeyboardModifier.ControlModifier) and self._is_syncing:
             event.accept()
             return
-        if key == Qt.Key.Key_R and not self._is_syncing:
+        if key == Qt.Key.Key_R and not self._is_syncing and not has_cmd_mod:
             self.start_retap_selected_line()
             event.accept()
             return
@@ -3538,7 +3590,17 @@ class TapSyncView(QWidget):
             coord = self._space_held_coord
             self._space_held_coord = None
             p_i, l_i, s_i = coord
-            line = self.draft.pages[p_i].lines[l_i]
+            if not (0 <= p_i < len(self.draft.pages)):
+                event.accept()
+                return
+            lines = self.draft.pages[p_i].lines
+            if not (0 <= l_i < len(lines)):
+                event.accept()
+                return
+            line = lines[l_i]
+            if not (0 <= s_i < len(line.syllables)):
+                event.accept()
+                return
             is_last_in_line = s_i == len(line.syllables) - 1
             now_cs = self._effective_tap_cs()
             held_dur = now_cs - self._space_press_cs
@@ -3558,12 +3620,12 @@ class TapSyncView(QWidget):
                     self.stop_syncing()
                     if was_punch:
                         self._cursor = self.draft.first_unsynced_coord()
-                        self._sync_visuals()
+                        self._sync_visuals(timestamps_only=True)
                     else:
                         self._on_pass_or_song_finished()
                     event.accept()
                     return
-                self._sync_visuals()
+                self._sync_visuals(timestamps_only=True)
             event.accept()
             return
         super().keyReleaseEvent(event)

@@ -652,7 +652,7 @@ def test_drag_and_drop_mjkp_loads_project_and_updates_organizer(tmp_path, monkey
         mime.setUrls([QUrl.fromLocalFile(str(mjkp_path))])
 
         enter_ev = QDragEnterEvent(
-            QPointF(10, 10).toPoint(),
+            QPointF(10, 10),
             Qt.DropAction.CopyAction,
             mime,
             Qt.MouseButton.LeftButton,

@@ -12,9 +12,25 @@ _KARAOKE_TAG_RE = re.compile(r"\\(kt|kf|ko|K|k)(-?\d+)")
 _STRIP_KARAOKE_TAG_RE = re.compile(r"\\(?:kt|kf|ko|K|k)-?\d+")
 _AN_TAG_RE = re.compile(r"\\an([1-9])(?![0-9])")
 _POS_TAG_RE = re.compile(r"\\pos\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)")
+_FRZ_TAG_RE = re.compile(r"\\frz\s*([-+]?\d+(?:\.\d+)?)")
 _BLOCK_OR_TEXT_RE = re.compile(r"\{([^}]*)\}|([^{]+)")
 
 _FONT_HEIGHT_RATIO_CACHE: Dict[Tuple[str, bool, bool], float] = {}
+
+
+def upsert_ass_comment(doc, marker: str, comment_line: str) -> None:
+    """Replace an existing comment containing `marker` (case-insensitive) or append `comment_line`."""
+    needle = marker.lower()
+    comments = list(getattr(doc.info, "comments", ()) or ())
+    replaced = False
+    for i, c in enumerate(comments):
+        if needle in str(c).lower():
+            comments[i] = comment_line
+            replaced = True
+            break
+    if not replaced:
+        comments.append(comment_line)
+    doc.info.comments = comments
 
 
 @dataclass(frozen=True)
@@ -28,7 +44,7 @@ class KaraokeSegment:
 
 
 def parse_ass_color_rgba(value: object, fallback: Tuple[int, int, int, int] = (0, 0, 0, 0)) -> Tuple[int, int, int, int]:
-    """Parse an ASS color (`ass.Color` or `&HAABBGGRR` / `&HBBGGRR`) into `(r, g, b, a)`."""
+    """Parse an ASS color (`ass.Color`, `&HAABBGGRR`, `&HBBGGRR`, short hex, or decimal int) into `(r, g, b, a)`."""
     if value is None:
         return fallback
     if hasattr(value, "r") and hasattr(value, "g") and hasattr(value, "b"):
@@ -37,9 +53,8 @@ def parse_ass_color_rgba(value: object, fallback: Tuple[int, int, int, int] = (0
     s = str(value).strip()
     if s.startswith("&H") or s.startswith("&h"):
         hex_part = s[2:].rstrip("&").strip()
-        if len(hex_part) == 6:
-            hex_part = "00" + hex_part
-        if len(hex_part) == 8:
+        if 1 <= len(hex_part) <= 8:
+            hex_part = hex_part.zfill(8)
             try:
                 a = int(hex_part[0:2], 16)
                 b = int(hex_part[2:4], 16)
@@ -48,6 +63,16 @@ def parse_ass_color_rgba(value: object, fallback: Tuple[int, int, int, int] = (0
                 return (r, g, b, a)
             except ValueError:
                 return fallback
+    else:
+        try:
+            val = int(s) & 0xFFFFFFFF
+            a = (val >> 24) & 0xFF
+            b = (val >> 16) & 0xFF
+            g = (val >> 8) & 0xFF
+            r = val & 0xFF
+            return (r, g, b, a)
+        except ValueError:
+            pass
     return fallback
 
 
@@ -62,13 +87,8 @@ def parse_karaoke_text(
     """
     Parse ASS dialogue text into `(plain_text, segments, align_override, pos_override, has_line_break)`.
     """
-    an_match = _AN_TAG_RE.search(text)
-    align_override = int(an_match.group(1)) if an_match else None
-
-    pos_match = _POS_TAG_RE.search(text)
-    pos_override: Optional[Tuple[float, float]] = (
-        (float(pos_match.group(1)), float(pos_match.group(2))) if pos_match else None
-    )
+    align_override: Optional[int] = None
+    pos_override: Optional[Tuple[float, float]] = None
 
     cur_cs = 0
     pending_k: Optional[Tuple[str, int]] = None
@@ -76,13 +96,39 @@ def parse_karaoke_text(
     plain_len = 0
     segments: List[KaraokeSegment] = []
     has_line_break = False
+    seg_start_cs = 0
+    seg_end_cs = 0
+    seg_progressive = True
+    seg_open = False
+
+    def _flush_open_segment() -> None:
+        nonlocal seg_open
+        if seg_open and plain_len > 0:
+            segments.append(
+                KaraokeSegment(
+                    start_cs=seg_start_cs,
+                    end_cs=seg_end_cs,
+                    progressive=seg_progressive,
+                    char_end_idx=plain_len,
+                )
+            )
+            seg_open = False
 
     for match in _BLOCK_OR_TEXT_RE.finditer(text):
         tag_body, run_text = match.groups()
         if tag_body is not None:
+            if align_override is None:
+                an_m = _AN_TAG_RE.search(tag_body)
+                if an_m:
+                    align_override = int(an_m.group(1))
+            if pos_override is None:
+                pos_m = _POS_TAG_RE.search(tag_body)
+                if pos_m:
+                    pos_override = (float(pos_m.group(1)), float(pos_m.group(2)))
             for km in _KARAOKE_TAG_RE.finditer(tag_body):
                 kind = km.group(1)
                 val = int(km.group(2))
+                _flush_open_segment()
                 if kind == "kt":
                     if pending_k is not None:
                         cur_cs += pending_k[1]
@@ -101,19 +147,16 @@ def parse_karaoke_text(
             if pending_k is not None:
                 kind, dur_cs = pending_k
                 pending_k = None
-                start_cs = cur_cs
-                end_cs = cur_cs + dur_cs
-                cur_cs = end_cs
-                if disp:
-                    segments.append(
-                        KaraokeSegment(
-                            start_cs=start_cs,
-                            end_cs=end_cs,
-                            progressive=(kind in ("kf", "K")),
-                            char_end_idx=plain_len,
-                        )
-                    )
+                seg_start_cs = cur_cs
+                seg_end_cs = cur_cs + dur_cs
+                cur_cs = seg_end_cs
+                seg_progressive = kind in ("kf", "K")
+                seg_open = bool(disp)
+            elif seg_open and disp:
+                # Non-karaoke override block split a syllable (e.g. {\kf50}Hel{\b1}lo): extend segment
+                pass
 
+    _flush_open_segment()
     return "".join(plain_parts), segments, align_override, pos_override, has_line_break
 
 
@@ -136,6 +179,7 @@ def _measure_font_advances(
     spacing: float,
     plain_text: str,
     char_end_indices: List[int],
+    fm_cache: Optional[Dict[Tuple[str, float, bool, bool], object]] = None,
 ) -> Tuple[float, List[float]]:
     """
     Measure `(total_w, segment_end_x_rels)` calibrated to `libass` Fontsize (line-height).
@@ -144,6 +188,7 @@ def _measure_font_advances(
     """
     sx_factor = max(0.01, float(scale_x) / 100.0)
     sp = float(spacing)
+    trimmed_text = plain_text.rstrip(" ")
 
     use_qt = False
     try:
@@ -154,34 +199,38 @@ def _measure_font_advances(
         use_qt = False
 
     if use_qt:
-        from PySide6.QtGui import QFont, QFontMetricsF
-
         fname = fontname or "Arial"
-        cache_key = (fname, bool(bold), bool(italic))
-        ratio = _FONT_HEIGHT_RATIO_CACHE.get(cache_key)
-        if ratio is None:
-            ref = QFont(fname)
-            ref.setPixelSize(100)
-            ref.setBold(bool(bold))
-            ref.setItalic(bool(italic))
-            h = QFontMetricsF(ref).height()
-            ratio = max(0.8, min(2.0, h / 100.0 if h > 0 else 1.117))
-            _FONT_HEIGHT_RATIO_CACHE[cache_key] = ratio
+        fm_key = (fname, float(fontsize), bool(bold), bool(italic))
+        fm = fm_cache.get(fm_key) if fm_cache is not None else None
+        if fm is None:
+            cache_key = (fname, bool(bold), bool(italic))
+            ratio = _FONT_HEIGHT_RATIO_CACHE.get(cache_key)
+            if ratio is None:
+                ref = QFont(fname)
+                ref.setPixelSize(100)
+                ref.setBold(bool(bold))
+                ref.setItalic(bool(italic))
+                h = QFontMetricsF(ref).height()
+                ratio = max(0.8, min(2.0, h / 100.0 if h > 0 else 1.117))
+                _FONT_HEIGHT_RATIO_CACHE[cache_key] = ratio
 
-        em_px = max(1.0, float(fontsize) / ratio)
-        f = QFont(fname)
-        f.setPixelSize(max(10, int(round(em_px * 10.0))))
-        f.setBold(bool(bold))
-        f.setItalic(bool(italic))
-        fm = QFontMetricsF(f)
+            em_px = max(1.0, float(fontsize) / ratio)
+            f = QFont(fname)
+            f.setPixelSize(max(10, int(round(em_px * 10.0))))
+            f.setBold(bool(bold))
+            f.setItalic(bool(italic))
+            fm = QFontMetricsF(f)
+            if fm_cache is not None:
+                fm_cache[fm_key] = fm
 
         def _adv(s: str) -> float:
             if not s:
                 return 0.0
-            return (fm.horizontalAdvance(s) / 10.0 + sp * len(s)) * sx_factor
+            extra_sp = sp * max(0, len(s) - 1)
+            return (fm.horizontalAdvance(s) / 10.0 + extra_sp) * sx_factor  # type: ignore[union-attr]
 
-        total_w = _adv(plain_text)
-        end_rels = [_adv(plain_text[:idx]) for idx in char_end_indices]
+        total_w = _adv(trimmed_text)
+        end_rels = [_adv(plain_text[: min(idx, len(trimmed_text))]) for idx in char_end_indices]
         return total_w, end_rels
 
     # Proportional non-Qt fallback
@@ -189,7 +238,7 @@ def _measure_font_advances(
 
     def _est_adv(s: str) -> float:
         w = 0.0
-        for ch in s:
+        for idx_ch, ch in enumerate(s):
             if ch == " ":
                 w += em_px * 0.28
             elif ch in "ilIjtf!.,;:|'":
@@ -198,11 +247,12 @@ def _measure_font_advances(
                 w += em_px * 0.80
             else:
                 w += em_px * 0.55
-            w += sp
+            if idx_ch + 1 < len(s):
+                w += sp
         return w * sx_factor
 
-    total_w = _est_adv(plain_text)
-    end_rels = [_est_adv(plain_text[:idx]) for idx in char_end_indices]
+    total_w = _est_adv(trimmed_text)
+    end_rels = [_est_adv(plain_text[: min(idx, len(trimmed_text))]) for idx in char_end_indices]
     return total_w, end_rels
 
 
@@ -246,60 +296,68 @@ def build_clip_tag_sequence(
     first_t0 = max(0, int(round(segments[0].start_cs * 10)))
 
     parts: List[str] = []
-    if first_t0 > 0:
+    init_x = x_left
+    start_idx = 0
+    last_idx = len(segments) - 1
+
+    # Snap any t=0 non-progressive/zero-duration initial segment(s) directly to avoid libass \t(0,0,...) bug
+    if first_t0 == 0:
+        while start_idx < len(segments):
+            s0 = segments[start_idx]
+            st0 = max(0, int(round(s0.start_cs * 10)))
+            st1 = max(st0, int(round(s0.end_cs * 10)))
+            if st0 == 0 and (not s0.progressive or st1 == st0):
+                pad = (outline_w + 2.0) if start_idx == last_idx else 0.0
+                init_x = max(0, min(W, int(round(x_start + seg_x_ends_rel[start_idx] + pad))))
+                start_idx += 1
+            else:
+                break
+        parts.append(f"\\{cmd}(0,0,{init_x},{H})")
+    else:
         parts.append(f"\\{cmd}(0,0,0,{H})")
         t_prev = max(0, first_t0 - 1)
         parts.append(f"\\t({t_prev},{first_t0},\\{cmd}(0,0,{x_left},{H}))")
-    else:
-        parts.append(f"\\{cmd}(0,0,{x_left},{H})")
 
-    last_idx = len(segments) - 1
-    for idx, (seg, x_end_rel) in enumerate(zip(segments, seg_x_ends_rel)):
+    prev_t_end = 0
+    for idx in range(start_idx, len(segments)):
+        seg = segments[idx]
+        x_end_rel = seg_x_ends_rel[idx]
         pad = (outline_w + 2.0) if idx == last_idx else 0.0
         x_int = max(0, min(W, int(round(x_start + x_end_rel + pad))))
         t0 = max(0, int(round(seg.start_cs * 10)))
         t1 = max(t0, int(round(seg.end_cs * 10)))
         if seg.progressive and t1 > t0:
             parts.append(f"\\t({t0},{t1},\\{cmd}(0,0,{x_int},{H}))")
+            prev_t_end = max(prev_t_end, t1)
         else:
-            t_prev = max(0, t0 - 1)
-            parts.append(f"\\t({t_prev},{t0},\\{cmd}(0,0,{x_int},{H}))")
+            # Avoid overlapping the previous transform or emitting \t(0,0,...)
+            snap_t0 = max(prev_t_end, t0 - 1) if t0 > 0 else 0
+            snap_t1 = max(snap_t0 + 1, t0)
+            parts.append(f"\\t({snap_t0},{snap_t1},\\{cmd}(0,0,{x_int},{H}))")
+            prev_t_end = max(prev_t_end, snap_t1)
 
-    last_end_ms = max(0, int(round(segments[-1].end_cs * 10)))
+    last_end_ms = max(prev_t_end, int(round(segments[-1].end_cs * 10)))
     parts.append(f"\\t({last_end_ms},{last_end_ms + 1},\\{cmd}(0,0,{W},{H}))")
     return "".join(parts)
 
 
 def _format_fill_override(sec_rgba: Tuple[int, int, int, int]) -> str:
     r, g, b, a = (max(0, min(255, int(c))) for c in sec_rgba)
-    tag = f"\\1c&H{b:02X}{g:02X}{r:02X}&"
-    if a != 0:
-        tag += f"\\1a&H{a:02X}&"
-    return tag
+    # Always emit explicit \1a so opaque fills do not inherit a transparent PrimaryColour alpha
+    return f"\\1c&H{b:02X}{g:02X}{r:02X}&\\1a&H{a:02X}&"
 
 
 def _format_outline_override(wo_rgba: Tuple[int, int, int, int]) -> str:
     r, g, b, a = (max(0, min(255, int(c))) for c in wo_rgba)
-    tag = f"\\3c&H{b:02X}{g:02X}{r:02X}&"
-    if a != 0:
-        tag += f"\\3a&H{a:02X}&"
-    return tag
+    # Always emit explicit \3a so opaque wipe outlines do not inherit a transparent base OutlineColour alpha
+    return f"\\3c&H{b:02X}{g:02X}{r:02X}&\\3a&H{a:02X}&"
 
 
 def _upsert_chromalyric_style_meta(doc, style_meta: Dict[str, Dict[str, object]]) -> None:
     if not style_meta:
         return
     meta_comment = f" chromalyric_style_meta: {json.dumps(style_meta, separators=(',', ':'))}"
-    comments = list(getattr(doc.info, "comments", ()) or ())
-    replaced = False
-    for i, c in enumerate(comments):
-        if "chromalyric_style_meta:" in str(c).lower():
-            comments[i] = meta_comment
-            replaced = True
-            break
-    if not replaced:
-        comments.append(meta_comment)
-    doc.info.comments = comments
+    upsert_ass_comment(doc, "chromalyric_style_meta:", meta_comment)
 
 
 def bake_outline_wipe_into_ass_doc(
@@ -338,6 +396,7 @@ def bake_outline_wipe_into_ass_doc(
     play_res_y = float(doc.info.get("PlayResY", 1080) or 1080)
 
     new_events = []
+    fm_cache: Dict[Tuple[str, float, bool, bool], object] = {}
     for ev in getattr(doc, "events", ()):
         st_name = str(getattr(ev, "style", ""))
         st = styles_by_name.get(st_name)
@@ -351,6 +410,13 @@ def bake_outline_wipe_into_ass_doc(
             continue
 
         text = str(getattr(ev, "text", ""))
+        # Skip rotated lines where axis-aligned vertical clips slice diagonally
+        if _FRZ_TAG_RE.search(text):
+            frz_m = _FRZ_TAG_RE.search(text)
+            if frz_m and abs(float(frz_m.group(1))) > 0.01:
+                new_events.append(ev)
+                continue
+
         plain_text, segments, align_override, pos_override, has_line_break = parse_karaoke_text(text)
         if has_line_break or not segments:
             new_events.append(ev)
@@ -373,6 +439,7 @@ def bake_outline_wipe_into_ass_doc(
             spacing=spacing,
             plain_text=plain_text,
             char_end_indices=[seg.char_end_idx for seg in segments],
+            fm_cache=fm_cache,
         )
 
         ev_ml = float(getattr(ev, "margin_l", 0) or 0)
@@ -428,7 +495,8 @@ def bake_outline_wipe_into_ass_doc(
             shad_ev = copy.deepcopy(ev)
             shad_ev.layer = base_layer
             shad_ev.effect = f"ChromaShadow2D;{orig_effect}" if orig_effect else "ChromaShadow2D"
-            shad_ev.text = text
+            # Hide fill/outline on shadow layer so semi-transparent fades don't double-bleed
+            shad_ev.text = f"{{\\1a&HFF&\\3a&HFF&}}{stripped_text}"
             new_events.append(shad_ev)
 
             base_ev = copy.deepcopy(ev)

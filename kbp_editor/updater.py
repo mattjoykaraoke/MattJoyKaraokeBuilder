@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,30 +34,54 @@ class ReleaseInfo:
     installer_url: Optional[str] = None
     installer_name: Optional[str] = None
     installer_size: int = 0
+    installer_sha256: Optional[str] = None
+
+
+def _split_version_prerelease(version_str: str) -> Tuple[Tuple[int, ...], str]:
+    s = (version_str or "").strip()
+    if s.startswith(("v", "V")):
+        s = s[1:]
+    # Strip build metadata (+...)
+    s = s.split("+", 1)[0]
+    if "-" in s:
+        base, pre = s.split("-", 1)
+    else:
+        base, pre = s, ""
+    parts: list[int] = []
+    for p in base.split("."):
+        if p.isdigit():
+            parts.append(int(p))
+        else:
+            m = _VERSION_NUM_RE.match(p)
+            if m:
+                parts.append(int(m.group(0)))
+                if not pre:
+                    pre = p[len(m.group(0)):]
+    if parts:
+        return tuple(parts), pre.strip().lower()
+    nums = _VERSION_NUM_RE.findall(s)
+    return (tuple(int(n) for n in nums) if nums else (0,)), pre.strip().lower()
 
 
 def parse_version(version_str: str) -> Tuple[int, ...]:
     """Parse a semantic version string like 'v1.1.2' or '1.2.0-beta.1' into a numeric tuple."""
-    s = (version_str or "").strip()
-    if s.startswith(("v", "V")):
-        s = s[1:]
-    # Drop pre-release / build metadata suffix for base numeric comparison
-    base = re.split(r"[-+]", s, maxsplit=1)[0]
-    parts = [int(p) for p in base.split(".") if p.isdigit()]
-    if parts:
-        return tuple(parts)
-    nums = _VERSION_NUM_RE.findall(s)
-    return tuple(int(n) for n in nums) if nums else (0,)
+    nums, _pre = _split_version_prerelease(version_str)
+    return nums
 
 
 def is_newer_version(latest: str, current: str = __version__) -> bool:
     """Return True if `latest` represents a strictly newer version than `current`."""
-    a = parse_version(latest)
-    b = parse_version(current)
+    a, a_pre = _split_version_prerelease(latest)
+    b, b_pre = _split_version_prerelease(current)
     max_len = max(len(a), len(b))
     a_pad = a + (0,) * (max_len - len(a))
     b_pad = b + (0,) * (max_len - len(b))
-    return a_pad > b_pad
+    if a_pad != b_pad:
+        return a_pad > b_pad
+    # Final release (no pre-release suffix) is newer than a pre-release of the same version
+    if bool(a_pre) != bool(b_pre):
+        return not a_pre and bool(b_pre)
+    return a_pre > b_pre
 
 
 def is_trusted_github_url(url: str) -> bool:
@@ -69,12 +95,18 @@ def is_trusted_github_url(url: str) -> bool:
     host = (parsed.hostname or "").lower()
     if not host:
         return False
-    return (
-        host == "github.com"
-        or host.endswith(".github.com")
-        or host == "githubusercontent.com"
-        or host.endswith(".githubusercontent.com")
-    )
+    if host in ("github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+        return True
+    return host.endswith(".github.com") or host.endswith(".githubusercontent.com")
+
+
+class _TrustedGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects to untrusted hosts or HTTP downgrades before following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_trusted_github_url(newurl):
+            raise urllib.error.URLError(f"Blocked redirect to untrusted URL: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def parse_release_payload(payload: Dict[str, Any]) -> Optional[ReleaseInfo]:
@@ -99,6 +131,7 @@ def parse_release_payload(payload: Dict[str, Any]) -> Optional[ReleaseInfo]:
     installer_url: Optional[str] = None
     installer_name: Optional[str] = None
     installer_size = 0
+    installer_sha256: Optional[str] = None
 
     assets = payload.get("assets") or []
     if isinstance(assets, list):
@@ -112,7 +145,16 @@ def parse_release_payload(payload: Dict[str, Any]) -> Optional[ReleaseInfo]:
                 continue
             if not is_trusted_github_url(a_url):
                 continue
-            a_size = int(asset.get("size") or 0)
+            try:
+                a_size = max(0, int(asset.get("size") or 0))
+            except (TypeError, ValueError):
+                a_size = 0
+            a_sha256: Optional[str] = None
+            digest = str(asset.get("digest") or "").strip()
+            if digest.lower().startswith("sha256:"):
+                hex_d = digest.split(":", 1)[1].strip().lower()
+                if len(hex_d) == 64 and all(c in "0123456789abcdef" for c in hex_d):
+                    a_sha256 = hex_d
             # Prefer the official Inno Setup installer filename
             score = 0
             low = a_name.lower()
@@ -120,10 +162,11 @@ def parse_release_payload(payload: Dict[str, Any]) -> Optional[ReleaseInfo]:
                 score += 2
             if "mattjoykaraokebuilder" in low:
                 score += 2
-            candidates.append((score, a_name, a_url, a_size))
+            if score > 0:
+                candidates.append((score, a_name, a_url, a_size, a_sha256))
         if candidates:
             candidates.sort(key=lambda item: item[0], reverse=True)
-            _, installer_name, installer_url, installer_size = candidates[0]
+            _, installer_name, installer_url, installer_size, installer_sha256 = candidates[0]
 
     return ReleaseInfo(
         version=version,
@@ -134,6 +177,7 @@ def parse_release_payload(payload: Dict[str, Any]) -> Optional[ReleaseInfo]:
         installer_url=installer_url,
         installer_name=installer_name,
         installer_size=installer_size,
+        installer_sha256=installer_sha256,
     )
 
 
@@ -236,13 +280,23 @@ class InstallerDownloadWorker(QThread):
             return
 
         raw_name = self._release.installer_name or f"MattJoyKaraokeBuilder_Setup_v{self._release.version}.exe"
-        safe_name = Path(raw_name).name
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(raw_name).name).strip(". ")
+        if not safe_name:
+            safe_name = "MattJoyKaraokeBuilder_Setup.exe"
         if not safe_name.lower().endswith(".exe"):
             safe_name += ".exe"
 
-        dest_dir = Path(tempfile.gettempdir()) / "MattJoyKaraokeBuilder_Updates"
+        # Clean up stale previous update temp folders best-effort
+        tmp_root = Path(tempfile.gettempdir())
+        for old_dir in tmp_root.glob("mjkb_update_*"):
+            if old_dir.is_dir():
+                try:
+                    shutil.rmtree(old_dir, ignore_errors=True)
+                except Exception:
+                    pass
+
         try:
-            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_dir = Path(tempfile.mkdtemp(prefix="mjkb_update_"))
         except Exception as exc:
             self.failed.emit(f"Could not prepare temporary download folder: {exc}")
             return
@@ -257,8 +311,9 @@ class InstallerDownloadWorker(QThread):
                 "User-Agent": USER_AGENT,
             },
         )
+        opener = urllib.request.build_opener(_TrustedGitHubRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with opener.open(req, timeout=self._timeout) as resp:
                 final_url = resp.geturl()
                 if not is_trusted_github_url(final_url):
                     self.failed.emit("Download redirected to an untrusted host.")
@@ -267,35 +322,41 @@ class InstallerDownloadWorker(QThread):
                 content_len = resp.headers.get("Content-Length")
                 total_bytes = int(content_len) if content_len and content_len.isdigit() else self._release.installer_size
                 downloaded = 0
+                hasher = hashlib.sha256()
                 self.progress.emit(0, total_bytes)
 
                 with open(part_path, "wb") as fh:
                     while True:
                         if self.isInterruptionRequested():
                             fh.close()
-                            try:
-                                part_path.unlink(missing_ok=True)
-                            except Exception:
-                                pass
+                            shutil.rmtree(dest_dir, ignore_errors=True)
                             self.failed.emit("")
                             return
                         chunk = resp.read(65536)
                         if not chunk:
                             break
                         fh.write(chunk)
+                        hasher.update(chunk)
                         downloaded += len(chunk)
                         self.progress.emit(downloaded, total_bytes)
 
-            if dest_path.exists():
-                try:
-                    dest_path.unlink()
-                except Exception:
-                    pass
+            if downloaded <= 0:
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                self.failed.emit("Download failed: received an empty installer file.")
+                return
+            if total_bytes > 0 and downloaded != total_bytes:
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                self.failed.emit(
+                    f"Download incomplete: received {downloaded:,} of {total_bytes:,} bytes."
+                )
+                return
+            if self._release.installer_sha256 and hasher.hexdigest().lower() != self._release.installer_sha256.lower():
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                self.failed.emit("Download integrity check failed (SHA-256 mismatch).")
+                return
+
             part_path.replace(dest_path)
             self.finished_ok.emit(str(dest_path))
         except Exception as exc:
-            try:
-                part_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            shutil.rmtree(dest_dir, ignore_errors=True)
             self.failed.emit(f"Download failed: {exc}")

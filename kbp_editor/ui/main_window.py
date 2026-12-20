@@ -6,9 +6,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QProcess, QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -17,12 +18,15 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressDialog,
     QPushButton,
     QStatusBar,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -34,7 +38,13 @@ from ..model import KbpExtendedPalette, KbpProject, suggest_project_filename
 from ..tap_sync import TapSyncDraft, register_saved_project
 from ..updater import InstallerDownloadWorker, ReleaseInfo, UpdateCheckWorker, launch_installer
 from .about_dialog import AboutDialog
-from .common import format_time_cs, load_app_icon, make_ribbon_divider
+from .common import (
+    escape_qt_mnemonic,
+    format_time_cs,
+    load_app_icon,
+    make_app_settings,
+    make_ribbon_divider,
+)
 from .display_view import DisplayRemoveView
 from .finishing_view import FinishingView
 from .minimap_widget import SongMinimapWidget
@@ -131,14 +141,15 @@ class MainWindow(QMainWindow):
 
         # Windowless (frameless) floating 16:9 Live Preview overlay — drag & resize anywhere, no docking
         self.preview_win = FloatingPreviewWindow(self)
-        self.preview_win.kbp_dropped.connect(self.open_kbp)
+        self.preview_win.kbp_dropped.connect(self._open_project_path)
         self._preview_positioned = False
         self._preview_user_enabled = True
+        self._preview_programmatic_hide = False
 
         self.setAcceptDrops(True)
 
         self.setStatusBar(QStatusBar(self))
-        self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._settings = make_app_settings()
         saved_auto_reset = self._settings.value("auto_reset_display", True, type=bool)
         self.wiping_view.set_auto_reset_display(saved_auto_reset)
         self.display_view.set_auto_reset_display(saved_auto_reset)
@@ -293,7 +304,7 @@ class MainWindow(QMainWindow):
             if self.wiping_view.is_word_adjust_mode:
                 self.wiping_view.exit_word_adjust_mode()
             if self.preview_win.isVisible():
-                self.preview_win.hide()
+                self._hide_preview_programmatically()
             if self.project is not None and self.tap_sync_view.is_locked:
                 self._sync_tap_view_from_project(locked=True)
             self.preview_win.set_outline_wipe_checked(bool(self.tap_sync_view.draft.outline_wipe_enabled))
@@ -304,7 +315,7 @@ class MainWindow(QMainWindow):
             if self.wiping_view.is_word_adjust_mode:
                 self.wiping_view.exit_word_adjust_mode()
             if self.preview_win.isVisible():
-                self.preview_win.hide()
+                self._hide_preview_programmatically()
         else:
             self.preview_win.canvas.set_static_page(None)
             if self._preview_user_enabled and not self.preview_win.isVisible() and self.isVisible():
@@ -503,7 +514,7 @@ class MainWindow(QMainWindow):
         m_edit.addAction(self._act_redo)
 
         m_edit.addSeparator()
-        act_shift_all = QAction("Shift &Whole Track (±cs)…", self)
+        act_shift_all = QAction("Shift Whole &Track (±cs)…", self)
         act_shift_all.triggered.connect(self._shift_whole_track)
         m_edit.addAction(act_shift_all)
 
@@ -511,23 +522,23 @@ class MainWindow(QMainWindow):
         act_shift_page.triggered.connect(self._shift_selected_page)
         m_edit.addAction(act_shift_page)
 
-        self._act_dup_line = QAction("Duplicate Selected &Line (Next Style)", self)
+        self._act_dup_line = QAction("Duplicate Selected &Line", self)
         self._act_dup_line.triggered.connect(self.wiping_view._duplicate_selected_line)
         m_edit.addAction(self._act_dup_line)
 
-        act_move_line_up = QAction("Move Selected Line &Up", self)
-        act_move_line_up.setShortcut(QKeySequence("Alt+Up"))
-        act_move_line_up.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
-        act_move_line_up.triggered.connect(lambda: self._move_selected_line(-1))
-        m_edit.addAction(act_move_line_up)
+        self._act_move_line_up = QAction("Move Selected Line &Up", self)
+        self._act_move_line_up.setShortcut(QKeySequence("Alt+Up"))
+        self._act_move_line_up.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self._act_move_line_up.triggered.connect(lambda: self._move_selected_line(-1))
+        m_edit.addAction(self._act_move_line_up)
 
-        act_move_line_down = QAction("Move Selected Line D&own", self)
-        act_move_line_down.setShortcut(QKeySequence("Alt+Down"))
-        act_move_line_down.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
-        act_move_line_down.triggered.connect(lambda: self._move_selected_line(1))
-        m_edit.addAction(act_move_line_down)
+        self._act_move_line_down = QAction("Move Selected Line D&own", self)
+        self._act_move_line_down.setShortcut(QKeySequence("Alt+Down"))
+        self._act_move_line_down.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self._act_move_line_down.triggered.connect(lambda: self._move_selected_line(1))
+        m_edit.addAction(self._act_move_line_down)
 
-        self._act_dup_page = QAction("&Duplicate Selected Page (Next Style)", self)
+        self._act_dup_page = QAction("&Duplicate Selected Page", self)
         self._act_dup_page.setShortcut(QKeySequence("Ctrl+D"))
         self._act_dup_page.triggered.connect(self.wiping_view._duplicate_selected_page)
         m_edit.addAction(self._act_dup_page)
@@ -659,7 +670,6 @@ class MainWindow(QMainWindow):
     def _on_waveform_loaded(self) -> None:
         self.wiping_view.canvas.invalidate_wave_cache()
         self.wiping_view.canvas.update()
-        self.tap_sync_view.on_waveform_loaded()
         self.minimap.invalidate_cache()
         self._update_time_label()
 
@@ -695,13 +705,14 @@ class MainWindow(QMainWindow):
     def _on_playhead_moved(self, cs: float) -> None:
         playing = self.audio.is_playing
         self._update_time_label(cs)
-        if self._tabs.currentWidget() is self.display_view:
+        cur = self._tabs.currentWidget()
+        if cur is self.display_view:
             self.display_view.set_playhead_cs(cs, follow_if_playing=playing)
-        elif self._tabs.currentWidget() is self.tap_sync_view:
+        elif cur is self.tap_sync_view:
             self.tap_sync_view.set_playhead_cs(cs)
             v_start, v_span = self.tap_sync_view.viewport_window_cs()
             self.minimap.set_viewport(v_start, v_span)
-        else:
+        elif cur is self.wiping_view:
             self.wiping_view.set_playhead_cs(cs, follow_if_playing=playing)
         if self.preview_win.isVisible():
             self.preview_win.canvas.set_time_cs(cs)
@@ -735,7 +746,7 @@ class MainWindow(QMainWindow):
         elif cur is self.tap_sync_view:
             self.tap_sync_view.zoom(factor)
             self.minimap.set_viewport(*self.tap_sync_view.viewport_window_cs())
-        else:
+        elif cur is self.wiping_view:
             self.wiping_view.zoom(factor)
 
     def _reset_zoom_active(self) -> None:
@@ -745,7 +756,7 @@ class MainWindow(QMainWindow):
         elif cur is self.tap_sync_view:
             self.tap_sync_view.reset_zoom()
             self.minimap.set_viewport(*self.tap_sync_view.viewport_window_cs())
-        else:
+        elif cur is self.wiping_view:
             self.wiping_view.reset_zoom()
 
     def _play_selected_line(self) -> None:
@@ -761,21 +772,14 @@ class MainWindow(QMainWindow):
         self.wiping_view.play_current_word()
 
     def _update_edit_menu_labels(self) -> None:
-        if self.project and self.project.pages:
-            p_idx = self.wiping_view.canvas.page_idx
-            l_idx = self.wiping_view.canvas.line_idx
-            if 0 <= p_idx < len(self.project.pages):
-                page = self.project.pages[p_idx]
-                next_p_st = self.project.pick_duplicate_style(page.lines)
-                self._act_dup_page.setText(f"&Duplicate Selected Page → Style [{next_p_st}]")
-                if 0 <= l_idx < len(page.lines):
-                    next_l_st = self.project.pick_duplicate_style([page.lines[l_idx]])
-                    self._act_dup_line.setText(f"Duplicate Selected &Line → Style [{next_l_st}]")
-                else:
-                    self._act_dup_line.setText("Duplicate Selected &Line (Next Style)")
-                return
-        self._act_dup_line.setText("Duplicate Selected &Line (Next Style)")
-        self._act_dup_page.setText("&Duplicate Selected Page (Next Style)")
+        on_wiping = self._tabs.currentWidget() is self.wiping_view
+        has_proj = self.project is not None and bool(self.project.pages)
+        self._act_dup_line.setText("Duplicate Selected &Line")
+        self._act_dup_page.setText("&Duplicate Selected Page")
+        self._act_dup_line.setEnabled(has_proj and on_wiping)
+        self._act_dup_page.setEnabled(has_proj and on_wiping)
+        self._act_move_line_up.setEnabled(has_proj and on_wiping)
+        self._act_move_line_down.setEnabled(has_proj and on_wiping)
 
     def _toggle_word_adjust_from_menu(self, checked: bool) -> None:
         if checked:
@@ -791,6 +795,9 @@ class MainWindow(QMainWindow):
         self._act_word_adjust.blockSignals(False)
 
     def _on_space_pressed(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox)):
+            return
         if self._tabs.currentWidget() is self.wiping_view and self.wiping_view.is_word_adjust_mode:
             if self.audio.is_playing:
                 self.audio.pause()
@@ -839,7 +846,7 @@ class MainWindow(QMainWindow):
             args = [str(Path(file_path))] if file_path is not None else []
             workdir = str(Path(sys.executable).resolve().parent)
         else:
-            script = str(Path(sys.argv[0]).resolve())
+            script = str(Path(__file__).resolve().parents[2] / "main.py")
             args = [script]
             if file_path is not None:
                 args.append(str(Path(file_path)))
@@ -852,6 +859,33 @@ class MainWindow(QMainWindow):
                 "Failed to launch a new instance of Matt Joy Karaoke Builder.",
             )
         return ok
+
+    def _finalize_kbp_save(self, target_path: Optional[Path] = None) -> bool:
+        """Atomically save self.project, persist companion sidecar/vocal metadata, and sync views."""
+        if self.project is None:
+            return False
+        self.project.header.ensure_default_comments()
+        try:
+            saved = self.project.save(target_path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Save Failed", f"Could not save project file:\n{exc}")
+            return False
+        self._source_mjkp_path = None
+        sidecar_err = self._save_extended_palette_for_project(saved, self.project.header.extended_palette)
+        register_saved_project(saved)
+        if self.audio.vocal_path:
+            self._save_vocal_stem_for_project(saved, self.audio.vocal_path, audio_path=self.audio.main_path)
+        self.history.mark_saved()
+        self._sync_tap_view_from_project(locked=True, reason="Sync saved")
+        self.finishing_view.set_project(self.project, reset_state=False)
+        self._refresh_actions()
+        if sidecar_err:
+            QMessageBox.warning(
+                self,
+                "Sidecar Save Warning",
+                f"Saved {saved.name}, but the companion .mjkp sidecar could not be updated:\n{sidecar_err}",
+            )
+        return True
 
     def _on_tap_sync_project_built(self, proj: KbpProject, vocal_path: str) -> None:
         existing_source = self.project.source_path if self.project is not None else None
@@ -911,20 +945,11 @@ class MainWindow(QMainWindow):
             "Karaoke Builder Projects (*.kbp)",
         )
         if save_path:
-            self.project.header.ensure_default_comments()
-            self.project.save(save_path)
-            self._source_mjkp_path = None
-            self._save_extended_palette_for_project(Path(save_path), self.project.header.extended_palette)
-            register_saved_project(save_path)
-            if self.audio.vocal_path:
-                self._save_vocal_stem_for_project(Path(save_path), self.audio.vocal_path, audio_path=self.audio.main_path)
-            self.history.mark_saved()
-            self._sync_tap_view_from_project(locked=True, reason="Sync saved")
-            self._refresh_actions()
-            self.statusBar().showMessage(
-                f"Built and saved {Path(save_path).name} ({len(proj.pages)} pages) — Tap Sync frozen",
-                6000,
-            )
+            if self._finalize_kbp_save(Path(save_path)):
+                self.statusBar().showMessage(
+                    f"Built and saved {Path(save_path).name} ({len(proj.pages)} pages) — Tap Sync frozen",
+                    6000,
+                )
         else:
             self.statusBar().showMessage(
                 f"Built KBP project ({len(proj.pages)} pages) — unsaved (press Ctrl+S to save)",
@@ -957,20 +982,22 @@ class MainWindow(QMainWindow):
         self.tap_sync_view.open_project_organizer()
 
     def new_project(self) -> None:
-        if self.history.is_dirty or self.tap_sync_view.is_dirty:
-            reply = QMessageBox.question(
+        if self._has_unsaved_changes():
+            reply = QMessageBox.warning(
                 self,
                 "New Project",
-                "You have unsaved changes. Start a fresh project anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                "You have unsaved changes. Do you want to save before starting a fresh project?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
             )
-            if reply != QMessageBox.StandardButton.Yes:
+            if reply == QMessageBox.StandardButton.Cancel:
+                return
+            if reply == QMessageBox.StandardButton.Save and not self.save_kbp():
                 return
         if self.wiping_view.is_word_adjust_mode:
             self.wiping_view.exit_word_adjust_mode(restore_view=False)
         if self.tap_sync_view.is_syncing:
             self.tap_sync_view.stop_syncing()
-        archived = self.tap_sync_view.archive_current_draft()
         self.audio.clear_vocal()
         self.audio.clear_main()
         self._set_main_audio_missing_hint(False)
@@ -979,7 +1006,7 @@ class MainWindow(QMainWindow):
         self.history = HistoryManager()
         self._bind_project_to_views(preserve_view=False)
         self._rebuild_page_buttons()
-        self.tap_sync_view.reset_fresh()
+        archived = self.tap_sync_view.reset_fresh()
         self._tabs.setCurrentWidget(self.tap_sync_view)
         self._refresh_actions()
         msg = "Started a fresh project"
@@ -1183,8 +1210,9 @@ class MainWindow(QMainWindow):
         if self.project is not None and (ext.enabled or outline_wipe_on or sibling_mjkp.is_file()):
             try:
                 self._write_synced_mjkp(sibling_mjkp)
-            except Exception:
-                pass
+            except Exception as exc:
+                return str(exc)
+        return None
 
     def _set_main_audio_missing_hint(self, missing: bool, raw_path: str = "") -> None:
         if missing:
@@ -1295,10 +1323,6 @@ class MainWindow(QMainWindow):
 
         self._source_mjkp_path = p
         self.project = proj
-        self.history.reset(proj, label=f"Open {p.name}")
-
-        self._bind_project_to_views(preserve_view=False)
-        self._rebuild_page_buttons()
 
         audio_loaded = False
         if main_audio_override and Path(main_audio_override).exists():
@@ -1318,6 +1342,11 @@ class MainWindow(QMainWindow):
         if not audio_loaded:
             self.audio.clear_main()
         self._set_main_audio_missing_hint(not audio_loaded, draft.audio_path or proj.header.audio_path)
+
+        # Reset history AFTER applying resolved audio override so Undo never reverts to a missing path
+        self.history.reset(proj, label=f"Open {p.name}")
+        self._bind_project_to_views(preserve_view=False)
+        self._rebuild_page_buttons()
 
         vocal_loaded = False
         loaded_vocal_path: Optional[str] = None
@@ -1419,6 +1448,25 @@ class MainWindow(QMainWindow):
 
         self._source_mjkp_path = None
         self.project = proj
+
+        audio_loaded = False
+        if main_audio_override and Path(main_audio_override).exists():
+            audio_loaded = self.audio.load_main(main_audio_override)
+            if audio_loaded and (
+                not proj.header.audio_path or not Path(proj.header.audio_path).exists()
+            ):
+                proj.header.set_audio_path(str(Path(main_audio_override)))
+        if not audio_loaded and proj.header.audio_path:
+            resolved_a = TapSyncDraft._resolve_audio_path(proj.header.audio_path, Path(path).parent)
+            if resolved_a and Path(resolved_a).is_file():
+                audio_loaded = self.audio.load_main(resolved_a)
+                if audio_loaded and proj.header.audio_path != resolved_a:
+                    proj.header.set_audio_path(resolved_a)
+        if not audio_loaded:
+            self.audio.clear_main()
+        self._set_main_audio_missing_hint(not audio_loaded, proj.header.audio_path)
+
+        # Reset history AFTER applying resolved audio override so Undo never reverts to a missing path
         self.history.reset(proj, label=f"Open {Path(path).name}")
 
         bak_path: Optional[Path] = None
@@ -1431,19 +1479,6 @@ class MainWindow(QMainWindow):
 
         self._bind_project_to_views(preserve_view=False)
         self._rebuild_page_buttons()
-
-        audio_loaded = False
-        if main_audio_override and Path(main_audio_override).exists():
-            audio_loaded = self.audio.load_main(main_audio_override)
-            if audio_loaded and (
-                not proj.header.audio_path or not Path(proj.header.audio_path).exists()
-            ):
-                proj.header.set_audio_path(str(Path(main_audio_override)))
-        if not audio_loaded and proj.header.audio_path:
-            audio_loaded = self.audio.load_main(proj.header.audio_path)
-        if not audio_loaded:
-            self.audio.clear_main()
-        self._set_main_audio_missing_hint(not audio_loaded, proj.header.audio_path)
 
         vocal_loaded = False
         loaded_vocal_path: Optional[str] = None
@@ -1718,6 +1753,7 @@ class MainWindow(QMainWindow):
         def _cleanup() -> None:
             if self._update_download_worker is worker:
                 self._update_download_worker = None
+            dlg.deleteLater()
             worker.deleteLater()
 
         dlg.canceled.connect(_on_canceled)
@@ -1727,10 +1763,10 @@ class MainWindow(QMainWindow):
         worker.finished.connect(_cleanup)
         worker.start()
 
-    def _bind_project_to_views(self, preserve_view: bool = False) -> None:
+    def _bind_project_to_views(self, preserve_view: bool = False, *, reset_finishing: bool = True) -> None:
         self.display_view.set_project(self.project, preserve_view=preserve_view)
         self.wiping_view.set_project(self.project, preserve_view=preserve_view)
-        self.finishing_view.set_project(self.project)
+        self.finishing_view.set_project(self.project, reset_state=reset_finishing)
         self.preview_win.canvas.set_project(self.project)
         self.preview_win.set_outline_wipe_checked(
             bool(self.project.header.outline_wipe_enabled) if self.project is not None else False
@@ -1766,6 +1802,7 @@ class MainWindow(QMainWindow):
             and not label.startswith("Update Style")
             and not label.startswith("Update Project Settings")
             and not label.startswith("Toggle Outline Wipe")
+            and not label.startswith("Set Main Audio")
         ):
             self.project.optimize_windows(
                 optimized_lead_in_cs=self.display_view.optimized_lead_in_cs,
@@ -1773,9 +1810,19 @@ class MainWindow(QMainWindow):
             )
         self.history.push(label, self.project)
         self.wiping_view.canvas.invalidate_layout_cache()
-        if any(k in label for k in ("Duet", "Style", "Fixed", "Margins", "Outline Wipe", "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ")):
+        needs_style_or_struct = label.startswith((
+            "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ",
+            "Insert ", "Set Line Style", "Set Fixed", "Toggle Fixed",
+            "Enable Duet", "Disable Duet", "Re-Split",
+            "Rename Style", "Remove Style", "Update Style", "Update Project Settings",
+        ))
+        needs_preview_invalidate = needs_style_or_struct or label.startswith(("Update Margins", "Toggle Outline Wipe"))
+        if needs_preview_invalidate:
             self.preview_win.canvas.invalidate_cache()
-            self.wiping_view.set_project(self.project, preserve_view=True)
+        if needs_style_or_struct:
+            # Skip redundant full rebuild when WipingView just rebuilt its own tree synchronously
+            if not getattr(self.wiping_view, "_tree_fresh_for_mutation", False):
+                self.wiping_view.set_project(self.project, preserve_view=True)
             self._rebuild_page_buttons()
             self._highlight_page_button(min(self.display_view.canvas.selected_page, max(0, len(self.project.pages) - 1)))
         elif len(self._page_buttons) != len(self.project.pages):
@@ -1790,7 +1837,7 @@ class MainWindow(QMainWindow):
             self.display_view._sync_duet_controls()
             self.display_view.canvas.update()
         self.wiping_view._sync_style_combo()
-        self.finishing_view.set_project(self.project)
+        self.finishing_view.set_project(self.project, reset_state=False)
         self.wiping_view.canvas.update()
         if self.preview_win.isVisible():
             self.preview_win.canvas.update()
@@ -1825,8 +1872,16 @@ class MainWindow(QMainWindow):
         else:
             self.preview_win.hide()
 
+    def _hide_preview_programmatically(self) -> None:
+        self._preview_programmatic_hide = True
+        try:
+            self.preview_win.hide()
+        finally:
+            self._preview_programmatic_hide = False
+
     def _on_preview_visibility_changed(self, visible: bool) -> None:
-        if self._tabs.currentWidget() is not self.tap_sync_view:
+        cur = self._tabs.currentWidget()
+        if not self._preview_programmatic_hide and cur not in (self.tap_sync_view, self.finishing_view):
             self._preview_user_enabled = bool(visible)
         self._act_preview.blockSignals(True)
         self._act_preview.setChecked(visible)
@@ -1837,7 +1892,11 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if not self._preview_positioned and self._act_preview.isChecked():
+        if (
+            not self._preview_positioned
+            and self._act_preview.isChecked()
+            and self._tabs.currentWidget() not in (self.tap_sync_view, self.finishing_view)
+        ):
             self._set_preview_visible(True)
 
     def _has_unsaved_changes(self) -> bool:
@@ -1906,22 +1965,51 @@ class MainWindow(QMainWindow):
         # User chose Save
         if self.project is not None:
             if tap_dirty and self.tap_sync_view.draft.pages:
+                if kbp_dirty:
+                    QMessageBox.warning(
+                        self,
+                        "Conflicting Unsaved Edits",
+                        "Saving your Lyrics Wiping / Display edits first to avoid overwriting them with Tap Sync. "
+                        "Tap Sync edits remain unsaved in your autosave.",
+                    )
+                    return self.save_kbp()
                 existing_source = self.project.source_path
                 rebuilt = self.tap_sync_view.draft.build_kbp_project()
                 rebuilt.source_path = existing_source
+                old_proj = self.project
                 self.project = rebuilt
-                self.tap_sync_view.mark_clean()
+                if self.save_kbp():
+                    self.tap_sync_view.mark_clean()
+                    return True
+                # Save failed or cancelled: roll back in-memory project cleanly
+                self.project = old_proj
+                return False
             return self.save_kbp()
         return self.tap_sync_view.save_draft()
 
     def closeEvent(self, event) -> None:
+        if not self._skip_close_confirm and self.finishing_view.has_active_jobs():
+            reply = QMessageBox.warning(
+                self,
+                "Background Job Running",
+                "A video render, title card, or ChromaLyric job is currently running.\n\n"
+                "Cancel the running job and close?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         if not self._skip_close_confirm and not self._confirm_save_before_close():
             event.ignore()
             return
+        self.finishing_view.shutdown()
+        self.audio.shutdown()
         for worker in (self._update_check_worker, self._update_download_worker):
             if worker is not None and worker.isRunning():
                 worker.requestInterruption()
-                worker.wait(500)
+                if not worker.wait(1500):
+                    worker.setParent(None)
         self.preview_win.close()
         super().closeEvent(event)
 
@@ -1930,10 +2018,12 @@ class MainWindow(QMainWindow):
             if self.tap_sync_view.undo_edit():
                 self._refresh_actions()
             return
+        cur_src = self.project.source_path if self.project is not None else None
         snap = self.history.undo()
         if snap is not None:
+            snap.source_path = cur_src
             self.project = snap
-            self._bind_project_to_views(preserve_view=True)
+            self._bind_project_to_views(preserve_view=True, reset_finishing=False)
             if len(self._page_buttons) != len(self.project.pages):
                 self._rebuild_page_buttons()
             self._highlight_page_button(self.display_view.canvas.selected_page)
@@ -1946,10 +2036,12 @@ class MainWindow(QMainWindow):
             if self.tap_sync_view.redo_edit():
                 self._refresh_actions()
             return
+        cur_src = self.project.source_path if self.project is not None else None
         snap = self.history.redo()
         if snap is not None:
+            snap.source_path = cur_src
             self.project = snap
-            self._bind_project_to_views(preserve_view=True)
+            self._bind_project_to_views(preserve_view=True, reset_finishing=False)
             if len(self._page_buttons) != len(self.project.pages):
                 self._rebuild_page_buttons()
             self._highlight_page_button(self.display_view.canvas.selected_page)
@@ -1973,25 +2065,21 @@ class MainWindow(QMainWindow):
         if self.project.source_path is None:
             if self._source_mjkp_path is not None:
                 self.project.header.ensure_default_comments()
-                self._write_synced_mjkp(self._source_mjkp_path)
+                try:
+                    self._write_synced_mjkp(self._source_mjkp_path)
+                except OSError as exc:
+                    QMessageBox.critical(self, "Save Failed", f"Could not save project file:\n{exc}")
+                    return False
                 register_saved_project(self._source_mjkp_path)
                 self.history.mark_saved()
                 self._sync_tap_view_from_project(locked=True, reason="Sync saved")
-                self.finishing_view.set_project(self.project)
+                self.finishing_view.set_project(self.project, reset_state=False)
                 self._refresh_actions()
                 self.statusBar().showMessage(f"Saved {self._source_mjkp_path.name}", 3500)
                 return True
             return self.save_kbp_as()
-        self.project.header.ensure_default_comments()
-        self.project.save()
-        self._save_extended_palette_for_project(self.project.source_path, self.project.header.extended_palette)
-        register_saved_project(self.project.source_path)
-        if self.audio.vocal_path:
-            self._save_vocal_stem_for_project(self.project.source_path, self.audio.vocal_path, audio_path=self.audio.main_path)
-        self.history.mark_saved()
-        self._sync_tap_view_from_project(locked=True, reason="Sync saved")
-        self.finishing_view.set_project(self.project)
-        self._refresh_actions()
+        if not self._finalize_kbp_save():
+            return False
         self.statusBar().showMessage(f"Saved {self.project.source_path.name}", 3500)
         return True
 
@@ -2013,17 +2101,8 @@ class MainWindow(QMainWindow):
             default_target = suggested_name
         path, _ = QFileDialog.getSaveFileName(self, "Save KBP Project As", default_target, "Karaoke Builder Projects (*.kbp)")
         if path:
-            self.project.header.ensure_default_comments()
-            self.project.save(path)
-            self._source_mjkp_path = None
-            self._save_extended_palette_for_project(Path(path), self.project.header.extended_palette)
-            register_saved_project(path)
-            if self.audio.vocal_path:
-                self._save_vocal_stem_for_project(Path(path), self.audio.vocal_path, audio_path=self.audio.main_path)
-            self.history.mark_saved()
-            self._sync_tap_view_from_project(locked=True, reason="Sync saved")
-            self.finishing_view.set_project(self.project)
-            self._refresh_actions()
+            if not self._finalize_kbp_save(Path(path)):
+                return False
             self.statusBar().showMessage(f"Saved {Path(path).name}", 3500)
             return True
         return False
@@ -2053,21 +2132,29 @@ class MainWindow(QMainWindow):
         if self._tabs.currentWidget() is self.tap_sync_view:
             self._act_undo.setEnabled(self.tap_sync_view.can_undo)
             self._act_undo.setText(
-                f"&Undo: {self.tap_sync_view.undo_label}" if self.tap_sync_view.can_undo else "&Undo"
+                f"&Undo: {escape_qt_mnemonic(self.tap_sync_view.undo_label)}"
+                if self.tap_sync_view.can_undo
+                else "&Undo"
             )
             self._act_redo.setEnabled(self.tap_sync_view.can_redo)
             self._act_redo.setText(
-                f"&Redo: {self.tap_sync_view.redo_label}" if self.tap_sync_view.can_redo else "&Redo"
+                f"&Redo: {escape_qt_mnemonic(self.tap_sync_view.redo_label)}"
+                if self.tap_sync_view.can_redo
+                else "&Redo"
             )
         else:
             self._act_undo.setEnabled(self.history.can_undo)
-            self._act_undo.setText(f"&Undo: {self.history.undo_label}" if self.history.can_undo else "&Undo")
+            self._act_undo.setText(
+                f"&Undo: {escape_qt_mnemonic(self.history.undo_label)}" if self.history.can_undo else "&Undo"
+            )
 
             self._act_redo.setEnabled(self.history.can_redo)
-            self._act_redo.setText(f"&Redo: {self.history.redo_label}" if self.history.can_redo else "&Redo")
+            self._act_redo.setText(
+                f"&Redo: {escape_qt_mnemonic(self.history.redo_label)}" if self.history.can_redo else "&Redo"
+            )
 
         title = "Matt Joy Karaoke Builder"
-        dirty = "*" if (self.history.is_dirty or self.tap_sync_view.is_dirty) else ""
+        dirty = "*" if self._has_unsaved_changes() else ""
         if self.project and self.project.source_path:
             title = f"{dirty}{self.project.source_path.name} — Matt Joy Karaoke Builder"
         elif self.project and self._source_mjkp_path:

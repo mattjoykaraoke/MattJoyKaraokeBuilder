@@ -203,7 +203,7 @@ def test_finishing_view_chromalyric_flow_and_skip_cli(tmp_path: Path, monkeypatc
         # Capture launches
         launched = []
 
-        def _fake_launch(exe_path, ass_path, options=None):
+        def _fake_launch(exe_path, ass_path, options=None, **_kwargs):
             launched.append((exe_path, ass_path, options))
             return "Launched!"
 

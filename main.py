@@ -35,6 +35,11 @@ def apply_dark_theme(app: QApplication) -> None:
     pal.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
     pal.setColor(QPalette.ColorRole.Link, QColor(96, 165, 250))
     pal.setColor(QPalette.ColorRole.LinkVisited, QColor(147, 197, 253))
+    disabled_fg = QColor(120, 128, 144)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled_fg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled_fg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled_fg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, QColor(36, 40, 48))
     app.setPalette(pal)
 
 
@@ -44,8 +49,8 @@ def main() -> int:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MattJoy.MattJoyKaraokeBuilder")
         except Exception:
             pass
-    cli_args = parse_cli_args(sys.argv[1:])
     app = QApplication(sys.argv)
+    cli_args = parse_cli_args(app.arguments()[1:])
     app.setApplicationName(APP_NAME)
     icon = load_app_icon()
     if not icon.isNull():
@@ -56,8 +61,6 @@ def main() -> int:
         initial_audio=cli_args.audio,
         initial_vocal=cli_args.vocal,
     )
-    if not icon.isNull():
-        win.setWindowIcon(icon)
     win.show()
     return app.exec()
 

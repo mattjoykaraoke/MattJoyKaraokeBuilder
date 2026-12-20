@@ -7,13 +7,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from .ass_outline_wipe import bake_outline_wipe_into_ass_doc, parse_ass_color_rgba
+from .ass_outline_wipe import (
+    bake_outline_wipe_into_ass_doc,
+    format_ass_color_rgba,
+    parse_ass_color_rgba,
+    upsert_ass_comment,
+)
 from .model import (
     KbpExtendedPalette,
     KbpProject,
+    atomic_write_text,
     normalize_syllable_underscores,
     read_kbp_text,
     rgb_to_hex24,
+    sanitize_style_name,
     style_index_to_letter,
     suggest_project_filename,
 )
@@ -61,22 +68,14 @@ def _import_kbputils():
 
 
 def _resolve_overflow(kbputils_mod, overflow_key: str):
-    ass_overflow = getattr(kbputils_mod, "AssOverflow", None)
-    if ass_overflow is not None:
-        mapping = {
-            OVERFLOW_NO_WRAP: ass_overflow.NO_WRAP,
-            OVERFLOW_EVEN_SPLIT: ass_overflow.EVEN_SPLIT,
-            OVERFLOW_TOP_SPLIT: ass_overflow.TOP_SPLIT,
-            OVERFLOW_BOTTOM_SPLIT: ass_overflow.BOTTOM_SPLIT,
-        }
-        return mapping.get(overflow_key, ass_overflow.NO_WRAP)
-    fallback_ints = {
-        OVERFLOW_EVEN_SPLIT: 0,
-        OVERFLOW_TOP_SPLIT: 1,
-        OVERFLOW_NO_WRAP: 2,
-        OVERFLOW_BOTTOM_SPLIT: 3,
+    ass_overflow = kbputils_mod.AssOverflow
+    mapping = {
+        OVERFLOW_NO_WRAP: ass_overflow.NO_WRAP,
+        OVERFLOW_EVEN_SPLIT: ass_overflow.EVEN_SPLIT,
+        OVERFLOW_TOP_SPLIT: ass_overflow.TOP_SPLIT,
+        OVERFLOW_BOTTOM_SPLIT: ass_overflow.BOTTOM_SPLIT,
     }
-    return fallback_ints.get(overflow_key, 2)
+    return mapping.get(overflow_key, ass_overflow.NO_WRAP)
 
 
 def suggest_ass_path(project: KbpProject, fallback_dir: Optional[Path] = None) -> Path:
@@ -121,11 +120,8 @@ def project_to_kbpfile(project: KbpProject):
     return _kbp_text_to_kbpfile(content, hint)
 
 
-def _rgb_to_ass_color(rgb: Tuple[int, int, int]) -> str:
-    r = max(0, min(255, int(rgb[0])))
-    g = max(0, min(255, int(rgb[1])))
-    b = max(0, min(255, int(rgb[2])))
-    return f"&H00{b:02X}{g:02X}{r:02X}"
+def _rgb_to_ass_color(rgb: Tuple[int, int, int], alpha: int = 0) -> str:
+    return format_ass_color_rgba((rgb[0], rgb[1], rgb[2], alpha)).rstrip("&")
 
 
 def _apply_extended_palette_to_ass_doc(doc, extended_palette: KbpExtendedPalette) -> None:
@@ -134,16 +130,7 @@ def _apply_extended_palette_to_ass_doc(doc, extended_palette: KbpExtendedPalette
 
     if extended_palette.background_rgb is not None:
         bg_comment = f" kbputils_background_1.0 color: {rgb_to_hex24(extended_palette.background_rgb)}"
-        comments = list(getattr(doc.info, "comments", ()) or ())
-        replaced = False
-        for i, c in enumerate(comments):
-            if "kbputils_background_1.0" in str(c).lower():
-                comments[i] = bg_comment
-                replaced = True
-                break
-        if not replaced:
-            comments.append(bg_comment)
-        doc.info.comments = comments
+        upsert_ass_comment(doc, "kbputils_background_1.0", bg_comment)
 
     for st in getattr(doc, "styles", ()):
         name = str(getattr(st, "name", ""))
@@ -156,39 +143,39 @@ def _apply_extended_palette_to_ass_doc(doc, extended_palette: KbpExtendedPalette
         if ext is None:
             continue
         is_fixed = name.endswith("_fixed")
-        st.secondary_color = _rgb_to_ass_color(ext.text_rgb)
-        st.primary_color = _rgb_to_ass_color(ext.text_rgb if is_fixed else ext.wipe_rgb)
-        st.outline_color = _rgb_to_ass_color(ext.outline_rgb)
-        st.back_color = _rgb_to_ass_color(ext.outline_rgb if is_fixed else ext.wipe_outline_rgb)
+
+        def _preserve_alpha(existing_col, rgb: Tuple[int, int, int]) -> str:
+            _r, _g, _b, cur_a = parse_ass_color_rgba(existing_col, (0, 0, 0, 0))
+            return _rgb_to_ass_color(rgb, alpha=cur_a)
+
+        st.secondary_color = _preserve_alpha(getattr(st, "secondary_color", None), ext.text_rgb)
+        st.primary_color = _preserve_alpha(
+            getattr(st, "primary_color", None), ext.text_rgb if is_fixed else ext.wipe_rgb
+        )
+        st.outline_color = _preserve_alpha(getattr(st, "outline_color", None), ext.outline_rgb)
+        st.back_color = _preserve_alpha(
+            getattr(st, "back_color", None), ext.outline_rgb if is_fixed else ext.wipe_outline_rgb
+        )
 
 
-def _load_sibling_mjkp_extended_palette(kbp_path: Path) -> Optional[KbpExtendedPalette]:
+def _load_sibling_mjkp_options(kbp_path: Path) -> Tuple[Optional[KbpExtendedPalette], bool]:
+    """Read sibling `.mjkp` once and return `(extended_palette_if_enabled, outline_wipe_enabled)`."""
     sibling = kbp_path.with_suffix(".mjkp")
     if not sibling.is_file():
-        return None
+        return None, False
     try:
         raw = json.loads(sibling.read_text(encoding="utf-8"))
-        ext_data = raw.get("extended_palette") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            return None, False
+        ext_pal: Optional[KbpExtendedPalette] = None
+        ext_data = raw.get("extended_palette")
         if isinstance(ext_data, dict):
             pal = KbpExtendedPalette.from_dict(ext_data)
             if pal.enabled:
-                return pal
+                ext_pal = pal
+        return ext_pal, bool(raw.get("outline_wipe_enabled", False))
     except Exception:
-        return None
-    return None
-
-
-def _load_sibling_mjkp_outline_wipe(kbp_path: Path) -> bool:
-    sibling = kbp_path.with_suffix(".mjkp")
-    if not sibling.is_file():
-        return False
-    try:
-        raw = json.loads(sibling.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return bool(raw.get("outline_wipe_enabled", False))
-    except Exception:
-        return False
-    return False
+        return None, False
 
 
 def _write_ass_document(
@@ -200,10 +187,16 @@ def _write_ass_document(
     outline_wipe: bool = False,
 ) -> Path:
     kbputils = _import_kbputils()
+    for st in getattr(kbp_file, "styles", ()):
+        raw_name = getattr(st, "name", "")
+        if raw_name and ("," in raw_name or "\n" in raw_name or "\r" in raw_name):
+            st.name = sanitize_style_name(raw_name)
     for page in getattr(kbp_file, "pages", ()):
         for line in getattr(page, "lines", ()):
             for idx, syl in enumerate(line.syllables):
                 cleaned = normalize_syllable_underscores(syl.syllable)
+                if getattr(line, "is_fixed", False):
+                    cleaned = cleaned.replace("{", "(").replace("}", ")")
                 if cleaned != syl.syllable:
                     line.syllables[idx] = syl._replace(syllable=cleaned)
     overflow_val = _resolve_overflow(kbputils, options.overflow)
@@ -214,6 +207,7 @@ def _write_ass_document(
         fade_in=int(options.fade_in),
         fade_out=int(options.fade_out),
         overflow=overflow_val,
+        offset=False,
     )
     doc = converter.ass_document()
     if extended_palette is not None and extended_palette.enabled:
@@ -227,11 +221,9 @@ def _write_ass_document(
         style_wipe_outline_rgbas[name] = parse_ass_color_rgba(getattr(st, "back_color", None), (0, 0, 0, 0))
     bake_outline_wipe_into_ass_doc(doc, style_wipe_outline_rgbas, enabled=bool(outline_wipe))
 
-    out_path = Path(output_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf_8_sig") as fh:
-        doc.dump_file(fh)
-    return out_path
+    buf = io.StringIO()
+    doc.dump_file(buf)
+    return atomic_write_text(Path(output_path), buf.getvalue(), encoding="utf_8_sig")
 
 
 def convert_project_to_ass(
@@ -267,12 +259,9 @@ def convert_kbp_file_to_ass(
     opts = options if options is not None else AssExportOptions()
     path = Path(kbp_path)
     kbp_file = load_kbp_for_ass(path)
-    ext = extended_palette if extended_palette is not None else _load_sibling_mjkp_extended_palette(path)
-    eff_outline_wipe = (
-        _load_sibling_mjkp_outline_wipe(path)
-        if opts.outline_wipe is None
-        else bool(opts.outline_wipe)
-    )
+    ext_sib, ow_sib = _load_sibling_mjkp_options(path)
+    ext = extended_palette if extended_palette is not None else ext_sib
+    eff_outline_wipe = ow_sib if opts.outline_wipe is None else bool(opts.outline_wipe)
     return _write_ass_document(
         kbp_file,
         output_path,

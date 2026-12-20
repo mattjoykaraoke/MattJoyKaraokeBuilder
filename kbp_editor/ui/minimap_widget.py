@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import weakref
 from typing import Optional, Tuple
 
-from PySide6.QtCore import QRect, Qt, QLineF, QRectF, Signal
+from PySide6.QtCore import QLineF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
-from ..audio import AudioEngine
+from ..audio import AudioEngine, WaveformData
 from ..model import KbpProject
 from .common import draw_waveform_layer
 
@@ -19,7 +20,6 @@ class SongMinimapWidget(QWidget):
     """
 
     jump_requested = Signal(float)   # centiseconds (centers view & optionally scrubs)
-    page_clicked = Signal(int)       # 0-based page_idx
 
     def __init__(self, audio: AudioEngine, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -33,7 +33,12 @@ class SongMinimapWidget(QWidget):
         self._dragging: bool = False
         self._bg_cache: Optional[QPixmap] = None
         self._bg_cache_key: Optional[Tuple] = None
+        self._last_main_ref: Optional[weakref.ref[WaveformData]] = None
+        self._last_vocal_ref: Optional[weakref.ref[WaveformData]] = None
         self._cache_rev: int = 0
+        self._vp_fill = QColor(255, 255, 255, 28)
+        self._vp_pen = QPen(QColor(255, 255, 255, 180), 1.5)
+        self._playhead_pen = QPen(QColor(255, 70, 90), 2.0)
 
         self.setFixedHeight(46)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -43,6 +48,8 @@ class SongMinimapWidget(QWidget):
         self._cache_rev += 1
         self._bg_cache = None
         self._bg_cache_key = None
+        self._last_main_ref = None
+        self._last_vocal_ref = None
         self.update()
 
     @property
@@ -92,8 +99,9 @@ class SongMinimapWidget(QWidget):
         w = max(1, self.width())
         return max(0.0, min(self.total_cs, (x / w) * self.total_cs))
 
-    def _rebuild_bg_cache(self, w: int, h: int) -> QPixmap:
-        pm = QPixmap(w, h)
+    def _rebuild_bg_cache(self, w: int, h: int, dpr: float) -> QPixmap:
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
         pm.fill(QColor(18, 20, 26))
         painter = QPainter(pm)
         painter.setPen(QColor(50, 56, 68))
@@ -132,7 +140,7 @@ class SongMinimapWidget(QWidget):
         if self.project:
             painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
             for p_idx, page in enumerate(self.project.pages):
-                if not page.lines:
+                if not page.non_spacer_lines:
                     continue
                 x0 = self.cs_to_x(page.display_start)
                 x1 = self.cs_to_x(page.display_end)
@@ -168,17 +176,21 @@ class SongMinimapWidget(QWidget):
         if w <= 0 or h <= 0:
             return
 
-        cache_key = (
-            w,
-            h,
-            id(self.audio.main_waveform),
-            id(self.audio.vocal_waveform),
-            self.selected_page,
-            self._cache_rev,
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        main_wf = self.audio.main_waveform
+        vocal_wf = self.audio.vocal_waveform
+        main_same = (main_wf is None and self._last_main_ref is None) or (
+            main_wf is not None and self._last_main_ref is not None and self._last_main_ref() is main_wf
         )
-        if self._bg_cache is None or self._bg_cache_key != cache_key:
-            self._bg_cache = self._rebuild_bg_cache(w, h)
+        vocal_same = (vocal_wf is None and self._last_vocal_ref is None) or (
+            vocal_wf is not None and self._last_vocal_ref is not None and self._last_vocal_ref() is vocal_wf
+        )
+        cache_key = (w, h, round(dpr, 2), self.selected_page, self._cache_rev)
+        if self._bg_cache is None or self._bg_cache_key != cache_key or not main_same or not vocal_same:
+            self._bg_cache = self._rebuild_bg_cache(w, h, dpr)
             self._bg_cache_key = cache_key
+            self._last_main_ref = weakref.ref(main_wf) if main_wf is not None else None
+            self._last_vocal_ref = weakref.ref(vocal_wf) if vocal_wf is not None else None
 
         painter.drawPixmap(0, 0, self._bg_cache)
 
@@ -186,15 +198,15 @@ class SongMinimapWidget(QWidget):
         vx0 = self.cs_to_x(self.view_start_cs)
         vx1 = self.cs_to_x(self.view_start_cs + self.view_span_cs)
         vrect = QRectF(vx0, 1, max(8.0, vx1 - vx0), h - 2)
-        painter.fillRect(vrect, QColor(255, 255, 255, 28))
-        painter.setPen(QPen(QColor(255, 255, 255, 180), 1.5))
+        painter.fillRect(vrect, self._vp_fill)
+        painter.setPen(self._vp_pen)
         painter.drawRect(vrect)
 
         # Red playhead (sub-pixel smooth)
         px = self.cs_to_x(self.playhead_cs)
         self._painted_playhead_px = px
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(QColor(255, 70, 90), 2.0))
+        painter.setPen(self._playhead_pen)
         painter.drawLine(QLineF(px, 0.0, px, float(h)))
 
     def _handle_pointer(self, x: float) -> None:
@@ -211,4 +223,9 @@ class SongMinimapWidget(QWidget):
             self._handle_pointer(event.position().x())
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+
+    def focusOutEvent(self, event) -> None:
         self._dragging = False
+        super().focusOutEvent(event)

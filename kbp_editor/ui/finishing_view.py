@@ -50,13 +50,36 @@ from ..chromalyric import (
 from ..model import KbpProject, suggest_project_filename
 from ..video_export import (
     FFMPEG_DOWNLOAD_URL,
-    check_ass_should_be_transparent,
     find_ffmpeg_exe,
     has_nvenc_support,
+    inspect_ass_video_metadata,
+    kill_process_tree,
     parse_ass_background_color,
     prepend_title_card,
     render_karaoke_video,
 )
+from .common import make_app_settings
+
+_STATUS_STYLES: Dict[str, str] = {
+    "info": (
+        "QLabel { font-size: 12px; color: #93c5fd; padding: 8px 10px; "
+        "border-radius: 5px; background-color: #172536; border: 1px solid #2563eb; }"
+    ),
+    "ok": (
+        "QLabel { font-size: 12px; color: #bbf7d0; padding: 8px 10px; "
+        "border-radius: 5px; background-color: #052e16; border: 1px solid #166534; }"
+    ),
+    "error": (
+        "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
+        "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
+    ),
+}
+
+
+def _set_status(lbl: QLabel, text: str, kind: str = "info") -> None:
+    lbl.setStyleSheet(_STATUS_STYLES.get(kind, _STATUS_STYLES["info"]))
+    lbl.setText(text)
+    lbl.show()
 
 
 def _reveal_in_file_manager(path: Optional[Path]) -> None:
@@ -100,6 +123,14 @@ class _TitleCardWorker(QThread):
         self._image_path = image_path
         self._output_path = output_path
         self._duration_sec = duration_sec
+        self._cancel_event = threading.Event()
+        self._process_holder: Dict[str, object] = {}
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        proc = self._process_holder.get("proc")
+        if proc is not None:
+            kill_process_tree(proc)  # type: ignore[arg-type]
 
     def run(self) -> None:
         try:
@@ -110,6 +141,8 @@ class _TitleCardWorker(QThread):
                 self._output_path,
                 self._duration_sec,
                 progress_cb=self.progress.emit,
+                cancel_event=self._cancel_event,
+                process_holder=self._process_holder,
             )
             self.succeeded.emit(str(saved))
         except Exception as exc:
@@ -150,10 +183,7 @@ class _VideoRenderWorker(QThread):
         self._cancel_event.set()
         proc = self._process_holder.get("proc")
         if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            kill_process_tree(proc)  # type: ignore[arg-type]
 
     def run(self) -> None:
         try:
@@ -192,10 +222,24 @@ class _ChromaLyricWorker(QThread):
         self._exe_path = exe_path
         self._ass_path = ass_path
         self._options = options
+        self._cancel_event = threading.Event()
+        self._process_holder: Dict[str, object] = {}
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        proc = self._process_holder.get("proc")
+        if proc is not None:
+            kill_process_tree(proc)  # type: ignore[arg-type]
 
     def run(self) -> None:
         try:
-            msg = launch_chromalyric(self._exe_path, self._ass_path, self._options)
+            msg = launch_chromalyric(
+                self._exe_path,
+                self._ass_path,
+                self._options,
+                cancel_event=self._cancel_event,
+                process_holder=self._process_holder,
+            )
             self.succeeded.emit(msg)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -369,20 +413,18 @@ class _ToolPathsDialog(QDialog):
                 self._cl_status.setText("⚠ ChromaLyric not found in standard locations.")
 
         ff_cfg = self._ff_edit.text().strip()
-        cand_ff = find_ffmpeg_exe(configured_path=ff_cfg, candidates=[] if ff_cfg else None)
-        if ff_cfg and cand_ff is None:
+        ff_found = find_ffmpeg_exe(configured_path=ff_cfg, candidates=[] if ff_cfg else None)
+        if ff_cfg and ff_found is None:
             self._ff_status.setStyleSheet("font-size: 11px; color: #fca5a5;")
             self._ff_status.setText(f"✕ Custom FFmpeg executable not found: {ff_cfg}")
+        elif ff_found is not None:
+            mode = "Custom" if ff_cfg else "Auto-detected"
+            enc_note = "NVIDIA NVENC supported" if has_nvenc_support(ff_found) else "CPU libx264"
+            self._ff_status.setStyleSheet("font-size: 11px; color: #86efac;")
+            self._ff_status.setText(f"✓ {mode}: {ff_found} ({enc_note})")
         else:
-            ff_found = find_ffmpeg_exe(configured_path=ff_cfg)
-            if ff_found is not None:
-                mode = "Custom" if ff_cfg else "Auto-detected"
-                enc_note = "NVIDIA NVENC supported" if has_nvenc_support(ff_found) else "CPU libx264"
-                self._ff_status.setStyleSheet("font-size: 11px; color: #86efac;")
-                self._ff_status.setText(f"✓ {mode}: {ff_found} ({enc_note})")
-            else:
-                self._ff_status.setStyleSheet("font-size: 11px; color: #fcd34d;")
-                self._ff_status.setText("⚠ FFmpeg not found on PATH or standard locations.")
+            self._ff_status.setStyleSheet("font-size: 11px; color: #fcd34d;")
+            self._ff_status.setText("⚠ FFmpeg not found on PATH or standard locations.")
 
     def _on_save(self) -> None:
         cl_cfg = self._cl_edit.text().strip()
@@ -422,7 +464,7 @@ class FinishingView(QWidget):
         self._last_ass_path: Optional[Path] = None
         self._last_video_path: Optional[Path] = None
         self._last_tc_video_path: Optional[Path] = None
-        self._settings = settings or QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._settings = settings or make_app_settings()
         self._cl_worker: Optional[_ChromaLyricWorker] = None
         self._video_worker: Optional[_VideoRenderWorker] = None
         self._tc_worker: Optional[_TitleCardWorker] = None
@@ -430,6 +472,7 @@ class FinishingView(QWidget):
         self._custom_tc_out: bool = False
         self._watched_ass_path: Optional[Path] = None
         self._last_ass_stat: Optional[tuple[str, int, int]] = None
+        self._last_ass_detected_trans: Optional[bool] = None
 
         self._ass_watcher = QFileSystemWatcher(self)
         self._ass_watcher.fileChanged.connect(self._schedule_ass_refresh)
@@ -1319,13 +1362,48 @@ class FinishingView(QWidget):
             self._source_lbl.show()
             self._convert_btn.setToolTip("Export the active synced project as an .ass subtitle file")
 
-    def set_project(self, project: Optional[KbpProject]) -> None:
-        is_new_project = project is not self.project
+    def has_active_jobs(self) -> bool:
+        """True if any background render, title-card, or ChromaLyric worker is still running."""
+        return any(
+            w is not None and w.isRunning()
+            for w in (self._video_worker, self._tc_worker, self._cl_worker)
+        )
+
+    def shutdown(self) -> None:
+        """Stop timers and cancel/wait for any running background jobs before destruction."""
+        self._ass_poll_timer.stop()
+        self._ass_refresh_timer.stop()
+        for attr in ("_video_worker", "_tc_worker", "_cl_worker"):
+            worker = getattr(self, attr, None)
+            if worker is None:
+                continue
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+            if worker.isRunning():
+                worker.wait(5000)
+            setattr(self, attr, None)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._watched_ass_path is not None and not self._ass_poll_timer.isActive():
+            self._ass_poll_timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._ass_poll_timer.stop()
+        super().hideEvent(event)
+
+    def set_project(self, project: Optional[KbpProject], *, reset_state: bool = True) -> None:
+        is_new_project = (project is not self.project) and reset_state
         self.project = project
         if is_new_project:
+            if self.has_active_jobs():
+                self.shutdown()
             self._last_ass_path = None
             self._last_video_path = None
             self._last_tc_video_path = None
+            self._last_ass_detected_trans = None
             self._custom_video_out = False
             self._custom_tc_out = False
             self._open_folder_btn.setVisible(False)
@@ -1393,12 +1471,7 @@ class FinishingView(QWidget):
                 self.project.header.ensure_default_comments()
                 self.project.save()
             except Exception as exc:
-                self._status_lbl.setStyleSheet(
-                    "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
-                    "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
-                )
-                self._status_lbl.setText(f"Failed to save .kbp before conversion: {exc}")
-                self._status_lbl.show()
+                _set_status(self._status_lbl, f"Failed to save .kbp before conversion: {exc}", "error")
                 self.status_message.emit(f"KBP save failed: {exc}", 6000)
                 return
 
@@ -1423,23 +1496,13 @@ class FinishingView(QWidget):
         try:
             saved = convert_project_to_ass(self.project, out_path, self.current_options())
         except Exception as exc:
-            self._status_lbl.setStyleSheet(
-                "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
-                "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
-            )
-            self._status_lbl.setText(f"Conversion failed: {exc}")
-            self._status_lbl.show()
+            _set_status(self._status_lbl, f"Conversion failed: {exc}", "error")
             self.status_message.emit(f"ASS conversion failed: {exc}", 6000)
             return
 
         self._last_ass_path = saved
         self._open_folder_btn.setVisible(True)
-        self._status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #bbf7d0; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #052e16; border: 1px solid #166534; }"
-        )
-        self._status_lbl.setText(f"✓ Successfully converted to {saved.name}\n{saved}")
-        self._status_lbl.show()
+        _set_status(self._status_lbl, f"✓ Successfully converted to {saved.name}\n{saved}", "ok")
         self._update_chromalyric_buttons()
         self._set_video_ass_path(saved)
         self.status_message.emit(f"Converted to {saved.name} ({saved.parent})", 6000)
@@ -1519,43 +1582,38 @@ class FinishingView(QWidget):
             if candidate.has_modifications:
                 opts = candidate
 
-        self._cl_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #93c5fd; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #172536; border: 1px solid #2563eb; }"
+        _set_status(
+            self._cl_status_lbl,
+            "Running ChromaLyric CLI and opening…" if opts is not None else "Opening in ChromaLyric…",
+            "info",
         )
-        self._cl_status_lbl.setText(
-            "Running ChromaLyric CLI and opening…" if opts is not None else "Opening in ChromaLyric…"
-        )
-        self._cl_status_lbl.show()
 
-        self._cl_worker = _ChromaLyricWorker(
+        worker = _ChromaLyricWorker(
             exe_path=exe_path,
             ass_path=ass_path,
             options=opts,
             parent=self,
         )
-        self._cl_worker.succeeded.connect(self._on_chromalyric_succeeded)
-        self._cl_worker.failed.connect(self._on_chromalyric_failed)
-        self._cl_worker.finished.connect(self._update_chromalyric_buttons)
-        self._cl_worker.start()
+        self._cl_worker = worker
+        worker.succeeded.connect(self._on_chromalyric_succeeded)
+        worker.failed.connect(self._on_chromalyric_failed)
+
+        def _on_cl_done() -> None:
+            if self._cl_worker is worker:
+                self._cl_worker = None
+            worker.deleteLater()
+            self._update_chromalyric_buttons()
+
+        worker.finished.connect(_on_cl_done)
+        worker.start()
         self._update_chromalyric_buttons()
 
     def _on_chromalyric_succeeded(self, msg: str) -> None:
-        self._cl_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #bbf7d0; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #052e16; border: 1px solid #166534; }"
-        )
-        self._cl_status_lbl.setText(f"✓ {msg}")
-        self._cl_status_lbl.show()
+        _set_status(self._cl_status_lbl, f"✓ {msg}", "ok")
         self.status_message.emit(msg, 6000)
 
     def _on_chromalyric_failed(self, error_msg: str) -> None:
-        self._cl_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
-        )
-        self._cl_status_lbl.setText(f"ChromaLyric launch failed: {error_msg}")
-        self._cl_status_lbl.show()
+        _set_status(self._cl_status_lbl, f"ChromaLyric launch failed: {error_msg}", "error")
         self.status_message.emit(f"ChromaLyric failed: {error_msg}", 6000)
 
     # --- Make Video (FFmpeg) ---
@@ -1588,7 +1646,7 @@ class FinishingView(QWidget):
             self._ass_watcher.addPath(str(ass_path))
             st = ass_path.stat()
             self._last_ass_stat = (str(ass_path), st.st_mtime_ns, st.st_size)
-        if not self._ass_poll_timer.isActive():
+        if self.isVisible() and not self._ass_poll_timer.isActive():
             self._ass_poll_timer.start()
 
     def _schedule_ass_refresh(self, _changed_path: str = "") -> None:
@@ -1609,7 +1667,7 @@ class FinishingView(QWidget):
             self._ass_watcher.addPath(str(ass_path))
         if sig != self._last_ass_stat:
             self._last_ass_stat = sig
-            self._sync_video_metadata_from_ass(ass_path, preserve_custom_out=True)
+            self._sync_video_metadata_from_ass(ass_path, preserve_custom_out=True, only_if_transparency_changed=True)
             self._sync_existing_video_for_ass(ass_path, overwrite_tc_video=False)
             self._update_video_buttons()
         elif self._last_video_path is None or not self._last_video_path.is_file():
@@ -1738,16 +1796,25 @@ class FinishingView(QWidget):
         self._update_chromalyric_buttons()
         self._update_video_buttons()
 
-    def _sync_video_metadata_from_ass(self, ass_path: Path, *, preserve_custom_out: bool = False) -> None:
+    def _sync_video_metadata_from_ass(
+        self,
+        ass_path: Path,
+        *,
+        preserve_custom_out: bool = False,
+        only_if_transparency_changed: bool = False,
+    ) -> None:
         if not ass_path.is_file():
             return
-        bg = parse_ass_background_color(ass_path) or "#000000"
-        self._set_video_bg_color(bg)
-        is_trans = check_ass_should_be_transparent(ass_path)
-        self._vid_transparent_cb.blockSignals(True)
-        self._vid_transparent_cb.setChecked(is_trans)
-        self._vid_transparent_cb.blockSignals(False)
-        ext = ".mov" if is_trans else ".mp4"
+        bg, is_trans, _rx, _ry = inspect_ass_video_metadata(ass_path)
+        self._set_video_bg_color(bg or "#000000")
+        trans_changed = (self._last_ass_detected_trans is None) or (is_trans != self._last_ass_detected_trans)
+        self._last_ass_detected_trans = is_trans
+        if not only_if_transparency_changed or trans_changed:
+            self._vid_transparent_cb.blockSignals(True)
+            self._vid_transparent_cb.setChecked(is_trans)
+            self._vid_transparent_cb.blockSignals(False)
+        eff_trans = self._vid_transparent_cb.isChecked()
+        ext = ".mov" if eff_trans else ".mp4"
         cur_out = self._vid_out_edit.text().strip()
         if not self._custom_video_out or not cur_out:
             self._vid_out_edit.blockSignals(True)
@@ -1866,10 +1933,11 @@ class FinishingView(QWidget):
         fmt_lbl = "MOV" if is_trans else "MP4"
         busy = self._video_worker is not None and self._video_worker.isRunning()
         bg_img_ok = True if (is_trans or not bg_img_txt) else Path(bg_img_txt).is_file()
+        out_ok = bool(out_txt) and not Path(out_txt).is_dir()
         ready = bool(
             ass_txt
             and aud_txt
-            and out_txt
+            and out_ok
             and Path(ass_txt).is_file()
             and Path(aud_txt).is_file()
             and bg_img_ok
@@ -1978,14 +2046,9 @@ class FinishingView(QWidget):
         self._open_video_folder_btn.setVisible(False)
         self._vid_progress_bar.setValue(0)
         self._vid_progress_bar.show()
-        self._vid_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #93c5fd; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #172536; border: 1px solid #2563eb; }"
-        )
-        self._vid_status_lbl.setText(f"Starting {fmt_lbl} video render…")
-        self._vid_status_lbl.show()
+        _set_status(self._vid_status_lbl, f"Starting {fmt_lbl} video render…", "info")
 
-        self._video_worker = _VideoRenderWorker(
+        worker = _VideoRenderWorker(
             ffmpeg_exe=ffmpeg_exe,
             ass_path=ass_path,
             audio_path=audio_path,
@@ -1995,12 +2058,20 @@ class FinishingView(QWidget):
             bg_image_path=bg_image_path,
             parent=self,
         )
-        self._video_worker.progress.connect(self._on_video_progress)
-        self._video_worker.percent.connect(self._on_video_percent)
-        self._video_worker.succeeded.connect(self._on_video_succeeded)
-        self._video_worker.failed.connect(self._on_video_failed)
-        self._video_worker.finished.connect(self._update_video_buttons)
-        self._video_worker.start()
+        self._video_worker = worker
+        worker.progress.connect(self._on_video_progress)
+        worker.percent.connect(self._on_video_percent)
+        worker.succeeded.connect(self._on_video_succeeded)
+        worker.failed.connect(self._on_video_failed)
+
+        def _on_vid_done() -> None:
+            if self._video_worker is worker:
+                self._video_worker = None
+            worker.deleteLater()
+            self._update_video_buttons()
+
+        worker.finished.connect(_on_vid_done)
+        worker.start()
         self._update_video_buttons()
 
     def _on_cancel_video(self) -> None:
@@ -2022,23 +2093,13 @@ class FinishingView(QWidget):
         self._vid_progress_bar.setValue(100)
         self._play_video_btn.setVisible(True)
         self._open_video_folder_btn.setVisible(True)
-        self._vid_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #bbf7d0; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #052e16; border: 1px solid #166534; }"
-        )
-        self._vid_status_lbl.setText(f"✓ Video generated: {saved.name}\n{saved}")
-        self._vid_status_lbl.show()
+        _set_status(self._vid_status_lbl, f"✓ Video generated: {saved.name}\n{saved}", "ok")
         self._set_tc_video_path(saved)
         self.status_message.emit(f"Video generated: {saved.name}", 6000)
 
     def _on_video_failed(self, error_msg: str) -> None:
         self._vid_progress_bar.hide()
-        self._vid_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
-        )
-        self._vid_status_lbl.setText(error_msg)
-        self._vid_status_lbl.show()
+        _set_status(self._vid_status_lbl, error_msg, "error")
         self.status_message.emit("Video generation failed.", 6000)
 
     def _on_play_video(self) -> None:
@@ -2118,7 +2179,8 @@ class FinishingView(QWidget):
         img_txt = self._tc_img_edit.text().strip()
         out_txt = self._tc_out_edit.text().strip()
         busy = self._tc_worker is not None and self._tc_worker.isRunning()
-        ready = bool(vid_txt and img_txt and out_txt and Path(vid_txt).is_file() and Path(img_txt).is_file())
+        out_ok = bool(out_txt) and not Path(out_txt).is_dir()
+        ready = bool(vid_txt and img_txt and out_ok and Path(vid_txt).is_file() and Path(img_txt).is_file())
 
         self._prepend_tc_btn.setText("Prepending Title Card…" if busy else "Prepend Title Card")
         self._prepend_tc_btn.setEnabled(ready and not busy)
@@ -2146,14 +2208,9 @@ class FinishingView(QWidget):
 
         self._play_tc_video_btn.setVisible(False)
         self._open_tc_folder_btn.setVisible(False)
-        self._tc_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #93c5fd; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #172536; border: 1px solid #2563eb; }"
-        )
-        self._tc_status_lbl.setText("Preparing title card…")
-        self._tc_status_lbl.show()
+        _set_status(self._tc_status_lbl, "Preparing title card…", "info")
 
-        self._tc_worker = _TitleCardWorker(
+        worker = _TitleCardWorker(
             ffmpeg_exe=ffmpeg_exe,
             video_path=vid_path,
             image_path=img_path,
@@ -2161,11 +2218,19 @@ class FinishingView(QWidget):
             duration_sec=float(self._tc_dur_spin.value()),
             parent=self,
         )
-        self._tc_worker.progress.connect(self._tc_status_lbl.setText)
-        self._tc_worker.succeeded.connect(self._on_tc_succeeded)
-        self._tc_worker.failed.connect(self._on_tc_failed)
-        self._tc_worker.finished.connect(self._update_tc_buttons)
-        self._tc_worker.start()
+        self._tc_worker = worker
+        worker.progress.connect(self._tc_status_lbl.setText)
+        worker.succeeded.connect(self._on_tc_succeeded)
+        worker.failed.connect(self._on_tc_failed)
+
+        def _on_tc_done() -> None:
+            if self._tc_worker is worker:
+                self._tc_worker = None
+            worker.deleteLater()
+            self._update_tc_buttons()
+
+        worker.finished.connect(_on_tc_done)
+        worker.start()
         self._update_tc_buttons()
 
     def _on_tc_succeeded(self, out_path_str: str) -> None:
@@ -2173,21 +2238,11 @@ class FinishingView(QWidget):
         self._last_tc_video_path = saved
         self._play_tc_video_btn.setVisible(True)
         self._open_tc_folder_btn.setVisible(True)
-        self._tc_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #bbf7d0; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #052e16; border: 1px solid #166534; }"
-        )
-        self._tc_status_lbl.setText(f"✓ Title card prepended: {saved.name}\n{saved}")
-        self._tc_status_lbl.show()
+        _set_status(self._tc_status_lbl, f"✓ Title card prepended: {saved.name}\n{saved}", "ok")
         self.status_message.emit(f"Title card prepended: {saved.name}", 6000)
 
     def _on_tc_failed(self, error_msg: str) -> None:
-        self._tc_status_lbl.setStyleSheet(
-            "QLabel { font-size: 12px; color: #fecaca; padding: 8px 10px; "
-            "border-radius: 5px; background-color: #450a0a; border: 1px solid #991b1b; }"
-        )
-        self._tc_status_lbl.setText(error_msg)
-        self._tc_status_lbl.show()
+        _set_status(self._tc_status_lbl, error_msg, "error")
         self.status_message.emit("Prepending title card failed.", 6000)
 
     def _on_play_tc_video(self) -> None:
@@ -2212,29 +2267,33 @@ class FinishingView(QWidget):
         super().dragEnterEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
+        vid_busy = self._video_worker is not None and self._video_worker.isRunning()
+        tc_busy = self._tc_worker is not None and self._tc_worker.isRunning()
         handled = False
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 local = url.toLocalFile()
                 low = local.lower()
-                if low.endswith(".ass"):
+                if low.endswith(".ass") and not vid_busy:
                     self._custom_video_out = False
                     self._set_video_ass_path(Path(local))
                     handled = True
-                elif low.endswith((".mp3", ".flac", ".wav", ".opus", ".m4a", ".aac", ".ogg")):
+                elif low.endswith((".mp3", ".flac", ".wav", ".opus", ".m4a", ".aac", ".ogg")) and not vid_busy:
                     self._vid_audio_edit.setText(local)
                     handled = True
-                elif low.endswith((".mp4", ".mov")):
+                elif low.endswith((".mp4", ".mov")) and not tc_busy:
                     self._custom_tc_out = False
                     self._set_tc_video_path(Path(local))
                     handled = True
                 elif low.endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
                     pos_in_vid = self._vid_box.mapFrom(self, event.position().toPoint())
-                    if self._vid_box.rect().contains(pos_in_vid) and not self._vid_transparent_cb.isChecked():
-                        self._vid_bg_img_edit.setText(local)
-                    else:
+                    if self._vid_box.rect().contains(pos_in_vid):
+                        if not self._vid_transparent_cb.isChecked() and not vid_busy:
+                            self._vid_bg_img_edit.setText(local)
+                            handled = True
+                    elif not tc_busy:
                         self._tc_img_edit.setText(local)
-                    handled = True
+                        handled = True
         if handled:
             event.acceptProposedAction()
             return

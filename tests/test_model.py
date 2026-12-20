@@ -1129,8 +1129,8 @@ def test_header_set_style_names_round_trip_and_ass_export(tmp_path):
     ass_txt = out_ass.read_text(encoding="utf_8_sig")
     assert "Style: Style01_Lead Singer," in ass_txt
     assert "Style: Style02_Backup Vox," in ass_txt
-    assert "Dialogue: 0,0:00:00.80,0:00:02.80,Style01_Lead Singer," in ass_txt
-    assert "Dialogue: 0,0:00:02.80,0:00:04.80,Style02_Backup Vox," in ass_txt
+    assert "Dialogue: 0,0:00:01.00,0:00:03.00,Style01_Lead Singer," in ass_txt
+    assert "Dialogue: 0,0:00:03.00,0:00:05.00,Style02_Backup Vox," in ass_txt
 
 
 def test_header_create_new_styles_e_f_g_round_trip_and_ass_export(tmp_path):
@@ -1210,9 +1210,9 @@ def test_header_create_new_styles_e_f_g_round_trip_and_ass_export(tmp_path):
     assert "Style: Style05_Backing," in ass_txt
     assert "Style: Style06_Choir," in ass_txt
     assert "Style: Style07_Bridge," in ass_txt
-    assert "Dialogue: 0,0:00:00.80,0:00:02.80,Style05_Backing," in ass_txt
-    assert "Dialogue: 0,0:00:02.80,0:00:04.80,Style06_Choir," in ass_txt
-    assert "Dialogue: 0,0:00:04.80,0:00:06.80,Style07_Bridge," in ass_txt
+    assert "Dialogue: 0,0:00:01.00,0:00:03.00,Style05_Backing," in ass_txt
+    assert "Dialogue: 0,0:00:03.00,0:00:05.00,Style06_Choir," in ass_txt
+    assert "Dialogue: 0,0:00:05.00,0:00:07.00,Style07_Bridge," in ass_txt
 
 
 def test_project_remove_styles_moves_lines_up_and_exports_ass(tmp_path):
@@ -1299,8 +1299,8 @@ def test_project_remove_styles_moves_lines_up_and_exports_ass(tmp_path):
     ass_txt = out_ass.read_text(encoding="utf_8_sig")
     assert "Style04_" not in ass_txt
     assert "Style05_" not in ass_txt
-    assert "Dialogue: 0,0:00:02.80,0:00:04.80,Style03_Female," in ass_txt
-    assert "Dialogue: 0,0:00:04.80,0:00:06.80,Style03_Female," in ass_txt
+    assert "Dialogue: 0,0:00:03.00,0:00:05.00,Style03_Female," in ass_txt
+    assert "Dialogue: 0,0:00:05.00,0:00:07.00,Style03_Female," in ass_txt
 
 
 def test_kbs_12bit_and_extended_palette_mjkp_and_ass_export(tmp_path):

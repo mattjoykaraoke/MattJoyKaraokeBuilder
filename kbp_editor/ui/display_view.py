@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QRect, QSettings, Qt, QLineF, QRectF, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QWheelEvent
+from PySide6.QtCore import Qt, QLineF, QRectF, Signal
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -21,7 +21,12 @@ from ..model import (
     KbpProject,
     Line,
 )
-from .common import format_time_cs, style_label_color
+from .common import (
+    make_app_settings,
+    paint_time_grid_and_ruler,
+    repaint_playhead_strip,
+    style_label_color,
+)
 
 
 LABEL_COL_W = 240
@@ -34,14 +39,6 @@ SNAP_THRESHOLD_PX = 10
 
 
 DEFAULT_DISPLAY_PX_PER_CS = 0.25
-_TIME_STEPS_CS = (5, 10, 25, 50, 100, 200, 500, 1000, 1500, 3000, 6000)
-
-
-def _nice_step_cs(px_per_cs: float, min_px: float) -> int:
-    for step in _TIME_STEPS_CS:
-        if step * px_per_cs >= min_px:
-            return step
-    return _TIME_STEPS_CS[-1]
 
 
 class _DisplayTimelineCanvas(QWidget):
@@ -74,19 +71,58 @@ class _DisplayTimelineCanvas(QWidget):
         self._content_h: int = 0
 
         self._drag_mode: Optional[str] = None  # "scrub", "start", "end", "pan"
+        self._drag_button: Optional[Qt.MouseButton] = None
         self._drag_page: int = 0
         self._drag_line: int = 0
         self._drag_changed: bool = False
+        self._drag_orig_windows: dict[Tuple[int, int], Tuple[int, int]] = {}
         self._snap_guide_cs: Optional[int] = None
         self._pan_start_x: float = 0.0
         self._pan_start_scroll: float = 0.0
 
+        self._font_ruler = QFont("Segoe UI", 8)
+        self._font_hdr = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        self._font_row = QFont("Segoe UI", 9)
+        self._font_badge = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        self._pen_divider = QPen(QColor(70, 75, 86), 1)
+        self._pen_border_sel = QPen(QColor(255, 255, 255), 1)
+        self._pen_border_norm = QPen(QColor(55, 60, 70), 1)
+        self._pen_snap = QPen(QColor(52, 211, 153), 1.5, Qt.PenStyle.DashLine)
+        self._pen_playhead = QPen(QColor(255, 70, 90), 2.0)
+
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
+    def _max_scroll_y(self) -> int:
+        return max(0, self._content_h - self.height() + 40)
+
+    def _clamp_scroll_y(self, y: int) -> int:
+        return max(0, min(self._max_scroll_y(), int(y)))
+
+    def _abort_drag(self, revert: bool = True) -> None:
+        if self._drag_mode is None:
+            return
+        if revert and self._drag_mode in ("start", "end") and self.project and self._drag_orig_windows:
+            for (p_idx, l_idx), (orig_s, orig_e) in self._drag_orig_windows.items():
+                if 0 <= p_idx < len(self.project.pages):
+                    page = self.project.pages[p_idx]
+                    if 0 <= l_idx < len(page.lines):
+                        page.lines[l_idx].display_start = orig_s
+                        page.lines[l_idx].display_end = orig_e
+        if self._drag_mode == "pan":
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._drag_mode = None
+        self._drag_button = None
+        self._drag_changed = False
+        self._drag_orig_windows.clear()
+        self._snap_guide_cs = None
+        self.update()
+
     def set_project(self, project: Optional[KbpProject]) -> None:
+        self._abort_drag(revert=False)
         self.project = project
         self._rebuild_rows()
+        self.scroll_y_px = self._clamp_scroll_y(self.scroll_y_px)
         self.update()
 
     def _rebuild_rows(self) -> None:
@@ -126,7 +162,7 @@ class _DisplayTimelineCanvas(QWidget):
                 self.center_on_cs(mid_cs)
                 # Also ensure vertically visible
                 if raw_y - self.scroll_y_px < RULER_H or raw_y - self.scroll_y_px + ROW_H > self.height():
-                    self.scroll_y_px = max(0, raw_y - RULER_H - 60)
+                    self.scroll_y_px = self._clamp_scroll_y(raw_y - RULER_H - 60)
                 self.update()
                 return
 
@@ -145,6 +181,9 @@ class _DisplayTimelineCanvas(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
+        clip = event.rect()
+        if not clip.isEmpty():
+            painter.setClipRect(clip)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         w = self.width()
         h = self.height()
@@ -155,83 +194,75 @@ class _DisplayTimelineCanvas(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Drag & drop a .kbp file anywhere to edit Display / Remove windows.")
             return
 
-        self._paint_grid(painter, w, h)
-        self._paint_rows(painter, w, h)
-        self._paint_ruler(painter, w)
+        clip_top = float(clip.top()) if not clip.isEmpty() else 0.0
+        clip_bot = float(clip.bottom()) if not clip.isEmpty() else float(h)
+        clip_left = float(clip.left()) if not clip.isEmpty() else None
+        clip_right = float(clip.right()) if not clip.isEmpty() else None
+
+        paint_time_grid_and_ruler(
+            painter,
+            x_offset=LABEL_COL_W,
+            width=w,
+            ruler_h=RULER_H,
+            total_h=h,
+            scroll_left_cs=self.scroll_x_cs,
+            px_per_cs=self.px_per_cs,
+            clip_left=clip_left,
+            clip_right=clip_right,
+            draw_minor_grid=True,
+        )
+        self._paint_rows(painter, w, h, clip_top=clip_top, clip_bot=clip_bot)
+        self._paint_ruler_header(painter, w, h)
         if self._snap_guide_cs is not None:
             self._paint_snap_guide(painter, h, self._snap_guide_cs)
         self._paint_playhead(painter, h)
 
-    def _paint_grid(self, painter: QPainter, w: int, h: int) -> None:
-        step_cs = _nice_step_cs(self.px_per_cs, min_px=24.0)
-        major_cs = _nice_step_cs(self.px_per_cs, min_px=76.0)
-
-        start_cs = int(self.scroll_x_cs // step_cs) * step_cs
-        end_cs = self.x_to_cs(w) + step_cs
-        for t in range(start_cs, end_cs + 1, step_cs):
-            x = int(self.cs_to_x(t))
-            if x >= LABEL_COL_W:
-                is_major = (t % major_cs == 0)
-                painter.setPen(QPen(QColor(52, 57, 67) if is_major else QColor(36, 40, 47), 1))
-                painter.drawLine(x, RULER_H, x, h)
-
-    def _paint_ruler(self, painter: QPainter, w: int) -> None:
-        painter.fillRect(0, 0, w, RULER_H, QColor(33, 37, 44))
-        painter.setPen(QColor(70, 75, 86))
+    def _paint_ruler_header(self, painter: QPainter, w: int, h: int) -> None:
+        painter.fillRect(0, 0, min(w, LABEL_COL_W), RULER_H, QColor(33, 37, 44))
+        painter.setPen(self._pen_divider)
         painter.drawLine(0, RULER_H - 1, w, RULER_H - 1)
-        painter.drawLine(LABEL_COL_W, 0, LABEL_COL_W, self.height())
+        painter.drawLine(LABEL_COL_W, 0, LABEL_COL_W, h)
 
-        painter.setFont(QFont("Segoe UI", 8))
+        painter.setFont(self._font_ruler)
         painter.setPen(QColor(175, 182, 195))
         painter.drawText(8, 0, LABEL_COL_W - 16, RULER_H, Qt.AlignmentFlag.AlignVCenter, "Page / Line (click to jump)")
 
-        minor_cs = _nice_step_cs(self.px_per_cs, min_px=24.0)
-        major_cs = _nice_step_cs(self.px_per_cs, min_px=76.0)
-        start_cs = int(self.scroll_x_cs // minor_cs) * minor_cs
-        end_cs = self.x_to_cs(w) + major_cs
+    def _paint_rows(
+        self,
+        painter: QPainter,
+        w: int,
+        h: int,
+        *,
+        clip_top: float = 0.0,
+        clip_bot: Optional[float] = None,
+    ) -> None:
+        vis_top = max(float(RULER_H), clip_top)
+        vis_bot = float(h) if clip_bot is None else min(float(h), clip_bot)
+        timeline_w = max(0, w - LABEL_COL_W)
 
-        painter.save()
-        painter.setClipRect(LABEL_COL_W + 1, 0, max(0, w - LABEL_COL_W - 1), RULER_H)
-        for t in range(start_cs, end_cs + 1, minor_cs):
-            x = int(self.cs_to_x(t))
-            if x < LABEL_COL_W:
-                continue
-            is_major = (t % major_cs == 0)
-            painter.setPen(QColor(115, 124, 138) if is_major else QColor(72, 78, 90))
-            tick_h = 8 if is_major else 4
-            painter.drawLine(x, RULER_H - tick_h, x, RULER_H - 1)
-            if is_major:
-                prec = 0 if major_cs >= 100 else (1 if major_cs >= 10 else 2)
-                lbl = format_time_cs(t, pad_minutes=False, precision=prec)
-                painter.setPen(QColor(195, 202, 215))
-                painter.drawText(x + 4, 2, 68, RULER_H - 6, Qt.AlignmentFlag.AlignVCenter, lbl)
-        painter.restore()
-
-    def _paint_rows(self, painter: QPainter, w: int, h: int) -> None:
         # 1. Paint Page section headers matching the Lyrics Wiping left bar
-        hdr_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        painter.setFont(self._font_hdr)
         for raw_y, p_idx in self._page_headers:
             y = raw_y - self.scroll_y_px
-            if y + PAGE_HDR_H < RULER_H or y > h:
+            if y + PAGE_HDR_H < vis_top or y > vis_bot:
                 continue
             has_lead_in = bool(self.project and self.project.pages[p_idx].starts_with_marker())
             hdr_bg = QColor(34, 58, 48) if has_lead_in else QColor(34, 40, 52)
             hdr_fg = QColor(135, 225, 175) if has_lead_in else QColor(155, 185, 225)
             # Subtle full-row divider bar + rich Page header in left column
             painter.fillRect(0, y, LABEL_COL_W, PAGE_HDR_H, hdr_bg)
-            painter.fillRect(LABEL_COL_W + 1, y, w - LABEL_COL_W, PAGE_HDR_H, QColor(hdr_bg.red(), hdr_bg.green(), hdr_bg.blue(), 65))
-            painter.setFont(hdr_font)
+            if timeline_w > 0:
+                painter.fillRect(LABEL_COL_W + 1, y, timeline_w, PAGE_HDR_H, QColor(hdr_bg.red(), hdr_bg.green(), hdr_bg.blue(), 65))
             painter.setPen(hdr_fg)
             painter.drawText(8, y, LABEL_COL_W - 14, PAGE_HDR_H, Qt.AlignmentFlag.AlignVCenter, f"Page {p_idx + 1}")
 
         # 2. Paint individual lyric line rows
-        font = QFont("Segoe UI", 9)
-        painter.setFont(font)
+        painter.setFont(self._font_row)
         fm = painter.fontMetrics()
 
         for raw_y, p_idx, l_idx, line in self._rows:
             y = raw_y - self.scroll_y_px
-            if y + ROW_H < RULER_H or y > h:
+            if y + ROW_H < vis_top or y > vis_bot:
                 continue
 
             is_selected = (p_idx == self.selected_page and l_idx == self.selected_line)
@@ -247,7 +278,8 @@ class _DisplayTimelineCanvas(QWidget):
                 bg = QColor(25, 28, 34)
                 timeline_bg = QColor(25, 28, 34) if p_idx % 2 == 0 else QColor(22, 24, 30)
             painter.fillRect(0, y, LABEL_COL_W, ROW_H - 1, bg)
-            painter.fillRect(LABEL_COL_W + 1, y, w - LABEL_COL_W, ROW_H - 1, timeline_bg)
+            if timeline_w > 0:
+                painter.fillRect(LABEL_COL_W + 1, y, timeline_w, ROW_H - 1, timeline_bg)
 
             painter.save()
             painter.setClipRect(0, y, LABEL_COL_W - 2, ROW_H)
@@ -279,11 +311,11 @@ class _DisplayTimelineCanvas(QWidget):
             painter.drawText(16, y, LABEL_COL_W - 20, ROW_H - 1, Qt.AlignmentFlag.AlignVCenter, elided)
             painter.restore()
 
-            if line.is_spacer:
+            if line.is_spacer or timeline_w <= 0:
                 continue
 
             painter.save()
-            painter.setClipRect(LABEL_COL_W + 1, y, w - LABEL_COL_W, ROW_H)
+            painter.setClipRect(LABEL_COL_W + 1, y, timeline_w, ROW_H)
 
             x_disp_start = self.cs_to_x(line.display_start)
             x_syl_start = self.cs_to_x(line.first_syl_start)
@@ -315,8 +347,7 @@ class _DisplayTimelineCanvas(QWidget):
                 if x_disp_end > x_syl_end:
                     painter.fillRect(QRectF(x_syl_end, bar_y, x_disp_end - x_syl_end, bar_h), QColor(108, 114, 126))
 
-            border_c = QColor(255, 255, 255) if is_selected else QColor(55, 60, 70)
-            painter.setPen(QPen(border_c, 1))
+            painter.setPen(self._pen_border_sel if is_selected else self._pen_border_norm)
             painter.drawRect(QRectF(x_disp_start, bar_y, max(2.0, x_disp_end - x_disp_start), bar_h))
 
             painter.fillRect(QRectF(x_disp_start - 2, bar_y - 1, 4, bar_h + 2), QColor(120, 210, 255))
@@ -328,13 +359,12 @@ class _DisplayTimelineCanvas(QWidget):
         if x < LABEL_COL_W:
             return
         painter.save()
-        pen = QPen(QColor(52, 211, 153), 1.5, Qt.PenStyle.DashLine)
-        painter.setPen(pen)
+        painter.setPen(self._pen_snap)
         painter.drawLine(QLineF(x, float(RULER_H), x, float(h)))
         badge_rect = QRectF(x + 4.0, float(RULER_H + 4), 52.0, 16.0)
         painter.fillRect(badge_rect, QColor(16, 85, 62, 220))
         painter.setPen(QColor(167, 243, 208))
-        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        painter.setFont(self._font_badge)
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, "Gapless")
         painter.restore()
 
@@ -344,7 +374,7 @@ class _DisplayTimelineCanvas(QWidget):
         if x >= LABEL_COL_W:
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(QPen(QColor(255, 70, 90), 2.0))
+            painter.setPen(self._pen_playhead)
             painter.drawLine(QLineF(x, 0.0, x, float(h)))
             painter.restore()
 
@@ -365,20 +395,23 @@ class _DisplayTimelineCanvas(QWidget):
                     return ("select_scrub", p_idx, l_idx)
                 x_s = self.cs_to_x(line.display_start)
                 x_e = self.cs_to_x(line.display_end)
-                if abs(x - x_s) <= HANDLE_HIT_PX:
-                    return ("start", p_idx, l_idx)
-                if abs(x - x_e) <= HANDLE_HIT_PX:
-                    return ("end", p_idx, l_idx)
+                d_s = abs(x - x_s)
+                d_e = abs(x - x_e)
+                if d_s <= HANDLE_HIT_PX or d_e <= HANDLE_HIT_PX:
+                    return ("start" if d_s <= d_e else "end", p_idx, l_idx)
                 return ("select_scrub", p_idx, l_idx)
         return (None, self.selected_page, self.selected_line)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self.project:
             return
+        if self._drag_mode is not None:
+            return
         pos = event.position()
 
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._drag_mode = "pan"
+            self._drag_button = event.button()
             self._pan_start_x = pos.x()
             self._pan_start_scroll = self.scroll_x_cs
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -401,15 +434,22 @@ class _DisplayTimelineCanvas(QWidget):
             self.scroll_to_row(p_idx, l_idx)
         elif hit in ("scrub", "select_scrub"):
             self._drag_mode = "scrub"
+            self._drag_button = event.button()
             cs = self.x_to_cs_float(pos.x())
             self.playhead_cs = cs
             self.playhead_scrubbed.emit(cs)
             self.update()
         elif hit in ("start", "end"):
             self._drag_mode = hit
+            self._drag_button = event.button()
             self._drag_page = p_idx
             self._drag_line = l_idx
             self._drag_changed = False
+            self._drag_orig_windows = {}
+            if 0 <= p_idx < len(self.project.pages):
+                page = self.project.pages[p_idx]
+                for li, ln in enumerate(page.lines):
+                    self._drag_orig_windows[(p_idx, li)] = (ln.display_start, ln.display_end)
 
     def _snap_drag_cs(
         self,
@@ -526,6 +566,10 @@ class _DisplayTimelineCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._drag_mode is None:
+            return
+        if self._drag_button is not None and event.button() != self._drag_button:
+            return
         had_snap_guide = self._snap_guide_cs is not None
         self._snap_guide_cs = None
         if self._drag_mode == "pan":
@@ -540,20 +584,34 @@ class _DisplayTimelineCanvas(QWidget):
         if had_snap_guide:
             self.update()
         self._drag_mode = None
+        self._drag_button = None
         self._drag_changed = False
+        self._drag_orig_windows.clear()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._drag_mode is not None:
+            self._abort_drag(revert=True)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        self._abort_drag(revert=True)
+        super().focusOutEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta().y()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             factor = 1.2 if delta > 0 else 1.0 / 1.2
-            mouse_cs = self.x_to_cs_float(event.position().x())
+            anchor_x = max(float(LABEL_COL_W), event.position().x())
+            mouse_cs = self.x_to_cs_float(anchor_x)
             self.px_per_cs = max(0.03, min(4.0, self.px_per_cs * factor))
-            self.set_scroll_x_cs(mouse_cs - (event.position().x() - LABEL_COL_W) / self.px_per_cs)
+            self.set_scroll_x_cs(mouse_cs - (anchor_x - LABEL_COL_W) / self.px_per_cs)
         elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             step = -delta / max(0.05, self.px_per_cs) * 0.4
             self.set_scroll_x_cs(self.scroll_x_cs + step)
         else:
-            self.scroll_y_px = max(0, min(max(0, self._content_h - self.height() + 40), self.scroll_y_px - int(delta * 0.5)))
+            self.scroll_y_px = self._clamp_scroll_y(self.scroll_y_px - int(delta * 0.5))
             self.update()
 
 
@@ -569,7 +627,7 @@ class DisplayRemoveView(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.project: Optional[KbpProject] = None
-        self._settings = QSettings("MattJoy", "MattJoyKaraokeBuilder")
+        self._settings = make_app_settings()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -743,7 +801,7 @@ class DisplayRemoveView(QWidget):
                 l_idx = min(old_line, max(0, len(project.pages[p_idx].lines) - 1)) if project.pages else 0
                 self.canvas.selected_page = p_idx
                 self.canvas.selected_line = l_idx
-                self.canvas.scroll_y_px = old_sy
+                self.canvas.scroll_y_px = self.canvas._clamp_scroll_y(old_sy)
                 self.canvas.set_scroll_x_cs(old_sx)
                 self._hscroll.setValue(int(old_sx))
             else:
@@ -768,14 +826,7 @@ class DisplayRemoveView(QWidget):
         if old_x is None:
             self.canvas.update()
             return
-        if abs(new_x - old_x) < 0.25:
-            return
-        h = self.canvas.height()
-        w = self.canvas.width()
-        for px in (old_x, new_x):
-            left = max(0, int(px) - 6)
-            if left < w:
-                self.canvas.update(QRect(left, 0, min(14, w - left), h))
+        repaint_playhead_strip(self.canvas, old_x, new_x, min_x=float(LABEL_COL_W), pad=6)
 
     def set_selection(self, page_idx: int, line_idx: int, scroll_to: bool = False) -> None:
         self.canvas.selected_page = page_idx
@@ -833,7 +884,7 @@ class DisplayRemoveView(QWidget):
         self._btn_duet_resplit.setVisible(is_duet)
 
     def _on_duet_mode_toggled(self, checked: bool) -> None:
-        if not self.project or not self.project.pages:
+        if not self.project:
             return
         if checked:
             self.project.apply_duet_layout(split_overflow_pages=True)
@@ -866,6 +917,8 @@ class DisplayRemoveView(QWidget):
 
     def _on_canvas_viewport(self, start_cs: float, span_cs: float) -> None:
         self._hscroll.blockSignals(True)
+        if int(start_cs) > self._hscroll.maximum():
+            self._hscroll.setMaximum(int(start_cs))
         self._hscroll.setPageStep(max(100, int(span_cs)))
         self._hscroll.setValue(int(start_cs))
         self._hscroll.blockSignals(False)
@@ -892,7 +945,7 @@ class DisplayRemoveView(QWidget):
         self.canvas.set_scroll_x_cs(float(value))
 
     def _snap_start_to_playhead(self) -> None:
-        if not self.project or not self.project.pages:
+        if not self.project or not (0 <= self.canvas.selected_page < len(self.project.pages)):
             return
         page = self.project.pages[self.canvas.selected_page]
         cs = int(round(self.canvas.playhead_cs))
@@ -903,7 +956,7 @@ class DisplayRemoveView(QWidget):
                 cap = ln.display_end if ln.is_fixed else ln.first_syl_start
                 ln.display_start = max(0, min(cs, cap))
             self.project_mutated.emit(f"Snap Page {self.canvas.selected_page + 1} Display Start")
-        else:
+        elif 0 <= self.canvas.selected_line < len(page.lines):
             ln = page.lines[self.canvas.selected_line]
             if not ln.is_spacer:
                 cap = ln.display_end if ln.is_fixed else ln.first_syl_start
@@ -912,7 +965,7 @@ class DisplayRemoveView(QWidget):
         self.canvas.update()
 
     def _snap_end_to_playhead(self) -> None:
-        if not self.project or not self.project.pages:
+        if not self.project or not (0 <= self.canvas.selected_page < len(self.project.pages)):
             return
         page = self.project.pages[self.canvas.selected_page]
         cs = int(round(self.canvas.playhead_cs))
@@ -923,7 +976,7 @@ class DisplayRemoveView(QWidget):
                 floor_cs = ln.display_start if ln.is_fixed else ln.last_syl_end
                 ln.display_end = max(cs, floor_cs)
             self.project_mutated.emit(f"Snap Page {self.canvas.selected_page + 1} Display End")
-        else:
+        elif 0 <= self.canvas.selected_line < len(page.lines):
             ln = page.lines[self.canvas.selected_line]
             if not ln.is_spacer:
                 floor_cs = ln.display_start if ln.is_fixed else ln.last_syl_end
