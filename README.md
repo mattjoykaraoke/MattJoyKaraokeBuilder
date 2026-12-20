@@ -2,7 +2,7 @@
 
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
-> **Status:** `v1.4.0` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
+> **Status:** `v1.4.1` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 
 ---
 
@@ -163,4 +163,5 @@ On Windows, you can also launch directly using [`run.bat`](run.bat) (or drop a `
 
 - **Matt Joy Karaoke Builder** is **Proprietary — All Rights Reserved** (`Copyright © 2026 Matt Joy`). You may not copy, reuse, modify, redistribute, or sell the source code without prior written permission — see [`LICENSE`](LICENSE).
 - All runtime dependencies (`PySide6` / Qt 6, Qt Multimedia's LGPL FFmpeg libraries, `soundfile` / `libsndfile`, `NumPy`, `cffi`, `kbputils` by ItMightBeKaraoke, `ass_imbk`, `charset-normalizer`) are **MIT / BSD / LGPL** (dynamically linked), allowing proprietary distribution with attribution. No GPL-only libraries are bundled or required.
-- Full third-party notices and LGPL binary packaging compliance notes are in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (also viewable in-app via **Help → About → View Licenses & Attribution…**).
+- Full third-party attribution and license texts are in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (also viewable in-app via **Help → About → View Licenses & Attribution…**).
+- **Binary packaging note (LGPL compliance):** When building standalone releases (e.g., PyInstaller `--onedir`), distribute using dynamic linking so end users can replace LGPL shared libraries (`Qt6*.dll`, `avcodec*.dll`, `avformat*.dll`, `avutil*.dll`, `libsndfile*.dll`), include both `LICENSE` and `THIRD_PARTY_LICENSES.md` in the release folder, and keep external `ffmpeg.exe` user-supplied rather than bundled. Development/test dependency `pytest` (MIT License) is not distributed in builds.

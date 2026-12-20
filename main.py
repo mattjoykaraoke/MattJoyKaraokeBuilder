@@ -33,6 +33,8 @@ def apply_dark_theme(app: QApplication) -> None:
     pal.setColor(QPalette.ColorRole.ButtonText, QColor(232, 236, 244))
     pal.setColor(QPalette.ColorRole.Highlight, QColor(59, 130, 246))
     pal.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
+    pal.setColor(QPalette.ColorRole.Link, QColor(96, 165, 250))
+    pal.setColor(QPalette.ColorRole.LinkVisited, QColor(147, 197, 253))
     app.setPalette(pal)
 
 

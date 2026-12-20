@@ -3,14 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, QRectF
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtCore import Qt, QRectF, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QLinearGradient, QPainter, QPen, QPixmap, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -51,30 +53,71 @@ def _build_placeholder_logo(size: int = 84) -> QPixmap:
 
 
 class _LicensesDialog(QDialog):
+    _VIEW_STYLE = (
+        "background-color: #16191e; color: #e2e8f0; "
+        "border: 1px solid #323846; border-radius: 4px; padding: 8px;"
+    )
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} — Licenses & Attribution")
-        self.resize(680, 500)
+        self.resize(760, 560)
 
         root = QVBoxLayout(self)
-        txt = QPlainTextEdit(self)
-        txt.setReadOnly(True)
-        txt.setFont(QFont("Consolas", 9))
+        self._tabs = QTabWidget(self)
 
-        parts = []
-        for fname in ("LICENSE", "THIRD_PARTY_LICENSES.md"):
-            fp = repo_root() / fname
-            if fp.is_file():
-                parts.append(fp.read_text(encoding="utf-8", errors="replace"))
-        txt.setPlainText(("\n\n" + ("=" * 72) + "\n\n").join(parts) if parts else "License files not found.")
-        root.addWidget(txt, 1)
+        self._app_license_view = QPlainTextEdit(self)
+        self._app_license_view.setReadOnly(True)
+        self._app_license_view.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self._app_license_view.setFont(QFont("Consolas", 9))
+        self._app_license_view.setStyleSheet(self._VIEW_STYLE)
+        lic_path = repo_root() / "LICENSE"
+        if lic_path.is_file():
+            self._app_license_view.setPlainText(lic_path.read_text(encoding="utf-8", errors="replace"))
+        else:
+            self._app_license_view.setPlainText("License file not found.")
+        self._tabs.addTab(self._app_license_view, "Application License")
+
+        self._third_party_view = QTextBrowser(self)
+        self._third_party_view.setReadOnly(True)
+        self._third_party_view.setOpenLinks(False)
+        self._third_party_view.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self._third_party_view.anchorClicked.connect(self._open_external_url)
+        self._third_party_view.setFont(QFont("Segoe UI", 9))
+        self._third_party_view.setStyleSheet(self._VIEW_STYLE)
+        tp_path = repo_root() / "THIRD_PARTY_LICENSES.md"
+        if tp_path.is_file():
+            self._third_party_view.setMarkdown(tp_path.read_text(encoding="utf-8", errors="replace"))
+            self._enable_code_block_wrapping(self._third_party_view)
+        else:
+            self._third_party_view.setPlainText("Third-party license file not found.")
+        self._tabs.addTab(self._third_party_view, "Third-Party Licenses && Attribution")
+
+        root.addWidget(self._tabs, 1)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         btn_close = QPushButton("Close", self)
+        btn_close.setDefault(True)
         btn_close.clicked.connect(self.accept)
         btn_row.addWidget(btn_close)
         root.addLayout(btn_row)
+
+    @staticmethod
+    def _enable_code_block_wrapping(view: QTextBrowser) -> None:
+        """Clear nonBreakableLines set by setMarkdown() on fenced code blocks so they wrap to viewport width."""
+        block = view.document().begin()
+        while block.isValid():
+            bf = block.blockFormat()
+            if bf.nonBreakableLines():
+                bf.setNonBreakableLines(False)
+                QTextCursor(block).setBlockFormat(bf)
+            block = block.next()
+
+    @staticmethod
+    def _open_external_url(url: QUrl) -> None:
+        if url.scheme().lower() in ("http", "https", "mailto"):
+            QDesktopServices.openUrl(url)
 
 
 class AboutDialog(QDialog):

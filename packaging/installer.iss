@@ -2,7 +2,7 @@
 ; Version is passed automatically by build_installer.bat via /DMyAppVersion=X.Y.Z
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 
 #define MyAppName "Matt Joy Karaoke Builder"
@@ -48,6 +48,7 @@ Name: "assoc_kbp"; Description: "Associate .kbp project files with {#MyAppName}"
 [Files]
 Source: "..\dist\MattJoyKaraokeBuilder\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\assets\mjkp_icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\kbp_icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -55,17 +56,33 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-; .mjkp file association
-Root: HKA; Subkey: "Software\Classes\.mjkp"; ValueType: string; ValueName: ""; ValueData: "MattJoyKaraokeProject"; Flags: uninsdeletevalue; Tasks: assoc_mjkp
-Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeProject"; ValueType: string; ValueName: ""; ValueData: "Matt Joy Karaoke Project"; Flags: uninsdeletekey; Tasks: assoc_mjkp
-Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeProject\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\mjkp_icon.ico,0"; Tasks: assoc_mjkp
-Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeProject\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_mjkp
+; ProgIDs are registered unconditionally so Windows "Open with" and Default Apps
+; always use each file type's dedicated icon even if the user skips association
+; during install and sets Matt Joy Karaoke Builder as default later.
+Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeProject"; ValueType: string; ValueName: ""; ValueData: "Matt Joy Karaoke Project"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeProject\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\mjkp_icon.ico,0"
+Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeProject\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
-; Optional .kbp file association
+Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeKBP"; ValueType: string; ValueName: ""; ValueData: "Karaoke Builder Project"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeKBP\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\kbp_icon.ico,0"
+Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeKBP\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+
+; OpenWithProgids entries (safe to register unconditionally; does not hijack existing defaults)
+Root: HKA; Subkey: "Software\Classes\.mjkp\OpenWithProgids"; ValueType: string; ValueName: "MattJoyKaraokeProject"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.kbp\OpenWithProgids"; ValueType: string; ValueName: "MattJoyKaraokeKBP"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+
+; Windows Default Apps capabilities registration
+Root: HKA; Subkey: "Software\{#MyAppPublisher}"; ValueType: none; Flags: uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}"; ValueType: none; Flags: uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Create, sync, and export karaoke projects (.mjkp and .kbp)"
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mjkp"; ValueData: "MattJoyKaraokeProject"
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".kbp"; ValueData: "MattJoyKaraokeKBP"
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities"; Flags: uninsdeletevalue
+
+; Optional default file associations (controlled by installer checkboxes)
+Root: HKA; Subkey: "Software\Classes\.mjkp"; ValueType: string; ValueName: ""; ValueData: "MattJoyKaraokeProject"; Flags: uninsdeletevalue; Tasks: assoc_mjkp
 Root: HKA; Subkey: "Software\Classes\.kbp"; ValueType: string; ValueName: ""; ValueData: "MattJoyKaraokeKBP"; Flags: uninsdeletevalue; Tasks: assoc_kbp
-Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeKBP"; ValueType: string; ValueName: ""; ValueData: "Karaoke Builder Project"; Flags: uninsdeletekey; Tasks: assoc_kbp
-Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeKBP\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: assoc_kbp
-Root: HKA; Subkey: "Software\Classes\MattJoyKaraokeKBP\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_kbp
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

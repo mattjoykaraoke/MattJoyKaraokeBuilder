@@ -5,6 +5,13 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-19
+
+### Changed
+- **Updated Application & File Icons:**
+  - Refreshed the application icon (`app_icon.ico`) and `.mjkp` project file icon (`mjkp_icon.ico`), and added a dedicated `.kbp` project file icon (`kbp_icon.ico`).
+  - Updated Windows installer file-type and Default Apps registrations so `.mjkp` and `.kbp` files consistently display their dedicated icons in Windows Explorer.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
