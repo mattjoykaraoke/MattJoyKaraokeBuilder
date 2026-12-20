@@ -2,7 +2,7 @@
 
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
-> **Status:** `v1.4.1` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
+> **Status:** `v1.4.2` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 
 ---
 
@@ -150,7 +150,7 @@ Download and run the latest `MattJoyKaraokeBuilder_Setup_vX.Y.Z.exe` installer f
 git clone https://github.com/MattJoyKaraoke/MattJoyKaraokeBuilder.git
 cd MattJoyKaraokeBuilder
 python -m venv venv
-.\venv\Scripts\pip install -r requirements.txt
+.\venv\Scripts\python -m pip install -r requirements.txt
 .\venv\Scripts\python main.py
 ```
 
@@ -158,7 +158,7 @@ You can also pass a `.kbp`, `.mjkp`, or `.txt` file path directly to `main.py` (
 
 ### Running Tests
 ```powershell
-.\venv\Scripts\pip install -r requirements-dev.txt
+.\venv\Scripts\python -m pip install -r requirements-dev.txt
 .\venv\Scripts\python -m pytest -v
 ```
 
@@ -169,4 +169,4 @@ You can also pass a `.kbp`, `.mjkp`, or `.txt` file path directly to `main.py` (
 - **Matt Joy Karaoke Builder** is **Proprietary — All Rights Reserved** (`Copyright © 2026 Matt Joy`). You may not copy, reuse, modify, redistribute, or sell the source code without prior written permission — see [`LICENSE`](LICENSE).
 - All runtime dependencies (`PySide6` / Qt 6, Qt Multimedia's LGPL FFmpeg libraries, `soundfile` / `libsndfile`, `NumPy`, `cffi`, `kbputils` by ItMightBeKaraoke, `ass_imbk`, `charset-normalizer`) are **MIT / BSD / LGPL** (dynamically linked), allowing proprietary distribution with attribution. No GPL-only libraries are bundled or required.
 - Full third-party attribution and license texts are in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (also viewable in-app via **Help → About → View Licenses & Attribution…**).
-- **Binary packaging note (LGPL compliance):** When building standalone releases (e.g., PyInstaller `--onedir`), distribute using dynamic linking so end users can replace LGPL shared libraries (`Qt6*.dll`, `avcodec*.dll`, `avformat*.dll`, `avutil*.dll`, `libsndfile*.dll`), include both `LICENSE` and `THIRD_PARTY_LICENSES.md` in the release folder, and keep external `ffmpeg.exe` user-supplied rather than bundled. Development/test dependency `pytest` (MIT License) is not distributed in builds.
+- **Binary packaging note (LGPL compliance):** When building standalone releases (e.g., PyInstaller `--onedir`), distribute using dynamic linking so end users can replace LGPL shared libraries (`Qt6*.dll`, `avcodec*.dll`, `avformat*.dll`, `avutil*.dll`, `libsndfile*.dll`), include both `LICENSE` and `THIRD_PARTY_LICENSES.md` in the release folder, and keep external `ffmpeg.exe` user-supplied rather than bundled. Development/build dependencies (`pytest`, `PyInstaller`) are not distributed in builds.

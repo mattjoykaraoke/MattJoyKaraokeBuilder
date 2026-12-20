@@ -5,6 +5,36 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-19
+
+### Fixed
+- **`.ass` Export Timing & Outline Wipe Accuracy:**
+  - Passed `offset=False` to `kbputils.AssConverter` so local Karaoke Builder Studio global offset settings can no longer silently shift exported `.ass` timestamps.
+  - Fixed zero-duration `\t(0,0,...)` clips, explicit fill/outline alpha tags, shadow-only layer hiding, style-name comma sanitization, fixed-text `{`/`}` escaping, and palette index-0 alpha preservation.
+- **Atomic Saves & Undo/Redo Reliability:**
+  - Switched `.kbp`, `.mjkp`, `.ass`, and saved-project registry writes to atomic temp-file replacement with proper error handling.
+  - Stripped transient `source_path` metadata from Undo/Redo snapshots so Save As followed by Undo never rewinds the active file path.
+- **Lyrics Wiping, Display/Remove, Tap Sync & Preview Edge Cases:**
+  - Fixed blank-spacer line preservation across shifts, page duplication, and snapping; preserved Fixed Text (lowercase style) when dragging lines between style tracks.
+  - Hardened drag cancellation (`Escape` / focus loss / multi-button safety) across all timeline canvases; fixed Sticky Borders `S` release when popups/modals open.
+  - Guarded shortcuts against `Ctrl`/`Alt`/`Meta` modifiers and Spacebar inside text fields; added idle confirmation before Back Line (`←`) wipes synced lines; made Clear Line / Clear All duet-pass aware.
+  - Fixed `FinishingView` state preservation on Undo/Redo, background worker cancellation/shutdown, and `format_time_cs` minute-rollover rounding; fixed 16:9 Live Preview kerning-accurate wipes, `{~}` decoding, `outline == 0`, and half-open page intervals.
+- **Audio Engine Stability:**
+  - Added thread-safe PCM stream locking, frame alignment, WASAPI seek buffer resets, audio device hot-swap recovery, `NaN`/`Inf` and multi-channel waveform guards, and clean shutdown teardown.
+
+### Security
+- **Zip Bundle & Auto-Updater Hardening:**
+  - Fixed ZipSlip path traversal checks (including prefix-collision paths and bundled audio paths) in `TapSyncDraft.import_bundle_zip`.
+  - Validated every redirect hop against trusted GitHub hosts, checked download completeness against `Content-Length`, added optional SHA-256 digest verification, and fixed pre-release version sorting in the updater.
+
+### Changed
+- **Performance & Rendering Polish:**
+  - Switched 16:9 Live Preview to tight bounding-box LRU pixmap caching; added HiDPI (`devicePixelRatioF`) and `weakref` caching to waveforms and the song minimap.
+  - Cached resolved `KbpHeader` and retained teleprompter caches on timestamp-only taps; paused Finishing `.ass` polling while hidden; stored bundled audio uncompressed (`ZIP_STORED`) in `.zip` exports; enabled `-movflags +faststart` on MP4 renders.
+- **Dependencies, Packaging & Cleanup:**
+  - Updated Python requirement to 3.12+ (tested on 3.13 / 3.14), switched runtime dependencies to `PySide6-Addons>=6.12.0,!=6.12.1` (avoiding an upstream `6.12.1` `QPlainTextEdit.document()` hang on Windows), split `requirements.txt` and `requirements-dev.txt`, and added unused Qt6 module excludes to `packaging/MattJoyKaraokeBuilder.spec`.
+  - Updated `README.md` for the `.exe` installer, fixed the clone URL, and removed dead code and duplicated helpers across the codebase.
+
 ## [1.4.1] - 2026-12-19
 
 ### Changed
