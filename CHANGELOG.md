@@ -5,6 +5,16 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-21
+
+### Added
+- **Multi-Select Display / Remove Editing (`Display / Remove Window`):**
+  - Added `Ctrl+Click`, `Shift+Click`, `Page` header clicking, left-column drag-sweeping, `Ctrl+A`, and `Escape` multi-selection across lines and pages with clear high-contrast dark-mode timeline row highlighting and a live `(N selected)` count readout.
+  - Dragging any selected line's blue **Display Start** or yellow **Display End** handle shifts all selected lines by the same delta (preserving relative stagger while clamping each line to its own bounds, skipping blank spacers, supporting **Snap Gapless**, and keeping syllable wipe timings untouched).
+  - Extended **Snap Start → Playhead**, **Snap End → Playhead**, **Fixed Text (No Wipe)**, **Reset Page to Default**, and **Optimize Page** to operate across all selected lines/pages, preserving multi-selection across undo/redo and edits.
+- **Opt-In Whole-Window Bar Dragging (`Drag Whole Window`):**
+  - Added a **Drag Whole Window** checkbox (always OFF by default on launch to prevent accidental edits) that allows dragging the body of single or multi-selected display bars to move both `display_start` and `display_end` rigidly around stationary orange syllable wipe bars, with **Snap Gapless** support on either edge and `Escape` revert.
+
 ## [1.5.1] - 2026-12-20
 
 ### Fixed
