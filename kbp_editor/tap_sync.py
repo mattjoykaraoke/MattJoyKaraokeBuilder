@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -281,6 +282,7 @@ class TapSyncDraft:
     updated_at: str = ""
     extended_palette: Optional[Dict[str, Any]] = None
     outline_wipe_enabled: bool = False
+    ass_style_snapshot: Optional[Dict[str, Any]] = None
     synced_kbp_text: Optional[str] = None
 
     @property
@@ -334,7 +336,7 @@ class TapSyncDraft:
         """
         if not self.pages or self.has_any_sync or self.duet_mode:
             return False
-        if self.outline_wipe_enabled or self.vocal_path:
+        if self.outline_wipe_enabled or self.vocal_path or self.ass_style_snapshot:
             return False
         if isinstance(self.extended_palette, dict) and self.extended_palette.get("enabled"):
             return False
@@ -464,6 +466,11 @@ class TapSyncDraft:
                 else None
             ),
             outline_wipe_enabled=bool(proj.header.outline_wipe_enabled),
+            ass_style_snapshot=(
+                copy.deepcopy(proj.header.ass_style_snapshot)
+                if isinstance(proj.header.ass_style_snapshot, dict)
+                else None
+            ),
             synced_kbp_text=synced_text,
         )
 
@@ -487,6 +494,11 @@ class TapSyncDraft:
             if pal.enabled:
                 proj.header.extended_palette = pal
         proj.header.outline_wipe_enabled = bool(self.outline_wipe_enabled)
+        proj.header.ass_style_snapshot = (
+            copy.deepcopy(self.ass_style_snapshot)
+            if isinstance(self.ass_style_snapshot, dict)
+            else None
+        )
         return proj
 
     @classmethod
@@ -526,6 +538,8 @@ class TapSyncDraft:
                     if pal.enabled:
                         proj.header.extended_palette = pal
                 proj.header.outline_wipe_enabled = bool(sib.outline_wipe_enabled)
+                if isinstance(sib.ass_style_snapshot, dict):
+                    proj.header.ass_style_snapshot = copy.deepcopy(sib.ass_style_snapshot)
                 if sib.vocal_path:
                     vocal_path = cls._resolve_audio_path(sib.vocal_path, p.parent)
             except Exception:
@@ -571,6 +585,8 @@ class TapSyncDraft:
             "outline_wipe_enabled": bool(self.outline_wipe_enabled),
             "pages": [p.to_dict() for p in self.pages],
         }
+        if self.ass_style_snapshot is not None:
+            out["ass_style_snapshot"] = self.ass_style_snapshot
         if self.synced_kbp_text is not None:
             out["synced_kbp_text"] = self.synced_kbp_text
         return out
@@ -579,6 +595,7 @@ class TapSyncDraft:
     def from_dict(cls, data: Dict[str, Any]) -> "TapSyncDraft":
         raw_hdr = data.get("raw_header_lines")
         raw_ext = data.get("extended_palette")
+        raw_snap = data.get("ass_style_snapshot")
         raw_synced = data.get("synced_kbp_text")
         raw_pass = int(data.get("duet_pass", 1))
         return cls(
@@ -598,6 +615,7 @@ class TapSyncDraft:
             updated_at=str(data.get("updated_at", "")),
             extended_palette=dict(raw_ext) if isinstance(raw_ext, dict) else None,
             outline_wipe_enabled=bool(data.get("outline_wipe_enabled", False)),
+            ass_style_snapshot=copy.deepcopy(raw_snap) if isinstance(raw_snap, dict) else None,
             synced_kbp_text=str(raw_synced) if isinstance(raw_synced, str) and raw_synced.strip() else None,
         )
 
@@ -805,6 +823,11 @@ class TapSyncDraft:
         if isinstance(self.extended_palette, dict):
             header.extended_palette = KbpExtendedPalette.from_dict(self.extended_palette)
         header.outline_wipe_enabled = bool(self.outline_wipe_enabled)
+        header.ass_style_snapshot = (
+            copy.deepcopy(self.ass_style_snapshot)
+            if isinstance(self.ass_style_snapshot, dict)
+            else None
+        )
         return header
 
     def replace_page_from_text(self, page_idx: int, text: str) -> Tuple[int, int]:

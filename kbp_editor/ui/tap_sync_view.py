@@ -981,6 +981,8 @@ class _TapWaveformStrip(QWidget):
     """
 
     playhead_scrubbed = Signal(float)
+    scrub_drag_started = Signal()
+    scrub_drag_ended = Signal()
 
     def __init__(self, audio: AudioEngine, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -989,6 +991,8 @@ class _TapWaveformStrip(QWidget):
         self.playhead_cs: float = 0.0
         self.px_per_cs: float = 2.4
         self._dragging: bool = False
+        self._scrub_press_x: float = 0.0
+        self._scrub_drag_active: bool = False
         self._drag_scroll_left_cs: Optional[float] = None
         self._wave_tile = WaveformTileCache(step_px=1)
         self.setMinimumHeight(110)
@@ -1134,6 +1138,8 @@ class _TapWaveformStrip(QWidget):
             # Freeze the viewport during the drag so the red playhead tracks 1:1 under the cursor
             self._drag_scroll_left_cs = self._scroll_left_cs()
             self._dragging = True
+            self._scrub_press_x = event.position().x()
+            self._scrub_drag_active = False
             cs = self._x_to_cs(event.position().x())
             self.playhead_cs = cs
             self.playhead_scrubbed.emit(cs)
@@ -1141,7 +1147,13 @@ class _TapWaveformStrip(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._dragging:
-            cs = self._x_to_cs(event.position().x())
+            x = event.position().x()
+            if not self._scrub_drag_active:
+                if abs(x - self._scrub_press_x) < 4.0:
+                    return
+                self._scrub_drag_active = True
+                self.scrub_drag_started.emit()
+            cs = self._x_to_cs(x)
             self.playhead_cs = cs
             self.playhead_scrubbed.emit(cs)
             self.update()
@@ -1150,12 +1162,18 @@ class _TapWaveformStrip(QWidget):
         if self._dragging and event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
             self._drag_scroll_left_cs = None
+            if self._scrub_drag_active:
+                self._scrub_drag_active = False
+                self.scrub_drag_ended.emit()
             self.update()
 
     def focusOutEvent(self, event) -> None:
         if self._dragging:
             self._dragging = False
             self._drag_scroll_left_cs = None
+            if self._scrub_drag_active:
+                self._scrub_drag_active = False
+                self.scrub_drag_ended.emit()
             self.update()
         super().focusOutEvent(event)
 
@@ -1182,6 +1200,8 @@ class TapSyncView(QWidget):
     """
 
     playhead_scrubbed = Signal(float)
+    scrub_drag_started = Signal()
+    scrub_drag_ended = Signal()
     project_built = Signal(object, str)  # (KbpProject, vocal_path)
     status_message = Signal(str, int)
     main_audio_status_changed = Signal(bool, str)  # (loaded, raw_path)
@@ -1463,6 +1483,8 @@ class TapSyncView(QWidget):
         self._waveform.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._waveform.setFocusProxy(self)
         self._waveform.playhead_scrubbed.connect(self.playhead_scrubbed.emit)
+        self._waveform.scrub_drag_started.connect(self.scrub_drag_started.emit)
+        self._waveform.scrub_drag_ended.connect(self.scrub_drag_ended.emit)
 
         for child_w in (self._line_tree, self._latency_spin, self._preroll_spin):
             child_w.installEventFilter(self)

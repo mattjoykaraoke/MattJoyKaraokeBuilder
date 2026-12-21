@@ -45,6 +45,8 @@ class _DisplayTimelineCanvas(QWidget):
     """Interactive horizontal Display/Remove timeline canvas."""
 
     playhead_scrubbed = Signal(float)
+    scrub_drag_started = Signal()
+    scrub_drag_ended = Signal()
     selection_changed = Signal(int, int)      # page_idx, line_idx
     project_mutated = Signal(str)             # undo action description
     viewport_changed = Signal(float, float)   # start_cs, span_cs
@@ -71,6 +73,8 @@ class _DisplayTimelineCanvas(QWidget):
         self._content_h: int = 0
 
         self._drag_mode: Optional[str] = None  # "scrub", "start", "end", "pan"
+        self._scrub_press_x: float = 0.0
+        self._scrub_drag_active: bool = False
         self._drag_button: Optional[Qt.MouseButton] = None
         self._drag_page: int = 0
         self._drag_line: int = 0
@@ -111,6 +115,9 @@ class _DisplayTimelineCanvas(QWidget):
                         page.lines[l_idx].display_end = orig_e
         if self._drag_mode == "pan":
             self.setCursor(Qt.CursorShape.ArrowCursor)
+        if self._scrub_drag_active:
+            self._scrub_drag_active = False
+            self.scrub_drag_ended.emit()
         self._drag_mode = None
         self._drag_button = None
         self._drag_changed = False
@@ -434,6 +441,8 @@ class _DisplayTimelineCanvas(QWidget):
             self.scroll_to_row(p_idx, l_idx)
         elif hit in ("scrub", "select_scrub"):
             self._drag_mode = "scrub"
+            self._scrub_press_x = pos.x()
+            self._scrub_drag_active = False
             self._drag_button = event.button()
             cs = self.x_to_cs_float(pos.x())
             self.playhead_cs = cs
@@ -516,6 +525,11 @@ class _DisplayTimelineCanvas(QWidget):
             return
 
         if self._drag_mode == "scrub":
+            if not self._scrub_drag_active:
+                if abs(pos.x() - self._scrub_press_x) < 4.0:
+                    return
+                self._scrub_drag_active = True
+                self.scrub_drag_started.emit()
             cs = self.x_to_cs_float(pos.x())
             self.playhead_cs = cs
             self.playhead_scrubbed.emit(cs)
@@ -583,6 +597,9 @@ class _DisplayTimelineCanvas(QWidget):
             self.project_mutated.emit(f"Adjust {kind} ({scope})")
         if had_snap_guide:
             self.update()
+        if self._scrub_drag_active:
+            self._scrub_drag_active = False
+            self.scrub_drag_ended.emit()
         self._drag_mode = None
         self._drag_button = None
         self._drag_changed = False
@@ -619,6 +636,8 @@ class DisplayRemoveView(QWidget):
     """Display / Remove Window tab with Reset to Default & Optimized Windows controls."""
 
     playhead_scrubbed = Signal(float)
+    scrub_drag_started = Signal()
+    scrub_drag_ended = Signal()
     selection_changed = Signal(int, int)
     project_mutated = Signal(str)
     viewport_changed = Signal(float, float)
@@ -758,6 +777,8 @@ class DisplayRemoveView(QWidget):
         self.canvas.snap_gapless_mode = self._snap_gapless_cb.isChecked()
         self.canvas.gap_threshold_cs = self._gap_spin.value()
         self.canvas.playhead_scrubbed.connect(self.playhead_scrubbed.emit)
+        self.canvas.scrub_drag_started.connect(self.scrub_drag_started.emit)
+        self.canvas.scrub_drag_ended.connect(self.scrub_drag_ended.emit)
         self.canvas.selection_changed.connect(self._on_canvas_selection_changed)
         self.canvas.project_mutated.connect(self.project_mutated.emit)
         self.canvas.viewport_changed.connect(self._on_canvas_viewport)

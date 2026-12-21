@@ -8,7 +8,12 @@ from typing import Dict, Optional
 import numpy as np
 import soundfile as sf
 from PySide6.QtCore import QIODevice, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer
+from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer
+
+try:
+    from PySide6.QtMultimedia import QtAudio as _QtAudio
+except ImportError:
+    from PySide6.QtMultimedia import QAudio as _QtAudio  # type: ignore[no-redef]
 
 
 class _PcmStreamDevice(QIODevice):
@@ -198,10 +203,12 @@ class AudioEngine(QObject):
         self._player.setAudioOutput(self._output)
 
         self.main_path: Optional[Path] = None
+        self.instrumental_path: Optional[Path] = None
         self.vocal_path: Optional[Path] = None
-        self.use_vocal_audio: bool = False
+        self.active_source: str = "main"  # "main", "instrumental", or "vocal"
 
         self.main_waveform: Optional[WaveformData] = None
+        self.instrumental_waveform: Optional[WaveformData] = None
         self.vocal_waveform: Optional[WaveformData] = None
         self.duration_cs: int = 0
 
@@ -239,6 +246,8 @@ class AudioEngine(QObject):
 
         # Low-latency scrub audio output
         self.scrub_audio_enabled: bool = False
+        self._scrub_dragging: bool = False
+        self._resume_after_scrub: bool = False
         self._scrub_sink: Optional[QAudioSink] = None
         self._scrub_io: Optional[QIODevice] = None
         self._scrub_sink_sr: int = 0
@@ -277,6 +286,8 @@ class AudioEngine(QObject):
         """Stop timers and tear down QAudioSink/QIODevice safely prior to window destruction."""
         self._poll_timer.stop()
         self._seek_debounce_timer.stop()
+        self._scrub_dragging = False
+        self._resume_after_scrub = False
         self._pending_seek_ms = None
         self._pending_media_seek_ms = None
         self._teardown_pcm()
@@ -324,35 +335,72 @@ class AudioEngine(QObject):
                 self._last_tick_wall = now
                 self._smooth_cs = self._clock_ms / 10.0
 
+    def _source_entry(self, source: str) -> tuple[Optional[Path], Optional[WaveformData]]:
+        if source == "vocal":
+            return self.vocal_path, self.vocal_waveform
+        if source == "instrumental":
+            return self.instrumental_path, self.instrumental_waveform
+        return self.main_path, self.main_waveform
+
+    def _fallback_source(self) -> tuple[str, Optional[Path], Optional[WaveformData]]:
+        for src in ("main", "instrumental", "vocal"):
+            p, wf = self._source_entry(src)
+            if p and p.exists() and wf is not None:
+                return src, p, wf
+        return "main", None, None
+
     def clear_main(self) -> None:
         """Clear any previously loaded main audio and waveform."""
-        if self.is_playing and not self.use_vocal_audio:
+        if self.is_playing and self.active_source == "main":
             self.pause()
         self.main_path = None
         self.main_waveform = None
-        if not self.use_vocal_audio:
+        if self.active_source == "main":
             self._teardown_pcm()
-            if self.vocal_path and self.vocal_path.exists():
-                self._player.setSource(QUrl.fromLocalFile(str(self.vocal_path)))
+            fb_src, fb_path, fb_wf = self._fallback_source()
+            self.active_source = fb_src
+            if fb_path is not None:
+                self._player.setSource(QUrl.fromLocalFile(str(fb_path)))
+                self.duration_cs = fb_wf.duration_cs if fb_wf is not None else 0
             else:
                 self._player.setSource(QUrl())
-        self.duration_cs = self.vocal_waveform.duration_cs if self.vocal_waveform is not None else 0
+                self.duration_cs = 0
+        self.waveform_loaded.emit()
+
+    def clear_instrumental(self) -> None:
+        """Clear any previously loaded instrumental audio and waveform."""
+        if self.is_playing and self.active_source == "instrumental":
+            self.pause()
+        self.instrumental_path = None
+        self.instrumental_waveform = None
+        if self.active_source == "instrumental":
+            self._teardown_pcm()
+            fb_src, fb_path, fb_wf = self._fallback_source()
+            self.active_source = fb_src
+            if fb_path is not None:
+                self._player.setSource(QUrl.fromLocalFile(str(fb_path)))
+                self.duration_cs = fb_wf.duration_cs if fb_wf is not None else 0
+            else:
+                self._player.setSource(QUrl())
+                self.duration_cs = 0
         self.waveform_loaded.emit()
 
     def clear_vocal(self) -> None:
         """Clear any previously loaded vocal stem audio and waveform."""
-        if self.is_playing and self.use_vocal_audio:
+        if self.is_playing and self.active_source == "vocal":
             self.pause()
         self.vocal_path = None
         self.vocal_waveform = None
-        if self.use_vocal_audio:
-            self.use_vocal_audio = False
+        if self.active_source == "vocal":
             self._teardown_pcm()
-            if self.main_path and self.main_path.exists():
-                self._player.setSource(QUrl.fromLocalFile(str(self.main_path)))
+            fb_src, fb_path, fb_wf = self._fallback_source()
+            self.active_source = fb_src
+            if fb_path is not None:
+                self._player.setSource(QUrl.fromLocalFile(str(fb_path)))
+                self.duration_cs = fb_wf.duration_cs if fb_wf is not None else 0
             else:
                 self._player.setSource(QUrl())
-        self.duration_cs = self.main_waveform.duration_cs if self.main_waveform is not None else 0
+                self.duration_cs = 0
         self.waveform_loaded.emit()
 
     def load_main(self, path: str | Path) -> bool:
@@ -365,8 +413,27 @@ class AudioEngine(QObject):
             return False
         self.main_path = p
         self.main_waveform = wf
-        self.duration_cs = wf.duration_cs
-        if not self.use_vocal_audio:
+        if self.active_source == "main" or self.duration_cs == 0:
+            self.duration_cs = wf.duration_cs
+        if self.active_source == "main":
+            self._player.setSource(QUrl.fromLocalFile(str(p)))
+            self._ensure_pcm_sink(wf)
+        self.waveform_loaded.emit()
+        return True
+
+    def load_instrumental(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.exists() or not p.is_file():
+            return False
+        try:
+            wf = WaveformData.from_file(p)
+        except Exception:
+            return False
+        self.instrumental_path = p
+        self.instrumental_waveform = wf
+        if self.duration_cs == 0:
+            self.duration_cs = wf.duration_cs
+        if self.active_source == "instrumental":
             self._player.setSource(QUrl.fromLocalFile(str(p)))
             self._ensure_pcm_sink(wf)
         self.waveform_loaded.emit()
@@ -384,27 +451,26 @@ class AudioEngine(QObject):
         self.vocal_waveform = wf
         if self.duration_cs == 0:
             self.duration_cs = wf.duration_cs
-        if self.use_vocal_audio:
+        if self.active_source == "vocal":
             self._player.setSource(QUrl.fromLocalFile(str(p)))
             self._ensure_pcm_sink(wf)
         self.waveform_loaded.emit()
         return True
 
-    def set_use_vocal_audio(self, enabled: bool) -> None:
+    def set_active_source(self, source: str) -> bool:
+        src = source.strip().lower()
+        if src not in ("main", "instrumental", "vocal"):
+            return False
+        p, wf = self._source_entry(src)
+        if p is None or not p.exists():
+            return False
         pos_ms = self.smooth_position_cs * 10.0
         was_playing = self.is_playing
-        if enabled and self.vocal_path and self.vocal_path.exists():
-            self.use_vocal_audio = True
-            self._player.setSource(QUrl.fromLocalFile(str(self.vocal_path)))
-            if self.vocal_waveform is not None:
-                self.duration_cs = self.vocal_waveform.duration_cs
-        elif not enabled and self.main_path and self.main_path.exists():
-            self.use_vocal_audio = False
-            self._player.setSource(QUrl.fromLocalFile(str(self.main_path)))
-            if self.main_waveform is not None:
-                self.duration_cs = self.main_waveform.duration_cs
-        else:
-            return
+        self.active_source = src
+        self._player.setSource(QUrl.fromLocalFile(str(p)))
+        if wf is not None:
+            self.duration_cs = wf.duration_cs
+            self._ensure_pcm_sink(wf)
         self._reanchor(pos_ms)
         if was_playing:
             if self._can_use_pcm() and self._start_pcm_at(pos_ms):
@@ -422,16 +488,38 @@ class AudioEngine(QObject):
                 self._play_start_pos_ms = pos_ms
                 self._player.setPosition(target_int)
                 self._player.play()
+        return True
+
+    @property
+    def use_vocal_audio(self) -> bool:
+        return self.active_source == "vocal"
+
+    @use_vocal_audio.setter
+    def use_vocal_audio(self, enabled: bool) -> None:
+        self.active_source = "vocal" if enabled else "main"
+
+    def set_use_vocal_audio(self, enabled: bool) -> None:
+        self.set_active_source("vocal" if enabled else "main")
 
     @property
     def has_main_audio(self) -> bool:
         return self.main_path is not None and self.main_waveform is not None
 
     @property
+    def has_instrumental_audio(self) -> bool:
+        return self.instrumental_path is not None and self.instrumental_waveform is not None
+
+    @property
+    def has_vocal_audio(self) -> bool:
+        return self.vocal_path is not None and self.vocal_waveform is not None
+
+    @property
     def active_waveform(self) -> Optional[WaveformData]:
-        if self.vocal_waveform is not None and self.use_vocal_audio:
+        if self.active_source == "vocal" and self.vocal_waveform is not None:
             return self.vocal_waveform
-        return self.main_waveform or self.vocal_waveform
+        if self.active_source == "instrumental" and self.instrumental_waveform is not None:
+            return self.instrumental_waveform
+        return self.main_waveform or self.instrumental_waveform or self.vocal_waveform
 
     @property
     def is_playing(self) -> bool:
@@ -498,8 +586,8 @@ class AudioEngine(QObject):
             and self._pcm_stream is not None
             and self._pcm_sink_sr == wf.play_sr
             and self._pcm_sink_ch == wf.play_channels
-            and self._pcm_sink.state() != QAudio.State.StoppedState
-            and self._pcm_sink.error() == QAudio.Error.NoError
+            and self._pcm_sink.state() != _QtAudio.State.StoppedState
+            and self._pcm_sink.error() == _QtAudio.Error.NoError
         ):
             if self._pcm_stream._data is not wf.play_pcm:
                 self._pcm_stream.set_data(wf.play_pcm, wf.play_sr, wf.play_channels)
@@ -523,7 +611,7 @@ class AudioEngine(QObject):
             # 25 ms hardware buffer for instantaneous start/stop without underruns
             sink.setBufferSize(max(2048, int(wf.play_sr * wf.play_channels * 2 * 0.025)))
             sink.start(stream)
-            if sink.error() != QAudio.Error.NoError or sink.state() == QAudio.State.StoppedState:
+            if sink.error() != _QtAudio.Error.NoError or sink.state() == _QtAudio.State.StoppedState:
                 sink.stop()
                 sink.deleteLater()
                 stream.close()
@@ -552,7 +640,7 @@ class AudioEngine(QObject):
             if self._pcm_active or abs(actual_start_ms - self._pcm_hw_pos_ms) > 1.0:
                 self._pcm_sink.reset()
                 self._pcm_sink.start(self._pcm_stream)
-                if self._pcm_sink.error() != QAudio.Error.NoError or self._pcm_sink.state() == QAudio.State.StoppedState:
+                if self._pcm_sink.error() != _QtAudio.Error.NoError or self._pcm_sink.state() == _QtAudio.State.StoppedState:
                     self._teardown_pcm()
                     return False
             else:
@@ -577,6 +665,28 @@ class AudioEngine(QObject):
         if not self.scrub_audio_enabled:
             self._stop_scrub_sink()
 
+    def begin_scrub_drag(self) -> None:
+        """Pause playback while dragging the playhead so scrub grains play cleanly without garble."""
+        if self._scrub_dragging:
+            return
+        was_playing = self.is_playing
+        if was_playing:
+            self.pause()
+            self._stop_at_cs = None
+        self._scrub_dragging = True
+        self._resume_after_scrub = was_playing
+
+    def end_scrub_drag(self) -> None:
+        """Resume playback after a scrub drag finishes if it was playing when the drag began."""
+        if not self._scrub_dragging:
+            return
+        should_resume = self._resume_after_scrub
+        self._scrub_dragging = False
+        self._resume_after_scrub = False
+        self._stop_scrub_sink()
+        if should_resume:
+            self.play()
+
     def _stop_scrub_sink(self, *, dispose: bool = False) -> None:
         if self._scrub_sink is not None:
             try:
@@ -596,7 +706,7 @@ class AudioEngine(QObject):
             self._scrub_sink is not None
             and self._scrub_sink_sr == sr
             and self._scrub_io is not None
-            and self._scrub_sink.error() == QAudio.Error.NoError
+            and self._scrub_sink.error() in (_QtAudio.Error.NoError, _QtAudio.Error.UnderrunError)
         ):
             return self._scrub_io
         self._stop_scrub_sink(dispose=True)
@@ -614,7 +724,7 @@ class AudioEngine(QObject):
             self._scrub_sink.setVolume(self._output.volume())
             self._scrub_sink.setBufferSize(max(2048, int(sr * 2 * 0.12)))
             self._scrub_io = self._scrub_sink.start()
-            if self._scrub_sink.error() != QAudio.Error.NoError:
+            if self._scrub_sink.error() != _QtAudio.Error.NoError:
                 self._stop_scrub_sink(dispose=True)
                 return None
             self._scrub_sink_sr = sr
@@ -719,6 +829,8 @@ class AudioEngine(QObject):
                     self._player.play()
 
     def play(self) -> None:
+        self._scrub_dragging = False
+        self._resume_after_scrub = False
         self._stop_scrub_sink()
         self._stop_at_cs = None
         cur_ms = self._smooth_cs * 10.0
@@ -746,6 +858,8 @@ class AudioEngine(QObject):
             self.state_changed.emit(True)
 
     def pause(self) -> None:
+        self._scrub_dragging = False
+        self._resume_after_scrub = False
         was_pcm = self._pcm_active
         was_silent_playing = (
             not was_pcm

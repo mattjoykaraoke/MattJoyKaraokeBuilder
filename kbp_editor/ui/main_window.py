@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QProcess, Qt, QTimer, QUrl
+from PySide6.QtCore import QFileSystemWatcher, QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME
+from ..ass_style_recall import sync_snapshot_into_kbp_header
 from ..audio import AudioEngine
 from ..history import HistoryManager
 from ..model import KbpExtendedPalette, KbpProject, suggest_project_filename
@@ -72,6 +73,12 @@ class MainWindow(QMainWindow):
         initial_file: Optional[str] = None,
         initial_audio: Optional[str] = None,
         initial_vocal: Optional[str] = None,
+        initial_instrumental: Optional[str] = None,
+        initial_ass_out: Optional[str] = None,
+        initial_video_out: Optional[str] = None,
+        initial_cover: Optional[str] = None,
+        initial_tab: Optional[str] = None,
+        initial_audio_source: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
@@ -89,6 +96,18 @@ class MainWindow(QMainWindow):
         self._update_download_worker: Optional[InstallerDownloadWorker] = None
         self._update_check_manual: bool = False
         self._skip_close_confirm: bool = False
+
+        # External file-change watcher for the active .kbp / .mjkp project
+        self._watched_project_path: Optional[Path] = None
+        self._watched_project_stat: Optional[Tuple[str, int, int]] = None
+        self._external_reload_prompt_open: bool = False
+        self._project_watcher = QFileSystemWatcher(self)
+        self._project_watcher.fileChanged.connect(self._schedule_project_file_check)
+        self._project_watcher.directoryChanged.connect(self._schedule_project_file_check)
+        self._project_watch_timer = QTimer(self)
+        self._project_watch_timer.setSingleShot(True)
+        self._project_watch_timer.setInterval(400)
+        self._project_watch_timer.timeout.connect(self._check_watched_project_file)
 
         # Central container: Update Banner + Song Minimap + Quick Page Bar + Tabs + Transport
         central = QWidget(self)
@@ -110,6 +129,8 @@ class MainWindow(QMainWindow):
 
         self.minimap = SongMinimapWidget(self.audio, nav_box)
         self.minimap.jump_requested.connect(self._on_minimap_jump)
+        self.minimap.scrub_drag_started.connect(self.audio.begin_scrub_drag)
+        self.minimap.scrub_drag_ended.connect(self.audio.end_scrub_drag)
         nav_layout.addWidget(self.minimap)
 
         self._page_bar_layout = QHBoxLayout()
@@ -202,6 +223,32 @@ class MainWindow(QMainWindow):
                     self._set_main_audio_missing_hint(False)
             if initial_vocal and Path(initial_vocal).exists():
                 self.audio.load_vocal_stem(initial_vocal)
+
+        if initial_instrumental and Path(initial_instrumental).exists():
+            self.audio.load_instrumental(initial_instrumental)
+
+        if any((initial_instrumental, initial_ass_out, initial_video_out, initial_cover)):
+            self.finishing_view.apply_launch_context(
+                instrumental_path=initial_instrumental,
+                ass_out_path=initial_ass_out,
+                video_out_path=initial_video_out,
+                cover_path=initial_cover,
+            )
+
+        if initial_audio_source:
+            self._select_audio_source(initial_audio_source)
+
+        if initial_tab:
+            tab_map = {
+                "tap": self.tap_sync_view,
+                "tap_sync": self.tap_sync_view,
+                "wiping": self.wiping_view,
+                "display": self.display_view,
+                "finishing": self.finishing_view,
+            }
+            target_tab = tab_map.get(initial_tab.strip().lower())
+            if target_tab is not None:
+                self._tabs.setCurrentWidget(target_tab)
 
         QTimer.singleShot(2500, self._maybe_auto_check_updates)
 
@@ -393,9 +440,11 @@ class MainWindow(QMainWindow):
         # Section 2: Audio
         sec_aud, aud_row = _make_section("Audio")
         self._audio_src_combo = QComboBox(bar)
-        self._audio_src_combo.addItems(["Main Audio", "Vocal Stem"])
+        self._audio_src_combo.addItem("Main Audio", "main")
+        self._audio_src_combo.addItem("Instrumental", "instrumental")
+        self._audio_src_combo.addItem("Vocal Stem", "vocal")
         self._audio_src_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._audio_src_combo.currentIndexChanged.connect(lambda idx: self.audio.set_use_vocal_audio(idx == 1))
+        self._audio_src_combo.currentIndexChanged.connect(self._on_audio_source_combo_changed)
         aud_row.addWidget(self._audio_src_combo)
 
         self._load_main_btn = QPushButton("Load Main Audio…", bar)
@@ -403,6 +452,12 @@ class MainWindow(QMainWindow):
         self._load_main_btn.setToolTip("Load or replace the project's main audio track")
         self._load_main_btn.clicked.connect(self._open_main_audio_dialog)
         aud_row.addWidget(self._load_main_btn)
+
+        self._load_inst_btn = QPushButton("Load Instrumental…", bar)
+        self._load_inst_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._load_inst_btn.setToolTip("Load an instrumental track for syncing and rendering")
+        self._load_inst_btn.clicked.connect(self._open_instrumental_dialog)
+        aud_row.addWidget(self._load_inst_btn)
 
         self._load_vocal_btn = QPushButton("Load Vocal Stem…", bar)
         self._load_vocal_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -490,6 +545,10 @@ class MainWindow(QMainWindow):
         act_main_audio = QAction("Load &Main Audio…", self)
         act_main_audio.triggered.connect(self._open_main_audio_dialog)
         m_file.addAction(act_main_audio)
+
+        act_inst = QAction("Load &Instrumental Audio…", self)
+        act_inst.triggered.connect(self._open_instrumental_dialog)
+        m_file.addAction(act_inst)
 
         act_vocal = QAction("Load &Vocal Stem Audio…", self)
         act_vocal.triggered.connect(self._open_vocal_stem_dialog)
@@ -608,8 +667,14 @@ class MainWindow(QMainWindow):
         self.audio.waveform_loaded.connect(self._on_waveform_loaded)
 
         self.display_view.playhead_scrubbed.connect(self._scrub_to)
+        self.display_view.scrub_drag_started.connect(self.audio.begin_scrub_drag)
+        self.display_view.scrub_drag_ended.connect(self.audio.end_scrub_drag)
         self.wiping_view.playhead_scrubbed.connect(self._scrub_to)
+        self.wiping_view.scrub_drag_started.connect(self.audio.begin_scrub_drag)
+        self.wiping_view.scrub_drag_ended.connect(self.audio.end_scrub_drag)
         self.tap_sync_view.playhead_scrubbed.connect(self._scrub_to)
+        self.tap_sync_view.scrub_drag_started.connect(self.audio.begin_scrub_drag)
+        self.tap_sync_view.scrub_drag_ended.connect(self.audio.end_scrub_drag)
         self.tap_sync_view.project_built.connect(self._on_tap_sync_project_built)
         self.tap_sync_view.status_message.connect(self.statusBar().showMessage)
         self.tap_sync_view.main_audio_status_changed.connect(self._on_tap_sync_main_audio_status)
@@ -629,6 +694,7 @@ class MainWindow(QMainWindow):
         self.wiping_view.project_mutated.connect(self._on_project_mutated)
         self.finishing_view.status_message.connect(self.statusBar().showMessage)
         self.finishing_view.outline_wipe_toggled.connect(self._on_outline_wipe_toggled)
+        self.finishing_view.ass_styling_captured.connect(self._on_ass_styling_captured)
         self.finishing_view.set_save_callback(self.save_kbp)
 
         self.display_view.auto_reset_display_changed.connect(self._on_auto_reset_display_changed)
@@ -871,6 +937,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save Failed", f"Could not save project file:\n{exc}")
             return False
         self._source_mjkp_path = None
+        self._watch_project_file(saved)
         sidecar_err = self._save_extended_palette_for_project(saved, self.project.header.extended_palette)
         register_saved_project(saved)
         if self.audio.vocal_path:
@@ -999,10 +1066,13 @@ class MainWindow(QMainWindow):
         if self.tap_sync_view.is_syncing:
             self.tap_sync_view.stop_syncing()
         self.audio.clear_vocal()
+        self.audio.clear_instrumental()
         self.audio.clear_main()
+        self._sync_audio_source_combo()
         self._set_main_audio_missing_hint(False)
         self.project = None
         self._source_mjkp_path = None
+        self._watch_project_file(None)
         self.history = HistoryManager()
         self._bind_project_to_views(preserve_view=False)
         self._rebuild_page_buttons()
@@ -1139,12 +1209,67 @@ class MainWindow(QMainWindow):
                     draft.draft_id = existing.draft_id
                 if existing.template_kbp_path:
                     draft.template_kbp_path = existing.template_kbp_path
+                if draft.ass_style_snapshot is None and isinstance(existing.ass_style_snapshot, dict):
+                    draft.ass_style_snapshot = existing.ass_style_snapshot
                 draft.latency_enabled = existing.latency_enabled
                 draft.latency_cs = existing.latency_cs
                 draft.pre_roll_cs = existing.pre_roll_cs
             except Exception:
                 pass
         draft.save_json(target_mjkp)
+
+    def _get_saved_ass_style_snapshot(self, kbp_path: Path) -> Optional[Dict[str, Any]]:
+        sibling_mjkp = kbp_path.with_suffix(".mjkp")
+        if sibling_mjkp.is_file():
+            try:
+                raw = json.loads(sibling_mjkp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    snap = raw.get("ass_style_snapshot")
+                    if isinstance(snap, dict):
+                        return snap
+            except Exception:
+                pass
+        return None
+
+    def _on_ass_styling_captured(self, snapshot: Dict[str, Any], ass_path_str: str) -> None:
+        if self.project is None or not isinstance(snapshot, dict):
+            return
+        sync_snapshot_into_kbp_header(self.project.header, snapshot)
+        self.tap_sync_view.draft.ass_style_snapshot = self.project.header.ass_style_snapshot
+        self.tap_sync_view.draft.extended_palette = (
+            self.project.header.extended_palette.to_dict()
+            if self.project.header.extended_palette.enabled
+            else None
+        )
+        self.tap_sync_view.draft.outline_wipe_enabled = bool(self.project.header.outline_wipe_enabled)
+
+        self.preview_win.set_outline_wipe_checked(bool(self.project.header.outline_wipe_enabled))
+        self.finishing_view.set_outline_wipe_checked(bool(self.project.header.outline_wipe_enabled))
+        self.preview_win.canvas.invalidate_cache()
+        self.preview_win.canvas.update()
+
+        # Persist silently to .mjkp sidecar WITHOUT touching .kbp or marking undo history dirty
+        try:
+            if self._source_mjkp_path is not None:
+                self._write_synced_mjkp(self._source_mjkp_path)
+                self._watch_project_file(self._source_mjkp_path)
+            elif self.project.source_path is not None:
+                key = self._vocal_stem_key(self.project.source_path)
+                if self.project.header.extended_palette.enabled:
+                    mapping = self._load_extended_palette_map()
+                    mapping[key] = self.project.header.extended_palette.to_dict()
+                    self._settings.setValue("extended_palettes_json", json.dumps(mapping))
+                    self._settings.sync()
+                self._save_outline_wipe_for_project(
+                    self.project.source_path,
+                    bool(self.project.header.outline_wipe_enabled),
+                )
+                self._write_synced_mjkp(self.project.source_path.with_suffix(".mjkp"))
+        except Exception:
+            pass
+
+        if ass_path_str:
+            self.statusBar().showMessage(f"Recalled styling from {Path(ass_path_str).name}", 4000)
 
     def _load_outline_wipe_map(self) -> Dict[str, Any]:
         raw = self._settings.value("outline_wipe_projects_json", "{}", type=str)
@@ -1206,8 +1331,9 @@ class MainWindow(QMainWindow):
         outline_wipe_on = bool(self.project.header.outline_wipe_enabled) if self.project is not None else False
         self._save_outline_wipe_for_project(kbp_path, outline_wipe_on)
 
+        has_snap = bool(self.project is not None and self.project.header.ass_style_snapshot)
         sibling_mjkp = kbp_path.with_suffix(".mjkp")
-        if self.project is not None and (ext.enabled or outline_wipe_on or sibling_mjkp.is_file()):
+        if self.project is not None and (ext.enabled or outline_wipe_on or has_snap or sibling_mjkp.is_file()):
             try:
                 self._write_synced_mjkp(sibling_mjkp)
             except Exception as exc:
@@ -1249,6 +1375,52 @@ class MainWindow(QMainWindow):
                 self._on_project_mutated(f"Set Main Audio → {Path(path).name}")
                 return
         self.statusBar().showMessage(f"Loaded main audio: {Path(path).name}", 4000)
+        if self._tabs.currentWidget() is self.tap_sync_view:
+            self.tap_sync_view.setFocus()
+
+    def _sync_audio_source_combo(self) -> None:
+        target = self.audio.active_source
+        idx = self._audio_src_combo.findData(target)
+        if idx >= 0 and self._audio_src_combo.currentIndex() != idx:
+            self._audio_src_combo.blockSignals(True)
+            self._audio_src_combo.setCurrentIndex(idx)
+            self._audio_src_combo.blockSignals(False)
+
+    def _select_audio_source(self, source: str) -> bool:
+        ok = self.audio.set_active_source(source)
+        self._sync_audio_source_combo()
+        return ok
+
+    def _on_audio_source_combo_changed(self, idx: int) -> None:
+        src = str(self._audio_src_combo.itemData(idx) or "main")
+        if not self.audio.set_active_source(src):
+            self._sync_audio_source_combo()
+            labels = {
+                "main": "main audio",
+                "instrumental": "an instrumental track",
+                "vocal": "a vocal stem",
+            }
+            self.statusBar().showMessage(f"Load {labels.get(src, src)} first to switch to it.", 3500)
+
+    def _open_instrumental_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Instrumental Audio",
+            self._default_vocal_dir(),
+            "Audio Files (*.mp3 *.flac *.wav *.ogg);;All Files (*.*)",
+        )
+        if not path:
+            return
+        if not self.audio.load_instrumental(path):
+            QMessageBox.warning(
+                self,
+                "Audio Load Failed",
+                f"Could not read instrumental file:\n{path}\n\nThe file may be corrupted or in an unsupported format.",
+            )
+            return
+        if not self.finishing_view._vid_audio_edit.text().strip():
+            self.finishing_view._vid_audio_edit.setText(str(Path(path)))
+        self.statusBar().showMessage(f"Loaded instrumental: {Path(path).name}", 4000)
         if self._tabs.currentWidget() is self.tap_sync_view:
             self.tap_sync_view.setFocus()
 
@@ -1383,6 +1555,7 @@ class MainWindow(QMainWindow):
             self._scrub_to(0.0)
         self._sync_minimap_from_active_tab()
         self._refresh_actions()
+        self._watch_project_file(linked_kbp or p)
 
         msg = f"Opened {p.name} ({len(proj.pages)} pages)"
         if vocal_loaded and loaded_vocal_path:
@@ -1445,6 +1618,7 @@ class MainWindow(QMainWindow):
         if saved_ext is not None:
             proj.header.extended_palette = saved_ext
         proj.header.outline_wipe_enabled = self._get_saved_outline_wipe(Path(path))
+        proj.header.ass_style_snapshot = self._get_saved_ass_style_snapshot(Path(path))
 
         self._source_mjkp_path = None
         self.project = proj
@@ -1519,6 +1693,7 @@ class MainWindow(QMainWindow):
 
         # Populate Tap Sync with the imported synced project and freeze it so it can be inspected or unfrozen to re-tap
         self._sync_tap_view_from_project(locked=True, reason="Synced .kbp imported")
+        self._watch_project_file(Path(path))
         if self._tabs.currentWidget() is self.tap_sync_view:
             self._tabs.setCurrentWidget(self.wiping_view)
 
@@ -2003,6 +2178,7 @@ class MainWindow(QMainWindow):
         if not self._skip_close_confirm and not self._confirm_save_before_close():
             event.ignore()
             return
+        self._watch_project_file(None)
         self.finishing_view.shutdown()
         self.audio.shutdown()
         for worker in (self._update_check_worker, self._update_download_worker):
@@ -2070,6 +2246,7 @@ class MainWindow(QMainWindow):
                 except OSError as exc:
                     QMessageBox.critical(self, "Save Failed", f"Could not save project file:\n{exc}")
                     return False
+                self._watch_project_file(self._source_mjkp_path)
                 register_saved_project(self._source_mjkp_path)
                 self.history.mark_saved()
                 self._sync_tap_view_from_project(locked=True, reason="Sync saved")
@@ -2167,6 +2344,95 @@ class MainWindow(QMainWindow):
         elif self.tap_sync_view.is_dirty:
             title = f"*{self.tap_sync_view.draft.display_name} — Matt Joy Karaoke Builder"
         self.setWindowTitle(title)
+
+    def _watch_project_file(self, path: Optional[Path]) -> None:
+        """Watch the active `.kbp`/`.mjkp` file (and parent dir for atomic saves) for external edits."""
+        self._project_watch_timer.stop()
+        existing_files = self._project_watcher.files()
+        if existing_files:
+            self._project_watcher.removePaths(existing_files)
+        existing_dirs = self._project_watcher.directories()
+        if existing_dirs:
+            self._project_watcher.removePaths(existing_dirs)
+
+        self._watched_project_path = path
+        self._watched_project_stat = None
+        if path is None:
+            return
+
+        if path.parent.is_dir():
+            self._project_watcher.addPath(str(path.parent))
+        if path.is_file():
+            self._project_watcher.addPath(str(path))
+            try:
+                st = path.stat()
+                self._watched_project_stat = (str(path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                self._watched_project_stat = None
+
+    def _schedule_project_file_check(self, _changed_path: str = "") -> None:
+        if self._watched_project_path is not None and not self._external_reload_prompt_open:
+            self._project_watch_timer.start()
+
+    def _check_watched_project_file(self) -> None:
+        path = self._watched_project_path
+        if path is None or self._external_reload_prompt_open or not path.is_file():
+            return
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        # Re-add file to watcher if an external tool saved via atomic replace
+        if str(path) not in self._project_watcher.files():
+            self._project_watcher.addPath(str(path))
+
+        sig = (str(path), st.st_mtime_ns, st.st_size)
+        if sig == self._watched_project_stat:
+            return
+
+        # Record the new stat immediately so we don't re-prompt repeatedly for the same change
+        self._watched_project_stat = sig
+        self._external_reload_prompt_open = True
+        try:
+            is_dirty = self._has_unsaved_changes()
+            if is_dirty:
+                msg = (
+                    f"The file '{path.name}' was modified outside Matt Joy Karaoke Builder.\n\n"
+                    "You have unsaved changes. Reload from disk and discard your unsaved edits?"
+                )
+            else:
+                msg = (
+                    f"The file '{path.name}' was modified outside Matt Joy Karaoke Builder.\n\n"
+                    "Reload the updated file from disk?"
+                )
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning if is_dirty else QMessageBox.Icon.Question)
+            box.setWindowTitle("File Modified Externally")
+            box.setText(msg)
+            reload_btn = box.addButton("&Reload", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("&Keep Current", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(reload_btn if not is_dirty else box.buttons()[-1])
+            box.exec()
+            if box.clickedButton() is reload_btn:
+                main_override = str(self.audio.main_path) if self.audio.main_path else None
+                vocal_override = str(self.audio.vocal_path) if self.audio.vocal_path else None
+                # Reset dirty state so open_kbp/open_mjkp does not prompt twice
+                self.history.mark_saved()
+                if path.suffix.lower() == ".mjkp":
+                    self.open_mjkp(
+                        path,
+                        main_audio_override=main_override,
+                        vocal_stem_override=vocal_override,
+                    )
+                else:
+                    self.open_kbp(
+                        path,
+                        main_audio_override=main_override,
+                        vocal_stem_override=vocal_override,
+                    )
+                self.statusBar().showMessage(f"Reloaded {path.name} from disk", 4500)
+        finally:
+            self._external_reload_prompt_open = False
 
     @staticmethod
     def _extract_project_drop(mime_data) -> Optional[str]:

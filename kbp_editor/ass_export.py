@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .ass_outline_wipe import (
     bake_outline_wipe_into_ass_doc,
@@ -13,6 +13,15 @@ from .ass_outline_wipe import (
     parse_ass_color_rgba,
     upsert_ass_comment,
 )
+from .ass_style_recall import (
+    backup_existing_ass,
+    extract_ass_style_snapshot,
+    persist_ass_style_snapshot_to_mjkp,
+    rebake_ass_with_chromalyric,
+    snapshot_needs_chromalyric_rebake,
+    transplant_ass_style_snapshot_to_text,
+)
+from .chromalyric import find_chromalyric_exe
 from .model import (
     KbpExtendedPalette,
     KbpProject,
@@ -107,8 +116,16 @@ def _kbp_text_to_kbpfile(content: str, filename_hint: str):
 
 
 def load_kbp_for_ass(kbp_path: str | Path):
-    """Load a `.kbp` file from disk using UTF-8 with CP1252 fallback."""
+    """Load a `.kbp` (UTF-8 with CP1252 fallback) or synced `.mjkp` file from disk."""
     path = Path(kbp_path)
+    if path.suffix.lower() == ".mjkp":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        synced_text = raw.get("synced_kbp_text") if isinstance(raw, dict) else None
+        if not isinstance(synced_text, str) or not synced_text.strip():
+            raise ValueError(
+                f"'{path.name}' is an unsynced .mjkp draft and does not contain synced KBP data."
+            )
+        return _kbp_text_to_kbpfile(synced_text, str(path))
     content = read_kbp_text(path)
     return _kbp_text_to_kbpfile(content, str(path))
 
@@ -159,8 +176,8 @@ def _apply_extended_palette_to_ass_doc(doc, extended_palette: KbpExtendedPalette
 
 
 def _load_sibling_mjkp_options(kbp_path: Path) -> Tuple[Optional[KbpExtendedPalette], bool]:
-    """Read sibling `.mjkp` once and return `(extended_palette_if_enabled, outline_wipe_enabled)`."""
-    sibling = kbp_path.with_suffix(".mjkp")
+    """Read `.mjkp` (itself or sibling `<stem>.mjkp`) and return `(extended_palette_if_enabled, outline_wipe_enabled)`."""
+    sibling = kbp_path if kbp_path.suffix.lower() == ".mjkp" else kbp_path.with_suffix(".mjkp")
     if not sibling.is_file():
         return None, False
     try:
@@ -178,6 +195,22 @@ def _load_sibling_mjkp_options(kbp_path: Path) -> Tuple[Optional[KbpExtendedPale
         return None, False
 
 
+def _load_sibling_mjkp_style_snapshot(kbp_path: Path) -> Optional[Dict[str, Any]]:
+    """Read `ass_style_snapshot` from `.mjkp` (itself or sibling `<stem>.mjkp`), if present."""
+    sibling = kbp_path if kbp_path.suffix.lower() == ".mjkp" else kbp_path.with_suffix(".mjkp")
+    if not sibling.is_file():
+        return None
+    try:
+        raw = json.loads(sibling.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            snap = raw.get("ass_style_snapshot")
+            if isinstance(snap, dict):
+                return snap
+    except Exception:
+        pass
+    return None
+
+
 def _write_ass_document(
     kbp_file,
     output_path: str | Path,
@@ -185,7 +218,31 @@ def _write_ass_document(
     *,
     extended_palette: Optional[KbpExtendedPalette] = None,
     outline_wipe: bool = False,
+    preserve_style_snapshot: Optional[Dict[str, Any]] = None,
+    preserve_from_ass: Optional[str | Path] = None,
+    backup_existing: bool = False,
+    chromalyric_exe: Optional[str | Path] = None,
+    persist_snapshot_mjkp: Optional[str | Path] = None,
 ) -> Path:
+    out_p = Path(output_path)
+
+    # Resolve effective style snapshot BEFORE overwriting output_path
+    eff_snapshot: Optional[Dict[str, Any]] = None
+    if preserve_from_ass is not None:
+        donor_p = Path(preserve_from_ass)
+        if donor_p.is_file():
+            eff_snapshot = extract_ass_style_snapshot(donor_p)
+    if eff_snapshot is None and isinstance(preserve_style_snapshot, dict):
+        eff_snapshot = preserve_style_snapshot
+
+    if backup_existing and out_p.is_file():
+        backup_existing_ass(out_p)
+
+    resolved_cl_exe: Optional[Path] = None
+    needs_rebake = snapshot_needs_chromalyric_rebake(eff_snapshot) if eff_snapshot is not None else False
+    if needs_rebake:
+        resolved_cl_exe = find_chromalyric_exe(str(chromalyric_exe) if chromalyric_exe else "")
+
     kbputils = _import_kbputils()
     for st in getattr(kbp_file, "styles", ()):
         raw_name = getattr(st, "name", "")
@@ -213,23 +270,44 @@ def _write_ass_document(
     if extended_palette is not None and extended_palette.enabled:
         _apply_extended_palette_to_ass_doc(doc, extended_palette)
 
+    # If ChromaLyric will rebake shadows/outline wipe in one clean pass, skip MJKB's pre-bake
+    bake_ow_here = bool(outline_wipe) and not (needs_rebake and resolved_cl_exe is not None)
     style_wipe_outline_rgbas: Dict[str, Tuple[int, int, int, int]] = {}
     for st in getattr(doc, "styles", ()):
         name = str(getattr(st, "name", ""))
         if name.endswith("_fixed"):
             continue
         style_wipe_outline_rgbas[name] = parse_ass_color_rgba(getattr(st, "back_color", None), (0, 0, 0, 0))
-    bake_outline_wipe_into_ass_doc(doc, style_wipe_outline_rgbas, enabled=bool(outline_wipe))
+    bake_outline_wipe_into_ass_doc(doc, style_wipe_outline_rgbas, enabled=bake_ow_here)
 
     buf = io.StringIO()
     doc.dump_file(buf)
-    return atomic_write_text(Path(output_path), buf.getvalue(), encoding="utf_8_sig")
+    ass_text = buf.getvalue()
+
+    if eff_snapshot is not None:
+        ass_text, _transplanted = transplant_ass_style_snapshot_to_text(ass_text, eff_snapshot)
+
+    saved = atomic_write_text(out_p, ass_text, encoding="utf_8_sig")
+
+    if needs_rebake and resolved_cl_exe is not None:
+        rebake_ass_with_chromalyric(saved, resolved_cl_exe)
+
+    if persist_snapshot_mjkp is not None and eff_snapshot is not None:
+        persist_ass_style_snapshot_to_mjkp(Path(persist_snapshot_mjkp), eff_snapshot)
+
+    return saved
 
 
 def convert_project_to_ass(
     project: KbpProject,
     output_path: str | Path,
     options: Optional[AssExportOptions] = None,
+    *,
+    preserve_style_snapshot: Optional[Dict[str, Any]] = None,
+    preserve_from_ass: Optional[str | Path] = None,
+    backup_existing: bool = False,
+    chromalyric_exe: Optional[str | Path] = None,
+    persist_snapshot_mjkp: Optional[str | Path] = None,
 ) -> Path:
     """Convert an in-memory `KbpProject` directly to an `.ass` subtitle file."""
     opts = options if options is not None else AssExportOptions()
@@ -239,12 +317,22 @@ def convert_project_to_ass(
         if opts.outline_wipe is None
         else bool(opts.outline_wipe)
     )
+    eff_snap = (
+        preserve_style_snapshot
+        if preserve_style_snapshot is not None
+        else project.header.ass_style_snapshot
+    )
     return _write_ass_document(
         kbp_file,
         output_path,
         opts,
         extended_palette=project.header.extended_palette,
         outline_wipe=eff_outline_wipe,
+        preserve_style_snapshot=eff_snap,
+        preserve_from_ass=preserve_from_ass,
+        backup_existing=backup_existing,
+        chromalyric_exe=chromalyric_exe,
+        persist_snapshot_mjkp=persist_snapshot_mjkp,
     )
 
 
@@ -254,6 +342,11 @@ def convert_kbp_file_to_ass(
     options: Optional[AssExportOptions] = None,
     *,
     extended_palette: Optional[KbpExtendedPalette] = None,
+    preserve_style_snapshot: Optional[Dict[str, Any]] = None,
+    preserve_from_ass: Optional[str | Path] = None,
+    backup_existing: bool = False,
+    chromalyric_exe: Optional[str | Path] = None,
+    persist_snapshot_mjkp: Optional[str | Path] = None,
 ) -> Path:
     """Convert a `.kbp` file on disk to an `.ass` subtitle file."""
     opts = options if options is not None else AssExportOptions()
@@ -262,10 +355,20 @@ def convert_kbp_file_to_ass(
     ext_sib, ow_sib = _load_sibling_mjkp_options(path)
     ext = extended_palette if extended_palette is not None else ext_sib
     eff_outline_wipe = ow_sib if opts.outline_wipe is None else bool(opts.outline_wipe)
+    eff_snap = (
+        preserve_style_snapshot
+        if preserve_style_snapshot is not None
+        else _load_sibling_mjkp_style_snapshot(path)
+    )
     return _write_ass_document(
         kbp_file,
         output_path,
         opts,
         extended_palette=ext,
         outline_wipe=eff_outline_wipe,
+        preserve_style_snapshot=eff_snap,
+        preserve_from_ass=preserve_from_ass,
+        backup_existing=backup_existing,
+        chromalyric_exe=chromalyric_exe,
+        persist_snapshot_mjkp=persist_snapshot_mjkp,
     )

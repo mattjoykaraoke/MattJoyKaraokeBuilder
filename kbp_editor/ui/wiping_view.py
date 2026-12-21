@@ -465,6 +465,8 @@ class _WipingTimelineCanvas(QWidget):
     """
 
     playhead_scrubbed = Signal(float)
+    scrub_drag_started = Signal()
+    scrub_drag_ended = Signal()
     line_clicked = Signal(int, int)          # page_idx, line_idx
     syllable_selected = Signal(int)
     delete_requested = Signal()
@@ -510,6 +512,8 @@ class _WipingTimelineCanvas(QWidget):
         self._sublane_cache_proj_id: int = 0
 
         self._drag_mode: Optional[str] = None  # "scrub", "left", "right", "move", "group_move", "pan"
+        self._scrub_press_x: float = 0.0
+        self._scrub_drag_active: bool = False
         self._drag_button: Optional[Qt.MouseButton] = None
         self._drag_page_idx: int = 0
         self._drag_line_idx: int = 0
@@ -581,6 +585,9 @@ class _WipingTimelineCanvas(QWidget):
                 self.invalidate_layout_cache()
         if self._drag_mode == "pan":
             self.setCursor(Qt.CursorShape.ArrowCursor)
+        if self._scrub_drag_active:
+            self._scrub_drag_active = False
+            self.scrub_drag_ended.emit()
         self._drag_mode = None
         self._drag_button = None
         self._drag_last_pos = None
@@ -1351,6 +1358,8 @@ class _WipingTimelineCanvas(QWidget):
 
         if mode == "scrub" or not line or s_idx < 0:
             self._drag_mode = "scrub"
+            self._scrub_press_x = pos.x()
+            self._scrub_drag_active = False
             self._drag_last_pos = QPointF(pos)
             self._update_edge_scroll_timer()
             cs = self.x_to_cs_float(pos.x())
@@ -1482,6 +1491,11 @@ class _WipingTimelineCanvas(QWidget):
 
     def _apply_drag_at(self, pos: QPointF) -> None:
         if self._drag_mode == "scrub":
+            if not self._scrub_drag_active:
+                if abs(pos.x() - self._scrub_press_x) < 4.0:
+                    return
+                self._scrub_drag_active = True
+                self.scrub_drag_started.emit()
             cs = self.x_to_cs_float(pos.x())
             self.playhead_cs = cs
             self.playhead_scrubbed.emit(cs)
@@ -1795,6 +1809,9 @@ class _WipingTimelineCanvas(QWidget):
             self.update()
         if self._drag_changed or self._drag_style_changed:
             self._last_left_dragged = True
+        if self._scrub_drag_active:
+            self._scrub_drag_active = False
+            self.scrub_drag_ended.emit()
         self._drag_mode = None
         self._drag_button = None
         self._drag_changed = False
@@ -2035,6 +2052,8 @@ class LyricsWipingView(QWidget):
     """Manual Alignment ('Lyrics Wiping') tab with page-grouped lyrics panel, waveform, and syllable/line controls."""
 
     playhead_scrubbed = Signal(float)
+    scrub_drag_started = Signal()
+    scrub_drag_ended = Signal()
     selection_changed = Signal(int, int)
     project_mutated = Signal(str)
     play_line_requested = Signal(int, int)
@@ -2280,6 +2299,8 @@ class LyricsWipingView(QWidget):
         self.canvas.sticky_borders = self._sticky_cb.isChecked()
         self.canvas.snap_to_playhead = self._snap_ph_cb.isChecked()
         self.canvas.playhead_scrubbed.connect(self.playhead_scrubbed.emit)
+        self.canvas.scrub_drag_started.connect(self.scrub_drag_started.emit)
+        self.canvas.scrub_drag_ended.connect(self.scrub_drag_ended.emit)
         self.canvas.line_clicked.connect(self._on_canvas_line_clicked)
         self.canvas.syllable_selected.connect(self._on_canvas_syllable_selected)
         self.canvas.delete_requested.connect(self._delete_syl)

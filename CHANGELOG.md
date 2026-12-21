@@ -5,6 +5,28 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-20
+
+### Fixed
+- **Scrub Audio & Direct 1.0x PCM Playback (`PySide6 6.7+ / 6.12`):**
+  - Fixed `QAudio` vs `QtAudio` enum comparison mismatch in `kbp_editor/audio.py` that caused `QAudioSink.error() != NoError` to always evaluate `True`, restoring both Scrub Audio and low-latency direct `1.0x` PCM playback (and allowing scrub sink reuse after benign push-mode underruns).
+- **Smooth Scrubbing During Playback (`Lyrics Wiping`, `Display / Remove`, `Tap Sync` & `Song Minimap`):**
+  - Dragging the playhead (`>= 4 px`) while playing now temporarily pauses playback so **Scrub Audio** plays cleanly without WASAPI buffer-reset garble, then automatically resumes playback from the dropped position on release (while single clicks jump seamlessly and keep playing).
+
+## [1.5.0] - 2026-12-20
+
+### Added
+- **Native ChromaLyric `.ass` Style Recall & Preservation (`Finishing` & `.mjkp`):**
+  - Automatically detects and recalls ChromaLyric edits saved to the project's `.ass` file (all `[V4+ Styles]` colors, alpha/transparency, fonts, sizes, outlines/shadows, `; chromalyric_style_meta:`, and `; kbputils_background_1.0 color:`)—both live while MJKB is open and when reopening a project in a later session—mirroring background/24-bit colors and outline wipe into the 16:9 Live Preview and persisting the full style snapshot in `.mjkp` without dirtying `.kbp`.
+  - Added **Preserve ChromaLyric styling (colors, background, shadows)** on `.kbp` → `.ass` re-export so fixing a missing word, glyph, or timing keeps your final ChromaLyric styling intact, saves an automatic `<name>.ass.bak` safety backup before overwriting, and silently re-bakes Pseudo-3D shadows, angled 2D shadows, and outline wipes via ChromaLyric CLI when needed.
+  - Added **Import Styling from .ass…** in Finishing to pull styling from any existing `.ass` file directly into the active project (`.mjkp`), plus style-rename slot fallback matching (`StyleNN_*`).
+- **3-Way Sync Audio Source Switching (`Main Audio`, `Instrumental`, `Vocal Stem`):**
+  - Expanded the Audio engine and transport bar source selector to support **Main Audio**, **Instrumental**, and **Vocal Stem** tracks simultaneously, with **Load Instrumental…** in the transport bar and **File → Load Instrumental Audio…** (also auto-filling Finishing's render audio field when empty).
+- **External `.kbp` / `.mjkp` File-Change Detection:**
+  - Added a file watcher on the active `.kbp` / `.mjkp` project (ignoring MJKB's own saves) that prompts to **Reload** (preserving loaded audio tracks) whenever an external tool modifies the file on disk.
+- **Headless CLI Export & Companion Launcher Flags:**
+  - Added `python -m kbp_editor.cli` (`export-ass` with `--preserve-styling`/`--preserve-from`/`--backup`/`--chromalyric` and `render-video`) and optional hidden launcher flags (`--instrumental`, `--ass-out`, `--video-out`, `--cover`, `--tab`, `--audio-source`).
+
 ## [1.4.2] - 2026-12-19
 
 ### Fixed

@@ -41,6 +41,10 @@ from ..ass_export import (
     convert_project_to_ass,
     suggest_ass_path,
 )
+from ..ass_style_recall import (
+    extract_ass_style_snapshot,
+    snapshot_needs_chromalyric_rebake,
+)
 from ..chromalyric import (
     CHROMALYRIC_DOWNLOAD_URL,
     ChromaLyricCliOptions,
@@ -450,6 +454,7 @@ class FinishingView(QWidget):
 
     status_message = Signal(str, int)
     outline_wipe_toggled = Signal(bool)
+    ass_styling_captured = Signal(dict, str)
     _CL_SETTINGS_KEY = "chromalyric_exe"
     _FFMPEG_SETTINGS_KEY = "ffmpeg_exe"
 
@@ -473,6 +478,11 @@ class FinishingView(QWidget):
         self._watched_ass_path: Optional[Path] = None
         self._last_ass_stat: Optional[tuple[str, int, int]] = None
         self._last_ass_detected_trans: Optional[bool] = None
+        self._preferred_instrumental: Optional[Path] = None
+        self._preferred_ass_out: Optional[Path] = None
+        self._preferred_video_out: Optional[Path] = None
+        self._preferred_cover: Optional[Path] = None
+        self._launch_context_project_key: Optional[str] = None
 
         self._ass_watcher = QFileSystemWatcher(self)
         self._ass_watcher.fileChanged.connect(self._schedule_ass_refresh)
@@ -651,6 +661,28 @@ class FinishingView(QWidget):
         self._outline_wipe_cb.toggled.connect(self.outline_wipe_toggled.emit)
         al.addWidget(self._outline_wipe_cb)
 
+        self._preserve_style_cb = QCheckBox(
+            "Preserve ChromaLyric styling (colors, background, shadows)",
+            ass_box,
+        )
+        self._preserve_style_cb.setChecked(False)
+        self._preserve_style_cb.setEnabled(False)
+        self._preserve_style_cb.setToolTip(
+            "Keep colors, transparency, background hex, fonts, and 3D shadows from the final .ass "
+            "(or saved .mjkp snapshot) when re-exporting after lyric/timing fixes.\n"
+            "Overwriting an existing .ass automatically saves a .ass.bak backup."
+        )
+        al.addWidget(self._preserve_style_cb)
+
+        self._style_recall_lbl = QLabel("", ass_box)
+        self._style_recall_lbl.setWordWrap(True)
+        self._style_recall_lbl.setStyleSheet(
+            "QLabel { font-size: 11px; color: #93c5fd; padding: 5px 8px; "
+            "border-radius: 4px; background-color: #172536; border: 1px solid #2563eb; }"
+        )
+        self._style_recall_lbl.hide()
+        al.addWidget(self._style_recall_lbl)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
@@ -668,6 +700,17 @@ class FinishingView(QWidget):
         self._convert_btn.setToolTip("Load or sync a KBP project first")
         self._convert_btn.clicked.connect(self._on_convert_to_ass)
         btn_row.addWidget(self._convert_btn, 1)
+
+        self._import_style_btn = QPushButton("Import Styling from .ass…", ass_box)
+        self._import_style_btn.setMinimumHeight(36)
+        self._import_style_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._import_style_btn.setEnabled(False)
+        self._import_style_btn.setToolTip(
+            "Load colors, transparency, background hex, fonts, and ChromaLyric shadow settings "
+            "from an existing .ass file into this project (.mjkp)"
+        )
+        self._import_style_btn.clicked.connect(self._on_import_styling_from_ass)
+        btn_row.addWidget(self._import_style_btn)
 
         self._open_folder_btn = QPushButton("Open Output Folder", ass_box)
         self._open_folder_btn.setMinimumHeight(36)
@@ -1296,11 +1339,61 @@ class FinishingView(QWidget):
             cand_vid = Path(vid_ass_txt)
             if cand_vid.is_file():
                 return cand_vid
+        if self._preferred_ass_out is not None and self._preferred_ass_out.is_file():
+            return self._preferred_ass_out
         if self.project is not None and self.project.source_path is not None:
             cand = self.project.source_path.with_suffix(".ass")
             if cand.is_file():
                 return cand
         return None
+
+    def apply_launch_context(
+        self,
+        *,
+        instrumental_path: Optional[str | Path] = None,
+        ass_out_path: Optional[str | Path] = None,
+        video_out_path: Optional[str | Path] = None,
+        cover_path: Optional[str | Path] = None,
+    ) -> None:
+        """Apply optional launcher-provided default paths for the active project."""
+        self._preferred_instrumental = Path(instrumental_path) if instrumental_path else None
+        self._preferred_ass_out = Path(ass_out_path) if ass_out_path else None
+        self._preferred_video_out = Path(video_out_path) if video_out_path else None
+        self._preferred_cover = Path(cover_path) if cover_path else None
+        self._launch_context_project_key = (
+            str(self.project.source_path).lower()
+            if (self.project is not None and self.project.source_path is not None)
+            else None
+        )
+        self._apply_preferred_paths()
+        self._update_source_banner()
+        self._refresh_style_recall_ui(auto_capture=True)
+        self._update_chromalyric_buttons()
+        self._update_video_buttons()
+
+    def _clear_launch_context(self) -> None:
+        self._preferred_instrumental = None
+        self._preferred_ass_out = None
+        self._preferred_video_out = None
+        self._preferred_cover = None
+        self._launch_context_project_key = None
+
+    def _apply_preferred_paths(self) -> None:
+        if self._preferred_instrumental is not None and self._preferred_instrumental.is_file():
+            if not self._vid_audio_edit.text().strip():
+                self._vid_audio_edit.setText(str(self._preferred_instrumental))
+        if self._preferred_cover is not None and self._preferred_cover.is_file():
+            if not self._extract_edit.text().strip():
+                self._extract_edit.setText(str(self._preferred_cover))
+        if self._preferred_video_out is not None and not self._vid_out_edit.text().strip():
+            self._custom_video_out = True
+            self._vid_out_edit.blockSignals(True)
+            self._vid_out_edit.setText(str(self._preferred_video_out))
+            self._vid_out_edit.blockSignals(False)
+        if self._preferred_ass_out is not None and self._preferred_ass_out.is_file():
+            self._last_ass_path = self._preferred_ass_out
+            if not self._vid_ass_edit.text().strip():
+                self._set_video_ass_path(self._preferred_ass_out)
 
     def _update_chromalyric_buttons(self) -> None:
         ass_path = self._active_ass_path()
@@ -1349,7 +1442,11 @@ class FinishingView(QWidget):
             self._source_lbl.hide()
             return
         if self.project.source_path is not None:
-            auto_ass = self.project.source_path.with_suffix(".ass")
+            auto_ass = (
+                self._preferred_ass_out
+                if self._preferred_ass_out is not None
+                else self.project.source_path.with_suffix(".ass")
+            )
             self._source_lbl.setText(f"Auto-saves {self.project.source_path.name}  →  {auto_ass}")
             self._source_lbl.show()
             self._convert_btn.setToolTip(f"Save {self.project.source_path.name} and convert to {auto_ass}")
@@ -1396,6 +1493,13 @@ class FinishingView(QWidget):
 
     def set_project(self, project: Optional[KbpProject], *, reset_state: bool = True) -> None:
         is_new_project = (project is not self.project) and reset_state
+        new_key = (
+            str(project.source_path).lower()
+            if (project is not None and project.source_path is not None)
+            else None
+        )
+        if is_new_project and self._launch_context_project_key is not None and new_key != self._launch_context_project_key:
+            self._clear_launch_context()
         self.project = project
         if is_new_project:
             if self.has_active_jobs():
@@ -1432,6 +1536,10 @@ class FinishingView(QWidget):
             self._source_lbl.hide()
             self._outline_wipe_cb.setEnabled(False)
             self.set_outline_wipe_checked(False)
+            self._preserve_style_cb.setChecked(False)
+            self._preserve_style_cb.setEnabled(False)
+            self._style_recall_lbl.hide()
+            self._import_style_btn.setEnabled(False)
             self._convert_btn.setEnabled(False)
             self._convert_btn.setToolTip("Load or sync a KBP project first")
             self._update_chromalyric_buttons()
@@ -1439,6 +1547,7 @@ class FinishingView(QWidget):
             return
 
         self._outline_wipe_cb.setEnabled(True)
+        self._import_style_btn.setEnabled(True)
         self.set_outline_wipe_checked(bool(project.header.outline_wipe_enabled))
 
         name = (
@@ -1451,11 +1560,107 @@ class FinishingView(QWidget):
         self._update_source_banner()
 
         self._convert_btn.setEnabled(True)
+        self._apply_preferred_paths()
+        self._refresh_style_recall_ui(auto_capture=is_new_project)
         self._update_chromalyric_buttons()
         existing_ass = self._active_ass_path()
         if existing_ass is not None and not self._vid_ass_edit.text().strip():
             self._set_video_ass_path(existing_ass)
         self._update_video_buttons()
+
+    def _target_ass_path_for_recall(self) -> Optional[Path]:
+        if self._preferred_ass_out is not None:
+            return self._preferred_ass_out
+        if self._last_ass_path is not None:
+            return self._last_ass_path
+        if self.project is not None and self.project.source_path is not None:
+            return self.project.source_path.with_suffix(".ass")
+        return None
+
+    def _format_snapshot_summary(self, snap: Dict[str, object]) -> str:
+        src_raw = str(snap.get("source_ass_path", "") or "")
+        src_name = Path(src_raw).name if src_raw else "saved .mjkp snapshot"
+        details: List[str] = []
+        bg = str(snap.get("background_hex", "") or "").strip()
+        if bg:
+            details.append(f"bg {bg}")
+        if snapshot_needs_chromalyric_rebake(snap):
+            details.append("ChromaLyric effects")
+        detail_txt = f" ({', '.join(details)})" if details else ""
+        return f"Recalled styling from {src_name}{detail_txt} — .ass.bak saved on overwrite"
+
+    def _refresh_style_recall_ui(self, *, auto_capture: bool = False) -> None:
+        if self.project is None:
+            self._preserve_style_cb.setChecked(False)
+            self._preserve_style_cb.setEnabled(False)
+            self._style_recall_lbl.hide()
+            return
+
+        target_ass = self._target_ass_path_for_recall()
+        snap = self.project.header.ass_style_snapshot
+
+        if auto_capture and target_ass is not None and target_ass.is_file():
+            try:
+                ass_mtime = int(target_ass.stat().st_mtime_ns)
+            except OSError:
+                ass_mtime = -1
+            snap_mtime = int(snap.get("source_mtime_ns", -1)) if isinstance(snap, dict) else -1
+            same_source = (
+                isinstance(snap, dict)
+                and str(snap.get("source_ass_path", "") or "").lower() == str(target_ass).lower()
+            )
+            if snap is None or not same_source or (ass_mtime > snap_mtime):
+                captured = extract_ass_style_snapshot(target_ass)
+                if captured is not None:
+                    snap = captured
+                    self.ass_styling_captured.emit(captured, str(target_ass))
+
+        has_source = (target_ass is not None and target_ass.is_file()) or isinstance(snap, dict)
+        self._preserve_style_cb.setEnabled(has_source)
+        self._preserve_style_cb.setChecked(has_source)
+        if isinstance(snap, dict):
+            self._style_recall_lbl.setText(self._format_snapshot_summary(snap))
+            self._style_recall_lbl.show()
+        elif target_ass is not None and target_ass.is_file():
+            self._style_recall_lbl.setText(
+                f"Will preserve styling from existing {target_ass.name} — .ass.bak saved on overwrite"
+            )
+            self._style_recall_lbl.show()
+        else:
+            self._style_recall_lbl.hide()
+
+    def _on_import_styling_from_ass(self) -> None:
+        if self.project is None:
+            return
+        start_dir = ""
+        target_ass = self._target_ass_path_for_recall()
+        if target_ass is not None and target_ass.parent.is_dir():
+            start_dir = str(target_ass.parent)
+        elif self.project.source_path is not None:
+            start_dir = str(self.project.source_path.parent)
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Styling from .ass",
+            start_dir,
+            "SubStation Alpha Subtitles (*.ass);;All Files (*.*)",
+        )
+        if not chosen:
+            return
+        snap = extract_ass_style_snapshot(chosen)
+        if snap is None:
+            _set_status(self._status_lbl, "Could not find any [V4+ Styles] definitions in that .ass file.", "error")
+            return
+        self.ass_styling_captured.emit(snap, chosen)
+        self._preserve_style_cb.setEnabled(True)
+        self._preserve_style_cb.setChecked(True)
+        self._style_recall_lbl.setText(f"✓ {self._format_snapshot_summary(snap)}")
+        self._style_recall_lbl.show()
+        _set_status(
+            self._status_lbl,
+            f"✓ Imported styling from {Path(chosen).name} into this project (.mjkp)",
+            "ok",
+        )
+        self.status_message.emit(f"Imported styling from {Path(chosen).name}", 5000)
 
     def _on_convert_to_ass(self) -> None:
         if self.project is None:
@@ -1477,7 +1682,10 @@ class FinishingView(QWidget):
 
         self._update_source_banner()
 
-        if self.project.source_path is not None:
+        if self._preferred_ass_out is not None:
+            out_path = self._preferred_ass_out
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        elif self.project.source_path is not None:
             out_path = self.project.source_path.with_suffix(".ass")
         else:
             default_path = suggest_ass_path(self.project)
@@ -1493,8 +1701,32 @@ class FinishingView(QWidget):
             if out_path.suffix.lower() != ".ass":
                 out_path = out_path.with_suffix(".ass")
 
+        preserve_on = self._preserve_style_cb.isEnabled() and self._preserve_style_cb.isChecked()
+        had_existing_out = out_path.is_file()
+        donor_ass: Optional[Path] = out_path if (preserve_on and had_existing_out) else None
+        donor_snap = None
+        if preserve_on:
+            if donor_ass is not None:
+                donor_snap = extract_ass_style_snapshot(donor_ass)
+                if donor_snap is not None:
+                    self.ass_styling_captured.emit(donor_snap, str(donor_ass))
+            if donor_snap is None:
+                donor_snap = self.project.header.ass_style_snapshot
+
+        saved_cl_path = self._settings.value(self._CL_SETTINGS_KEY, "", type=str)
+        cl_exe = find_chromalyric_exe(configured_path=saved_cl_path) if preserve_on else None
+        backup_created = bool(preserve_on and had_existing_out)
+
         try:
-            saved = convert_project_to_ass(self.project, out_path, self.current_options())
+            saved = convert_project_to_ass(
+                self.project,
+                out_path,
+                self.current_options(),
+                preserve_style_snapshot=donor_snap if preserve_on else None,
+                preserve_from_ass=donor_ass,
+                backup_existing=backup_created,
+                chromalyric_exe=cl_exe,
+            )
         except Exception as exc:
             _set_status(self._status_lbl, f"Conversion failed: {exc}", "error")
             self.status_message.emit(f"ASS conversion failed: {exc}", 6000)
@@ -1502,9 +1734,18 @@ class FinishingView(QWidget):
 
         self._last_ass_path = saved
         self._open_folder_btn.setVisible(True)
-        _set_status(self._status_lbl, f"✓ Successfully converted to {saved.name}\n{saved}", "ok")
+        if preserve_on and donor_snap is not None:
+            bak_note = f"; backup saved to {saved.name}.bak" if backup_created else ""
+            _set_status(
+                self._status_lbl,
+                f"✓ Updated {saved.name} (preserved styling{bak_note})\n{saved}",
+                "ok",
+            )
+        else:
+            _set_status(self._status_lbl, f"✓ Successfully converted to {saved.name}\n{saved}", "ok")
         self._update_chromalyric_buttons()
         self._set_video_ass_path(saved)
+        self._refresh_style_recall_ui(auto_capture=False)
         self.status_message.emit(f"Converted to {saved.name} ({saved.parent})", 6000)
 
     def _on_open_output_folder(self) -> None:
@@ -1670,6 +1911,14 @@ class FinishingView(QWidget):
             self._sync_video_metadata_from_ass(ass_path, preserve_custom_out=True, only_if_transparency_changed=True)
             self._sync_existing_video_for_ass(ass_path, overwrite_tc_video=False)
             self._update_video_buttons()
+            if self.project is not None:
+                captured = extract_ass_style_snapshot(ass_path)
+                if captured is not None:
+                    self.ass_styling_captured.emit(captured, str(ass_path))
+                    self._preserve_style_cb.setEnabled(True)
+                    self._preserve_style_cb.setChecked(True)
+                    self._style_recall_lbl.setText(f"✓ {self._format_snapshot_summary(captured)}")
+                    self._style_recall_lbl.show()
         elif self._last_video_path is None or not self._last_video_path.is_file():
             self._sync_existing_video_for_ass(ass_path, overwrite_tc_video=False)
 

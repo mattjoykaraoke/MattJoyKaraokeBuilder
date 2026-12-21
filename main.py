@@ -17,6 +17,19 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("file", nargs="?", default=None)
     parser.add_argument("--audio", "--main-audio", dest="audio", default=None)
     parser.add_argument("--vocal", "--vocal-stem", dest="vocal", default=None)
+    # Hidden integration flags (used by companion launchers; invisible to normal users)
+    parser.add_argument("--instrumental", dest="instrumental", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--ass-out", dest="ass_out", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--video-out", dest="video_out", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--cover", dest="cover", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--tab", dest="tab", default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--audio-source",
+        dest="audio_source",
+        choices=("main", "instrumental", "vocal"),
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args, _unknown = parser.parse_known_args(argv)
     return args
 
@@ -60,6 +73,12 @@ def main() -> int:
         initial_file=cli_args.file,
         initial_audio=cli_args.audio,
         initial_vocal=cli_args.vocal,
+        initial_instrumental=cli_args.instrumental,
+        initial_ass_out=cli_args.ass_out,
+        initial_video_out=cli_args.video_out,
+        initial_cover=cli_args.cover,
+        initial_tab=cli_args.tab,
+        initial_audio_source=cli_args.audio_source,
     )
     win.show()
     return app.exec()

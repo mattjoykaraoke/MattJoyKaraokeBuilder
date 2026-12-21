@@ -2,7 +2,7 @@
 ; Version can be passed via /DMyAppVersion=X.Y.Z
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.2"
+  #define MyAppVersion "1.5.1"
 #endif
 
 #define MyAppName "Matt Joy Karaoke Builder"

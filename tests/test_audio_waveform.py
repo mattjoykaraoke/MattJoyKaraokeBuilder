@@ -122,3 +122,127 @@ def test_draw_waveform_layer_position_and_end_cutoff(monkeypatch) -> None:
         assert all(line.x1() < 120.0 for line in drawn_lines)
     finally:
         painter.end()
+
+
+def test_qtaudio_enum_matches_qaudiosink_and_scrub_and_pcm_initialize(tmp_path) -> None:
+    import time
+    from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+    from kbp_editor.audio import AudioEngine, _QtAudio
+
+    app = QApplication.instance() or QApplication([])
+    dev = QMediaDevices.defaultAudioOutput()
+    if dev.isNull():
+        pytest.skip("No default audio output device available")
+
+    # Verify _QtAudio enum classes match QAudioSink.error() / state() in this PySide6 version
+    probe_fmt = QAudioFormat()
+    probe_fmt.setSampleRate(44100)
+    probe_fmt.setChannelCount(2)
+    probe_fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+    probe_sink = QAudioSink(dev, probe_fmt)
+    try:
+        assert probe_sink.error() == _QtAudio.Error.NoError
+        assert probe_sink.state() == _QtAudio.State.StoppedState
+    finally:
+        probe_sink.stop()
+        probe_sink.deleteLater()
+
+    # Build a 1-second stereo 44.1 kHz sine wav
+    sr = 44100
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    mono = 0.4 * np.sin(2.0 * np.pi * 440.0 * t)
+    stereo = np.stack([mono, mono], axis=1)
+    wav_path = tmp_path / "scrub_test.wav"
+    sf.write(str(wav_path), stereo, sr, subtype="PCM_16")
+
+    eng = AudioEngine()
+    try:
+        assert eng.load_main(wav_path) is True
+        # Direct 1.0x PCM sink must initialize without being falsely rejected by NoError/StoppedState check
+        assert eng._pcm_sink is not None
+        assert eng._pcm_sink.error() == _QtAudio.Error.NoError
+
+        # Scrub audio must create and retain a live _scrub_sink & _scrub_io
+        eng.set_scrub_audio_enabled(True)
+        eng.set_position_cs(20.0, scrub_audio=True)
+        assert eng._scrub_sink is not None
+        assert eng._scrub_io is not None
+        assert eng._scrub_sink.error() in (_QtAudio.Error.NoError, _QtAudio.Error.UnderrunError)
+        assert eng._last_scrub_grain_wall > 0.0
+
+        # Verify scrub still works after a play -> pause cycle
+        first_wall = eng._last_scrub_grain_wall
+        eng.play()
+        time.sleep(0.08)
+        app.processEvents()
+        assert eng._pcm_active is True
+        eng.pause()
+        time.sleep(0.06)
+        app.processEvents()
+        assert eng.is_playing is False
+        eng.set_position_cs(40.0, scrub_audio=True)
+        assert eng._scrub_sink is not None
+        assert eng._scrub_io is not None
+        assert eng._last_scrub_grain_wall > first_wall
+    finally:
+        eng.shutdown()
+        app.processEvents()
+
+
+def test_scrub_drag_pauses_during_playback_and_resumes_on_release(tmp_path) -> None:
+    import time
+    from PySide6.QtMultimedia import QMediaDevices
+    from kbp_editor.audio import AudioEngine
+
+    app = QApplication.instance() or QApplication([])
+    if QMediaDevices.defaultAudioOutput().isNull():
+        pytest.skip("No default audio output device available")
+
+    sr = 44100
+    t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+    mono = 0.35 * np.sin(2.0 * np.pi * 440.0 * t)
+    wav_path = tmp_path / "drag_scrub.wav"
+    sf.write(str(wav_path), np.stack([mono, mono], axis=1), sr, subtype="PCM_16")
+
+    eng = AudioEngine()
+    try:
+        assert eng.load_main(wav_path) is True
+        eng.set_scrub_audio_enabled(True)
+
+        # Case 1: drag while playing -> pauses, plays clean scrub grain, resumes on release
+        eng.play()
+        time.sleep(0.05)
+        app.processEvents()
+        assert eng.is_playing is True
+
+        eng.begin_scrub_drag()
+        assert eng.is_playing is False
+        assert eng._pcm_active is False
+        assert eng._resume_after_scrub is True
+
+        eng.set_position_cs(80.0, scrub_audio=True)
+        assert eng.is_playing is False
+        assert eng._pcm_active is False
+        assert eng._scrub_sink is not None
+        assert eng._last_scrub_grain_wall > 0.0
+
+        eng.end_scrub_drag()
+        assert eng.is_playing is True
+        assert abs(eng.smooth_position_cs - 80.0) < 5.0
+
+        # Case 2: manual pause clears scrub drag state
+        eng.begin_scrub_drag()
+        assert eng._resume_after_scrub is True
+        eng.pause()
+        assert eng._scrub_dragging is False
+        assert eng._resume_after_scrub is False
+
+        # Case 3: drag while paused -> stays paused on release
+        assert eng.is_playing is False
+        eng.begin_scrub_drag()
+        eng.set_position_cs(40.0, scrub_audio=True)
+        eng.end_scrub_drag()
+        assert eng.is_playing is False
+    finally:
+        eng.shutdown()
+        app.processEvents()

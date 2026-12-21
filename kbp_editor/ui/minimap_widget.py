@@ -20,6 +20,8 @@ class SongMinimapWidget(QWidget):
     """
 
     jump_requested = Signal(float)   # centiseconds (centers view & optionally scrubs)
+    scrub_drag_started = Signal()
+    scrub_drag_ended = Signal()
 
     def __init__(self, audio: AudioEngine, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -31,6 +33,8 @@ class SongMinimapWidget(QWidget):
         self.view_span_cs: float = 1500.0
         self.selected_page: int = 0
         self._dragging: bool = False
+        self._scrub_press_x: float = 0.0
+        self._scrub_drag_active: bool = False
         self._bg_cache: Optional[QPixmap] = None
         self._bg_cache_key: Optional[Tuple] = None
         self._last_main_ref: Optional[weakref.ref[WaveformData]] = None
@@ -216,16 +220,30 @@ class SongMinimapWidget(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
+            self._scrub_press_x = event.position().x()
+            self._scrub_drag_active = False
             self._handle_pointer(event.position().x())
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._dragging:
-            self._handle_pointer(event.position().x())
+            x = event.position().x()
+            if not self._scrub_drag_active:
+                if abs(x - self._scrub_press_x) < 4.0:
+                    return
+                self._scrub_drag_active = True
+                self.scrub_drag_started.emit()
+            self._handle_pointer(x)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
+            if self._scrub_drag_active:
+                self._scrub_drag_active = False
+                self.scrub_drag_ended.emit()
 
     def focusOutEvent(self, event) -> None:
         self._dragging = False
+        if self._scrub_drag_active:
+            self._scrub_drag_active = False
+            self.scrub_drag_ended.emit()
         super().focusOutEvent(event)
