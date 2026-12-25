@@ -425,6 +425,77 @@ def test_nudge_syllable_border_sticky_and_non_sticky():
     assert not ln.nudge_syllable_border(1, "left", -1, sticky=True)
 
 
+def test_nudge_syllable_border_closing_gap_direction_guard():
+    # "Hel" (100..150), gap 5 cs, "lo " (155..200), gap 5 cs, "world" (205..250)
+    ln = Line(
+        "C", "A", 50, 300,
+        syllables=[
+            Syllable("Hel", 100, 150),
+            Syllable("lo ", 155, 200),
+            Syllable("world", 205, 250),
+        ],
+    )
+
+    # Walk "lo " left border inward 1 cs at a time with Sticky ON.
+    # At gap == 2 (152), 1 cs left nudge to 151 must NOT stretch "Hel" rightward to 151.
+    for expected_start in (154, 153, 152, 151, 150):
+        assert ln.nudge_syllable_border(1, "left", -1, sticky=True)
+        assert ln.syllables[1].start == expected_start
+        assert ln.syllables[0].end == 150
+
+    # Once touching, nudging left further pushes "Hel" end leftward
+    assert ln.nudge_syllable_border(1, "left", -1, sticky=True)
+    assert ln.syllables[1].start == 149
+    assert ln.syllables[0].end == 149
+
+    # Walk "lo " right border inward 1 cs at a time with Sticky ON.
+    # At gap == 2 (203), 1 cs right nudge to 204 must NOT stretch "world" leftward to 204.
+    for expected_end in (201, 202, 203, 204, 205):
+        assert ln.nudge_syllable_border(1, "right", +1, sticky=True)
+        assert ln.syllables[1].end == expected_end
+        assert ln.syllables[2].start == 205
+
+    # Once touching, nudging right further pushes "world" start rightward
+    assert ln.nudge_syllable_border(1, "right", +1, sticky=True)
+    assert ln.syllables[1].end == 206
+    assert ln.syllables[2].start == 206
+
+    # Verify Sticky OFF clamps cleanly at gap 0 without modifying neighbor
+    ln2 = Line(
+        "C", "A", 50, 300,
+        syllables=[
+            Syllable("Hel", 100, 150),
+            Syllable("lo ", 152, 200),
+            Syllable("world", 202, 250),
+        ],
+    )
+    assert ln2.nudge_syllable_border(1, "left", -1, sticky=False)
+    assert ln2.syllables[1].start == 151 and ln2.syllables[0].end == 150
+    assert ln2.nudge_syllable_border(1, "left", -1, sticky=False)
+    assert ln2.syllables[1].start == 150 and ln2.syllables[0].end == 150
+    assert not ln2.nudge_syllable_border(1, "left", -1, sticky=False)
+
+    assert ln2.nudge_syllable_border(1, "right", +1, sticky=False)
+    assert ln2.syllables[1].end == 201 and ln2.syllables[2].start == 202
+    assert ln2.nudge_syllable_border(1, "right", +1, sticky=False)
+    assert ln2.syllables[1].end == 202 and ln2.syllables[2].start == 202
+    assert not ln2.nudge_syllable_border(1, "right", +1, sticky=False)
+
+    # Verify already-touching within tolerance (gap 2) moving away still stretches neighbor
+    ln3 = Line(
+        "C", "A", 50, 300,
+        syllables=[
+            Syllable("Hel", 100, 150),
+            Syllable("lo ", 152, 200),
+            Syllable("world", 202, 250),
+        ],
+    )
+    assert ln3.nudge_syllable_border(1, "left", +1, sticky=True)
+    assert ln3.syllables[1].start == 153 and ln3.syllables[0].end == 153
+    assert ln3.nudge_syllable_border(1, "right", -1, sticky=True)
+    assert ln3.syllables[1].end == 199 and ln3.syllables[2].start == 199
+
+
 def test_flush_one_cs_gaps_zero_drift():
     proj = _sample_project()
     # Record every original start timestamp across the project

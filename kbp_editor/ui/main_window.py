@@ -90,6 +90,7 @@ class MainWindow(QMainWindow):
         self.project: Optional[KbpProject] = None
         self._source_mjkp_path: Optional[Path] = None
         self.history = HistoryManager()
+        self._coalesce_delta_cs: int = 0
         self.audio = AudioEngine(self)
         self._page_buttons: List[QPushButton] = []
         self._update_check_worker: Optional[UpdateCheckWorker] = None
@@ -1074,6 +1075,7 @@ class MainWindow(QMainWindow):
         self._source_mjkp_path = None
         self._watch_project_file(None)
         self.history = HistoryManager()
+        self._coalesce_delta_cs = 0
         self._bind_project_to_views(preserve_view=False)
         self._rebuild_page_buttons()
         archived = self.tap_sync_view.reset_fresh()
@@ -1983,7 +1985,19 @@ class MainWindow(QMainWindow):
                 optimized_lead_in_cs=self.display_view.optimized_lead_in_cs,
                 gap_threshold_cs=self.display_view.gap_threshold_cs,
             )
-        self.history.push(label, self.project)
+        nudge_info = getattr(self.wiping_view, "_pending_nudge_coalesce", None)
+        if nudge_info is not None:
+            c_key, txt, edge_lbl, p_idx, l_idx, actual_delta = nudge_info
+            coalesce_key: Optional[str] = c_key
+            if self.history.can_coalesce(c_key):
+                self._coalesce_delta_cs += actual_delta
+            else:
+                self._coalesce_delta_cs = actual_delta
+            label = f"Nudge '{txt}' {edge_lbl} ({self._coalesce_delta_cs:+d} cs) (P{p_idx + 1} L{l_idx + 1})"
+        else:
+            coalesce_key = None
+            self._coalesce_delta_cs = 0
+        self.history.push(label, self.project, coalesce_key=coalesce_key)
         self.wiping_view.canvas.invalidate_layout_cache()
         needs_style_or_struct = label.startswith((
             "Add ", "Delete ", "Split", "Join", "Duplicate", "Move ",
@@ -2197,6 +2211,7 @@ class MainWindow(QMainWindow):
         cur_src = self.project.source_path if self.project is not None else None
         snap = self.history.undo()
         if snap is not None:
+            self._coalesce_delta_cs = 0
             snap.source_path = cur_src
             self.project = snap
             self._bind_project_to_views(preserve_view=True, reset_finishing=False)
@@ -2215,6 +2230,7 @@ class MainWindow(QMainWindow):
         cur_src = self.project.source_path if self.project is not None else None
         snap = self.history.redo()
         if snap is not None:
+            self._coalesce_delta_cs = 0
             snap.source_path = cur_src
             self.project = snap
             self._bind_project_to_views(preserve_view=True, reset_finishing=False)

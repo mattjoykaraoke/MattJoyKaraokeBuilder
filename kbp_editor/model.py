@@ -1494,7 +1494,7 @@ class Line:
             if new_start == syl.start:
                 return False
             syl.start = new_start
-            if sticky_neighbor is not None:
+            if sticky_neighbor is not None and (delta_cs > 0 or new_start < sticky_neighbor.end):
                 sticky_neighbor.end = new_start
             return True
 
@@ -1519,7 +1519,7 @@ class Line:
             if new_end == syl.end:
                 return False
             syl.end = new_end
-            if sticky_neighbor is not None:
+            if sticky_neighbor is not None and (delta_cs < 0 or new_end > sticky_neighbor.start):
                 sticky_neighbor.start = new_end
             return True
 

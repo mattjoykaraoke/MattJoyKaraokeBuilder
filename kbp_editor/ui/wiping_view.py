@@ -681,6 +681,17 @@ class _WipingTimelineCanvas(QWidget):
             self._anchor_syl = None
             self.update()
 
+    def has_single_syllable_selected(self) -> bool:
+        if len(self.selected_syls) != 1:
+            return False
+        p_idx, l_idx, s_idx = next(iter(self.selected_syls))
+        line = self.get_line(p_idx, l_idx)
+        return (
+            line is not None
+            and not line.is_spacer
+            and 0 <= s_idx < len(line.syllables)
+        )
+
     def select_single(self, p_idx: int, l_idx: int, s_idx: int) -> None:
         self.page_idx = p_idx
         self.line_idx = l_idx
@@ -1870,7 +1881,7 @@ class _WipingTimelineCanvas(QWidget):
                 self.clear_selection()
             event.accept()
             return
-        if self.word_adjust_mode:
+        if self.word_adjust_mode or (self._drag_mode is None and self.has_single_syllable_selected()):
             mods = event.modifiers()
             if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)):
                 step = 5 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1
@@ -2079,6 +2090,7 @@ class LyricsWipingView(QWidget):
         self._sticky_key_origin: bool = True
         self._sticky_key_press_time: float = 0.0
         self._sticky_key_acted_while_held: bool = False
+        self._pending_nudge_coalesce: Optional[Tuple[str, str, str, int, int, int]] = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -3305,6 +3317,12 @@ class LyricsWipingView(QWidget):
             return True
         return False
 
+    @staticmethod
+    def _is_nudge_key_blocked_widget(widget: Optional[QObject]) -> bool:
+        return LyricsWipingView._is_text_input_widget(widget) or isinstance(
+            widget, (QComboBox, QSlider)
+        )
+
     def _handle_sticky_key_press(self, event: QKeyEvent) -> bool:
         if event.key() != Qt.Key.Key_S:
             return False
@@ -3371,6 +3389,48 @@ class LyricsWipingView(QWidget):
                 and self.isVisible()
                 and QApplication.activeModalWidget() is None
                 and QApplication.activePopupWidget() is None
+            ):
+                mods = event.modifiers()
+                if not (
+                    mods
+                    & (
+                        Qt.KeyboardModifier.ControlModifier
+                        | Qt.KeyboardModifier.AltModifier
+                        | Qt.KeyboardModifier.MetaModifier
+                    )
+                ):
+                    key = event.key()
+                    step = 5 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1
+                    if key == Qt.Key.Key_Q:
+                        self._nudge_current_word("left", -step)
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_W:
+                        self._nudge_current_word("left", step)
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_Left:
+                        self._nudge_current_word("right", -step)
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_Right:
+                        self._nudge_current_word("right", step)
+                        event.accept()
+                        return True
+            if (
+                etype == QEvent.Type.KeyPress
+                and not self._word_adjust_active
+                and self.isVisible()
+                and QApplication.activeModalWidget() is None
+                and QApplication.activePopupWidget() is None
+                and self.canvas._drag_mode is None
+                and self.canvas.has_single_syllable_selected()
+                and isinstance(watched, QWidget)
+                and watched.window() is self.window()
+                and watched is not self.canvas
+                and (watched is self or self.isAncestorOf(watched))
+                and not self._is_nudge_key_blocked_widget(watched)
+                and not self._is_nudge_key_blocked_widget(QApplication.focusWidget())
             ):
                 mods = event.modifiers()
                 if not (
@@ -4195,21 +4255,45 @@ class LyricsWipingView(QWidget):
             self.margins_preview_changed.emit()
 
     def _nudge_current_word(self, edge: str, delta_cs: int) -> None:
-        cur = self._current_syllable()
-        if cur is None:
-            return
-        p_idx, l_idx, s_idx, line, syl = cur
+        if self._word_adjust_active:
+            cur = self._current_syllable()
+            if cur is None:
+                return
+            p_idx, l_idx, s_idx, line, syl = cur
+        else:
+            if not self.canvas.has_single_syllable_selected():
+                return
+            p_idx, l_idx, s_idx = next(iter(self.canvas.selected_syls))
+            line = self.canvas.get_line(p_idx, l_idx)
+            if line is None or line.is_spacer or not (0 <= s_idx < len(line.syllables)):
+                return
+            syl = line.syllables[s_idx]
+        old_val = syl.start if edge == "left" else syl.end
         if line.nudge_syllable_border(s_idx, edge, delta_cs, sticky=self.canvas.sticky_borders):
+            actual_delta = (syl.start - old_val) if edge == "left" else (syl.end - old_val)
             self._mark_sticky_key_acted()
             self.canvas.invalidate_layout_cache()
             self.canvas.update()
             self._refresh_word_adjust_bar()
             edge_lbl = "Start" if edge == "left" else "End"
             txt = syl.text.strip() or "␣"
-            self.project_mutated.emit(
-                f"Nudge '{txt}' {edge_lbl} ({delta_cs:+d} cs) (P{p_idx + 1} L{l_idx + 1})"
+            coalesce_key = f"nudge:{p_idx}:{l_idx}:{s_idx}:{edge}"
+            self._pending_nudge_coalesce = (
+                coalesce_key,
+                txt,
+                edge_lbl,
+                p_idx,
+                l_idx,
+                actual_delta,
             )
-            self.canvas.setFocus()
+            try:
+                self.project_mutated.emit(
+                    f"Nudge '{txt}' {edge_lbl} ({actual_delta:+d} cs) (P{p_idx + 1} L{l_idx + 1})"
+                )
+            finally:
+                self._pending_nudge_coalesce = None
+            if self._word_adjust_active:
+                self.canvas.setFocus()
 
     def hideEvent(self, event) -> None:
         self._cancel_sticky_key_hold()

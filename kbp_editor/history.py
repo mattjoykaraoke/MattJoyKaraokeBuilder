@@ -11,6 +11,7 @@ from .model import KbpProject
 class HistoryEntry:
     label: str
     snapshot: KbpProject
+    coalesce_key: Optional[str] = None
 
 
 def _snapshot_project(project: KbpProject) -> KbpProject:
@@ -30,6 +31,7 @@ class HistoryManager:
         self._index: int = -1
         self._saved_index: int = -1
         self._max_entries: int = max(1, int(max_entries))
+        self._coalesce_open: bool = False
         if initial is not None:
             self.reset(initial)
 
@@ -37,14 +39,34 @@ class HistoryManager:
         self._stack = [HistoryEntry(label=label, snapshot=_snapshot_project(project))]
         self._index = 0
         self._saved_index = 0
+        self._coalesce_open = False
 
-    def push(self, label: str, project: KbpProject) -> None:
+    def can_coalesce(self, coalesce_key: Optional[str]) -> bool:
+        return (
+            self._coalesce_open
+            and coalesce_key is not None
+            and self._index > 0
+            and self._index != self._saved_index
+            and self._index == len(self._stack) - 1
+            and self._stack[self._index].coalesce_key == coalesce_key
+        )
+
+    def push(self, label: str, project: KbpProject, *, coalesce_key: Optional[str] = None) -> None:
+        if self.can_coalesce(coalesce_key):
+            self._stack[self._index] = HistoryEntry(
+                label=label,
+                snapshot=_snapshot_project(project),
+                coalesce_key=coalesce_key,
+            )
+            return
         # Discard any redo branch
         if self._index < len(self._stack) - 1:
             self._stack = self._stack[: self._index + 1]
             if self._saved_index > self._index:
                 self._saved_index = -1
-        self._stack.append(HistoryEntry(label=label, snapshot=_snapshot_project(project)))
+        self._stack.append(
+            HistoryEntry(label=label, snapshot=_snapshot_project(project), coalesce_key=coalesce_key)
+        )
         if len(self._stack) > self._max_entries:
             overflow = len(self._stack) - self._max_entries
             del self._stack[:overflow]
@@ -53,6 +75,7 @@ class HistoryManager:
                 if self._saved_index < 0:
                     self._saved_index = -1
         self._index = len(self._stack) - 1
+        self._coalesce_open = coalesce_key is not None
 
     @property
     def can_undo(self) -> bool:
@@ -84,6 +107,7 @@ class HistoryManager:
 
     def mark_saved(self) -> None:
         self._saved_index = self._index
+        self._coalesce_open = False
 
     def mark_dirty(self) -> None:
         self._saved_index = -1
@@ -92,12 +116,14 @@ class HistoryManager:
         if not self.can_undo:
             return None
         self._index -= 1
+        self._coalesce_open = False
         return deepcopy(self._stack[self._index].snapshot)
 
     def redo(self) -> Optional[KbpProject]:
         if not self.can_redo:
             return None
         self._index += 1
+        self._coalesce_open = False
         return deepcopy(self._stack[self._index].snapshot)
 
     def history_labels(self) -> List[str]:
