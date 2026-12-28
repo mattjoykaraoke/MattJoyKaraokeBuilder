@@ -463,10 +463,13 @@ def test_tap_sync_dual_buttons_continue_in_mjkb_and_legacy_kbp(tmp_path: Path, m
         assert win._tabs.currentWidget() is win.wiping_view
         assert win._source_mjkp_path == mjkp_a
         assert win.project is not None and win.project.source_path is None
+        assert win.project.header.extended_palette.enabled is True
         assert not kbp_a.exists()
 
         saved_draft = TapSyncDraft.load_json(mjkp_a)
         assert saved_draft.synced_kbp_text and "PAGEV2" in saved_draft.synced_kbp_text
+        assert saved_draft.extended_palette is not None
+        assert saved_draft.extended_palette["enabled"] is True
 
         ass_out = tmp_path / "Solo.ass"
         convert_kbp_file_to_ass(mjkp_a, ass_out)
@@ -495,7 +498,7 @@ def test_tap_sync_dual_buttons_continue_in_mjkb_and_legacy_kbp(tmp_path: Path, m
         win2.finishing_view.shutdown()
         win2.close()
 
-    # 3) Build .kbp (Legacy) still prompts for *.kbp and saves a legacy .kbp
+    # 3) Build .kbp (Legacy) still prompts for *.kbp and saves a legacy .kbp in 12-bit KBS mode
     mjkp_c = tmp_path / "Legacy.mjkp"
     kbp_c = tmp_path / "LegacyOut.kbp"
     _make_synced_draft().save_json(mjkp_c)
@@ -513,9 +516,62 @@ def test_tap_sync_dual_buttons_continue_in_mjkb_and_legacy_kbp(tmp_path: Path, m
         win3.tap_sync_view._build_kbp()
         assert len(legacy_calls) == 1
         assert "*.kbp" in legacy_calls[0][1]
+        assert win3.project is not None and win3.project.header.extended_palette.enabled is False
         assert kbp_c.is_file()
         assert "PAGEV2" in kbp_c.read_text(encoding="utf-8")
     finally:
         win3.tap_sync_view.mark_clean()
         win3.finishing_view.shutdown()
         win3.close()
+
+
+def test_mjkp_auto_24bit_populates_from_mjkcs_and_respects_explicit_disable(tmp_path: Path) -> None:
+    from kbp_editor.tap_sync import TapSyncDraft
+
+    _ensure_qapp()
+    kbp_sample = _make_sample_kbp(tmp_path)
+    synced_kbp_text = kbp_sample.read_text(encoding="utf-8")
+    kbp_sample.unlink()
+
+    # MJKCS-style placeholder extended_palette: {"enabled": True, "background": "", "styles": {}}
+    mjkp_path = tmp_path / "Auto24.mjkp"
+    draft = TapSyncDraft.from_lyrics_text("Hel/lo world")
+    draft.extended_palette = {"enabled": True, "background": "", "styles": {}}
+    draft.save_json(mjkp_path)
+
+    # 1) Unsynced draft resolve_header() auto-populates 24-bit colors
+    loaded_unsynced = TapSyncDraft.load_json(mjkp_path)
+    hdr = loaded_unsynced.resolve_header()
+    assert hdr.extended_palette.enabled is True
+    assert hdr.extended_palette.background_rgb is not None
+    assert "A" in hdr.extended_palette.styles
+
+    # 2) Synced project to_synced_kbp_project() auto-populates 24-bit colors
+    loaded_unsynced.synced_kbp_text = synced_kbp_text
+    proj = loaded_unsynced.to_synced_kbp_project()
+    assert proj is not None
+    assert proj.header.extended_palette.enabled is True
+    assert proj.header.extended_palette.background_rgb is not None
+    assert "A" in proj.header.extended_palette.styles
+
+    # 3) Explicitly turning off 24-bit and saving stays off on reopen
+    loaded_unsynced.save_json(mjkp_path)
+    win = MainWindow(initial_file=str(mjkp_path))
+    win._skip_close_confirm = True
+    try:
+        assert win.project is not None
+        assert win.project.header.extended_palette.enabled is True
+        win.project.header.set_extended_palette_enabled(False)
+        assert win.save_kbp() is True
+    finally:
+        win.finishing_view.shutdown()
+        win.close()
+
+    win2 = MainWindow(initial_file=str(mjkp_path))
+    win2._skip_close_confirm = True
+    try:
+        assert win2.project is not None
+        assert win2.project.header.extended_palette.enabled is False
+    finally:
+        win2.finishing_view.shutdown()
+        win2.close()

@@ -967,6 +967,15 @@ class MainWindow(QMainWindow):
             proj.source_path = existing_source
         existing_target = existing_source or existing_mjkp
 
+        if (
+            target_format == "mjkp"
+            and existing_target is None
+            and not proj.header.extended_palette.enabled
+            and self.tap_sync_view.draft.extended_palette is None
+        ):
+            proj.header.set_extended_palette_enabled(True)
+            self.tap_sync_view.draft.extended_palette = proj.header.extended_palette.to_dict()
+
         self.project = proj
         if existing_target is not None:
             self.history.push("Update from Tap Sync", proj)

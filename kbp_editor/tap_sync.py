@@ -493,6 +493,7 @@ class TapSyncDraft:
             pal = KbpExtendedPalette.from_dict(self.extended_palette)
             if pal.enabled:
                 proj.header.extended_palette = pal
+                proj.header.set_extended_palette_enabled(True)
         proj.header.outline_wipe_enabled = bool(self.outline_wipe_enabled)
         proj.header.ass_style_snapshot = (
             copy.deepcopy(self.ass_style_snapshot)
@@ -821,7 +822,10 @@ class TapSyncDraft:
             if default_theme is not None:
                 apply_theme_to_header(header, default_theme)
         if isinstance(self.extended_palette, dict):
-            header.extended_palette = KbpExtendedPalette.from_dict(self.extended_palette)
+            pal = KbpExtendedPalette.from_dict(self.extended_palette)
+            header.extended_palette = pal
+            if pal.enabled:
+                header.set_extended_palette_enabled(True)
         header.outline_wipe_enabled = bool(self.outline_wipe_enabled)
         header.ass_style_snapshot = (
             copy.deepcopy(self.ass_style_snapshot)

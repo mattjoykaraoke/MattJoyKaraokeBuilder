@@ -5,6 +5,29 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.4] - 2026-12-27
+
+> **Note on `.kbp` vs. `.mjkp`:** Full `.kbp` support isn't going anywhere—you can keep opening, editing, syncing, and saving native `.kbp` files for Karaoke Builder Studio compatibility anytime. That said, development is shifting toward **`.mjkp`** as the primary project format to unlock richer features that pure `.kbp` can't store (24-bit color palettes, outline wipe settings, linked vocal stems, ChromaLyric `.ass` style recall, and lossless project state).
+
+### Added
+- **`.mjkp`-First Tap Sync Finish Controls (`Tap Sync`):**
+  - Updated the **Finish Sync** section with a primary **`Continue in MJKB →`** button (saving synced `.mjkp` projects in place when opened from a `.mjkp` draft, or prompting for `*.mjkp`) alongside a secondary **`Build .kbp (Legacy) →`** button for classic `.kbp` output (switching to **`Apply to .mjkp →`** and **`Apply to .kbp (Legacy) →`** when re-tapping an already-synced project).
+  - Updated the end-of-sync completion prompt to default to continuing in `.mjkp`.
+- **Automatic 24-Bit Extended Palette for `.mjkp` Projects:**
+  - Automatically enables **24-bit Extended Palette** mode when creating or saving new `.mjkp` projects (and when loading `.mjkp` files created by **Matt Joy Karaoke Creation Suite** with `extended_palette.enabled: true`), populating 24-bit background and style colors from the project header automatically.
+  - Legacy `.kbp` builds remain in **12-bit KBS Compatibility Mode** by default, and explicitly toggling 24-bit off in **Project Settings** continues to persist.
+
+### Changed
+- **First-Class `.mjkp` Anchoring & Sibling `.kbp` Sync:**
+  - Opening a `.mjkp` (unsynced draft or synced project) now keeps the window, title bar, saved-project registry, and external file watcher anchored directly on the `.mjkp` file—even when a sibling `.kbp` exists.
+  - Saving a `.mjkp` automatically updates any **existing** sibling `.kbp` atomically (unsynced `LYRICSV2` drafts update unsynced `LYRICSV2` siblings; synced `.mjkp` saves update sibling `.kbp` files), while never creating a `.kbp` file when none exists.
+- **Project-Neutral Finishing UI (`Finishing`):**
+  - Updated **`Convert .kbp to .ass`** headings, button text, tooltips, unsaved banners, and save dialog titles to **`Convert Project to .ass`**, with full `.mjkp` auto-save banner display, `.ass` output path resolution, and ChromaLyric style recall via `kbputils` without requiring a `.kbp` file on disk.
+
+### Fixed
+- **In-Place External File Reload:**
+  - Clicking **Reload** on the external file-change prompt now reloads the modified `.mjkp` / `.kbp` **in place** inside the active window (including transitioning an externally synced `.mjkp` draft directly into **Lyrics Wiping**) instead of spawning a duplicate window.
+
 ## [1.5.3] - 2026-12-25
 
 ### Added

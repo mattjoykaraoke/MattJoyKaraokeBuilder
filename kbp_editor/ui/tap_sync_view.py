@@ -2140,6 +2140,14 @@ class TapSyncView(QWidget):
         if self.audio.vocal_path:
             self.draft.vocal_path = str(self.audio.vocal_path)
 
+    def _ensure_mjkp_extended_palette(self) -> None:
+        """Default new .mjkp projects to 24-bit Extended Palette mode unless explicitly disabled."""
+        if self.draft.extended_palette is None:
+            hdr = self.draft.resolve_header()
+            hdr.set_extended_palette_enabled(True)
+            self.draft.extended_palette = hdr.extended_palette.to_dict()
+            self._invalidate_header_cache()
+
     def _sync_existing_unsynced_sibling_kbp(self, mjkp_path: Path) -> None:
         """If an unsynced LYRICSV2 sibling .kbp already exists, keep it updated with draft lyrics."""
         if self.draft.has_any_sync:
@@ -2216,6 +2224,7 @@ class TapSyncView(QWidget):
         if p.suffix.lower() == ".mjkp" or (not p.suffix and "mjkp" in selected_filter.lower()):
             if p.suffix.lower() != ".mjkp":
                 p = p.with_suffix(".mjkp")
+            self._ensure_mjkp_extended_palette()
             self._draft_file_path = self.draft.save_json(p)
             self._sync_existing_unsynced_sibling_kbp(self._draft_file_path)
             register_saved_project(self._draft_file_path)
@@ -2260,6 +2269,8 @@ class TapSyncView(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Save Project", default_target, "Matt Joy Karaoke Project (*.mjkp)")
         if not path:
             return False
+        if self._draft_file_path is None:
+            self._ensure_mjkp_extended_palette()
         self._draft_file_path = self.draft.save_json(path)
         self._sync_existing_unsynced_sibling_kbp(self._draft_file_path)
         register_saved_project(self._draft_file_path)
