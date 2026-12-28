@@ -3,20 +3,8 @@
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
 > **Status:** `v1.5.4` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
-
----
-
-## Video Tutorial
-
-> **YouTube Tutorial — Coming Soon!**
 >
-> A full walkthrough covering lyric splitting, Tap Sync (Solo & Duet), manual Lyrics Wiping, Display/Remove Windows, ChromaLyric styling, and MP4 video rendering will be embedded here soon.
-
-<!--
-When the YouTube tutorial is live, replace VIDEO_ID below with the actual YouTube video ID:
-
-[![Matt Joy Karaoke Builder Tutorial](https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg)](https://www.youtube.com/watch?v=VIDEO_ID)
--->
+> **Tutorials:** Watch video walkthroughs in the **[Tutorials](#tutorials)** section at the bottom.
 
 ---
 
@@ -170,3 +158,27 @@ You can also pass a `.kbp`, `.mjkp`, or `.txt` file path directly to `main.py` (
 - All runtime dependencies (`PySide6` / Qt 6, Qt Multimedia's LGPL FFmpeg libraries, `soundfile` / `libsndfile`, `NumPy`, `cffi`, `kbputils` by ItMightBeKaraoke, `ass_imbk`, `charset-normalizer`) are **MIT / BSD / LGPL** (dynamically linked), allowing proprietary distribution with attribution. No GPL-only libraries are bundled or required.
 - Full third-party attribution and license texts are in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) (also viewable in-app via **Help → About → View Licenses & Attribution…**).
 - **Binary packaging note (LGPL compliance):** When building standalone releases (e.g., PyInstaller `--onedir`), distribute using dynamic linking so end users can replace LGPL shared libraries (`Qt6*.dll`, `avcodec*.dll`, `avformat*.dll`, `avutil*.dll`, `libsndfile*.dll`), include both `LICENSE` and `THIRD_PARTY_LICENSES.md` in the release folder, and keep external `ffmpeg.exe` user-supplied rather than bundled. Development/build dependencies (`pytest`, `PyInstaller`) are not distributed in builds.
+
+---
+
+## Tutorials
+
+<table>
+  <tr>
+    <td align="center" width="320">
+      <a href="https://youtu.be/fu5GNRa4GQo">
+        <img src="https://img.youtube.com/vi/fu5GNRa4GQo/maxresdefault.jpg" width="280" alt="MJKB - KBP to ASS to MP4 Pipeline" /><br />
+        <sub><b>MJKB - KBP to ASS to MP4 Pipeline</b></sub>
+      </a>
+    </td>
+  </tr>
+</table>
+
+<!-- To add more tutorials, append additional <td> cells (3 per <tr> row):
+    <td align="center" width="320">
+      <a href="https://youtu.be/VIDEO_ID">
+        <img src="https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg" width="280" alt="Video Title" /><br />
+        <sub><b>Video Title</b></sub>
+      </a>
+    </td>
+-->
