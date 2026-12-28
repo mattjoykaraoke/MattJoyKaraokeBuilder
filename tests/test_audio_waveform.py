@@ -246,3 +246,139 @@ def test_scrub_drag_pauses_during_playback_and_resumes_on_release(tmp_path) -> N
     finally:
         eng.shutdown()
         app.processEvents()
+
+
+def test_pcm_stream_unbuffered_no_stale_bytes_on_seek_or_set_data() -> None:
+    from kbp_editor.audio import _PcmStreamDevice
+
+    _app = QApplication.instance() or QApplication([])
+    sr = 44100
+    ch = 2
+    sec_bytes = sr * ch * 2
+    pcm = (b"\x01" * sec_bytes) + (b"\x02" * sec_bytes) + (b"\x03" * sec_bytes)
+    stream = _PcmStreamDevice(pcm, sr, ch)
+    try:
+        chunk1 = bytes(stream.read(4408))
+        assert len(chunk1) == 4408
+        assert chunk1.count(1) == 4408
+        assert stream.pos_bytes == 4408
+
+        stream.seek_ms(2000.0)
+        chunk2 = bytes(stream.read(16384))
+        assert len(chunk2) == 16384
+        assert chunk2.count(1) == 0
+        assert chunk2.count(3) == 16384
+
+        # Replace underlying buffer via set_data() and ensure no stale bytes leak
+        new_pcm = b"\x07" * (sec_bytes * 3)
+        stream.set_data(new_pcm, sr, ch)
+        chunk3 = bytes(stream.read(8192))
+        assert len(chunk3) == 8192
+        assert chunk3.count(3) == 0
+        assert chunk3.count(7) == 8192
+    finally:
+        stream.close()
+
+
+def test_waveform_tile_cache_alignment_wide_and_hidpi() -> None:
+    from kbp_editor.ui.common import WaveformTileCache
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _app = QApplication.instance() or QApplication([])
+
+    peaks = np.zeros(220 * 200, dtype=np.float32)
+    peaks[19400 * 2] = 1.0  # impulse at 194.00 s = 19400.0 cs
+    wf = WaveformData(peaks=peaks, duration_cs=22000, buckets_per_sec=200)
+    px_per_cs = 5.0
+
+    for dpr in (1.0, 1.5, 2.0):
+        for width in (1200, 2560, 3440, 3840):
+            cache = WaveformTileCache(step_px=2)
+            scroll_cs = 19300.0
+            for s in (scroll_cs - 80.0, scroll_cs):
+                img = QImage(int(round(width * dpr)), int(round(100 * dpr)), QImage.Format.Format_ARGB32)
+                img.setDevicePixelRatio(dpr)
+                img.fill(0)
+                p = QPainter(img)
+                cache.paint(p, width, 0, 100, s, px_per_cs, None, wf)
+                p.end()
+            y = int(20 * dpr)
+            xs = [
+                x_phys / dpr
+                for x_phys in range(img.width())
+                if img.pixelColor(x_phys, y).green() > 150
+            ]
+            expected_x = (19400.0 - scroll_cs) * px_per_cs
+            assert xs, f"Impulse missing for width={width}, dpr={dpr}"
+            actual_x = sum(xs) / len(xs)
+            assert abs(actual_x - expected_x) <= 2.0, (
+                f"Misaligned impulse for width={width}, dpr={dpr}: expected={expected_x}, actual={actual_x}"
+            )
+
+
+def test_pcm_poll_compensates_wasapi_prefill_lead(monkeypatch) -> None:
+    import kbp_editor.audio as audio_mod
+    from kbp_editor.audio import AudioEngine
+
+    _app = QApplication.instance() or QApplication([])
+
+    class _FakeSink:
+        def __init__(self, lead_us: int) -> None:
+            self.lead_us = lead_us
+            self.elapsed_us = 0
+
+        def processedUSecs(self) -> int:
+            return self.elapsed_us + self.lead_us
+
+    # Case 1: WASAPI-style +25 ms prefill lead -> compensated smoothly
+    fake_now = [100.0]
+    monkeypatch.setattr(audio_mod.time, "perf_counter", lambda: fake_now[0])
+    eng = AudioEngine()
+    try:
+        sink = _FakeSink(lead_us=25_000)
+        eng._pcm_active = True
+        eng._pcm_sink = sink  # type: ignore[assignment]
+        eng._pcm_start_ms = 1000.0
+        eng._pcm_base_processed_us = 0
+        eng._pcm_hw_pos_ms = 1000.0
+        eng._pcm_hw_wall = 100.0
+        eng._pcm_play_wall = 100.0
+        eng._pcm_prefill_ms = None
+        eng._pcm_duration_ms = 10_000.0
+        eng._clock_ms = 1000.0
+        eng._last_tick_wall = 100.0
+
+        for step_ms in (10, 50, 100, 200, 500):
+            fake_now[0] = 100.0 + step_ms / 1000.0
+            sink.elapsed_us = step_ms * 1000
+            eng._on_poll()
+            expected_cs = (1000.0 + step_ms) / 10.0
+            assert abs(eng.smooth_position_cs - expected_cs) <= 0.3, (
+                f"step={step_ms}ms: got {eng.smooth_position_cs} cs, expected {expected_cs} cs"
+            )
+
+        # Case 2: Zero lead -> zero lag
+        sink0 = _FakeSink(lead_us=0)
+        eng._pcm_sink = sink0  # type: ignore[assignment]
+        eng._pcm_start_ms = 2000.0
+        eng._pcm_base_processed_us = 0
+        eng._pcm_hw_pos_ms = 2000.0
+        eng._pcm_hw_wall = 200.0
+        eng._pcm_play_wall = 200.0
+        eng._pcm_prefill_ms = None
+        eng._clock_ms = 2000.0
+        eng._last_tick_wall = 200.0
+        fake_now[0] = 200.0
+
+        for step_ms in (10, 50, 100, 200, 500):
+            fake_now[0] = 200.0 + step_ms / 1000.0
+            sink0.elapsed_us = step_ms * 1000
+            eng._on_poll()
+            expected_cs = (2000.0 + step_ms) / 10.0
+            assert abs(eng.smooth_position_cs - expected_cs) <= 0.3, (
+                f"zero-lead step={step_ms}ms: got {eng.smooth_position_cs} cs, expected {expected_cs} cs"
+            )
+    finally:
+        eng._pcm_active = False
+        eng._pcm_sink = None
+        eng.shutdown()

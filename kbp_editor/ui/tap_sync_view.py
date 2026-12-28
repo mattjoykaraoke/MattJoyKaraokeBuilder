@@ -1202,7 +1202,7 @@ class TapSyncView(QWidget):
     playhead_scrubbed = Signal(float)
     scrub_drag_started = Signal()
     scrub_drag_ended = Signal()
-    project_built = Signal(object, str)  # (KbpProject, vocal_path)
+    project_built = Signal(object, str, str)  # (KbpProject, vocal_path, target_format)
     status_message = Signal(str, int)
     main_audio_status_changed = Signal(bool, str)  # (loaded, raw_path)
     dirty_changed = Signal(bool)
@@ -1429,16 +1429,21 @@ class TapSyncView(QWidget):
         rl.addLayout(sec_time)
         rl.addWidget(_div())
 
-        # Section 4: Build .kbp
-        sec_build, bld_r1, bld_r2 = _make_section("Build .kbp")
+        # Section 4: Finish Sync
+        sec_build, bld_r1, bld_r2 = _make_section("Finish Sync")
         self._tpl_btn = QPushButton("Extract Style Template from .kbp…", ribbon)
         self._tpl_btn.setToolTip("Pick an existing .kbp file to copy its fonts, colors, and styles (remembered for future builds)")
         self._tpl_btn.clicked.connect(self._pick_template_kbp)
         bld_r1.addWidget(self._tpl_btn)
 
-        self._build_btn = QPushButton("Build .kbp →", ribbon)
-        self._build_btn.setStyleSheet("background-color: #2563eb; color: white; font-weight: bold; padding: 2px 14px;")
-        self._build_btn.setToolTip("Build a .kbp project from your tapped lyrics and open it in Lyrics Wiping")
+        self._build_mjkp_btn = QPushButton("Continue in MJKB →", ribbon)
+        self._build_mjkp_btn.setStyleSheet("background-color: #2563eb; color: white; font-weight: bold; padding: 2px 14px;")
+        self._build_mjkp_btn.setToolTip("Save synced .mjkp project from your tapped lyrics and continue in Lyrics Wiping")
+        self._build_mjkp_btn.clicked.connect(self._build_mjkp)
+        bld_r2.addWidget(self._build_mjkp_btn)
+
+        self._build_btn = QPushButton("Build .kbp (Legacy) →", ribbon)
+        self._build_btn.setToolTip("Build a legacy .kbp project from your tapped lyrics and open it in Lyrics Wiping")
         self._build_btn.clicked.connect(self._build_kbp)
         bld_r2.addWidget(self._build_btn)
 
@@ -1617,6 +1622,10 @@ class TapSyncView(QWidget):
         return self._source_kbp_path
 
     @property
+    def draft_file_path(self) -> Optional[Path]:
+        return self._draft_file_path
+
+    @property
     def will_save_to_unsynced_kbp(self) -> bool:
         """True when Save Project will write directly to the imported unsynced .kbp file."""
         return self._source_kbp_path is not None and self.draft.can_save_as_unsynced_kbp()
@@ -1776,15 +1785,20 @@ class TapSyncView(QWidget):
         self._btn_clear_line.setEnabled(can_edit)
         self._btn_clear_all.setEnabled(can_edit)
         self._tpl_btn.setEnabled(can_edit)
+        self._build_mjkp_btn.setEnabled(can_edit)
         self._build_btn.setEnabled(can_edit)
         self._update_duet_ui()
 
         if has_synced:
-            self._build_btn.setText("Apply to .kbp →")
-            self._build_btn.setToolTip("Apply your re-tapped timings back to the open .kbp project in Lyrics Wiping")
+            self._build_mjkp_btn.setText("Apply to .mjkp →")
+            self._build_mjkp_btn.setToolTip("Apply your re-tapped timings back to the open project in Lyrics Wiping (.mjkp)")
+            self._build_btn.setText("Apply to .kbp (Legacy) →")
+            self._build_btn.setToolTip("Apply your re-tapped timings back to a legacy .kbp project in Lyrics Wiping")
         else:
-            self._build_btn.setText("Build .kbp →")
-            self._build_btn.setToolTip("Build a .kbp project from your tapped lyrics and open it in Lyrics Wiping")
+            self._build_mjkp_btn.setText("Continue in MJKB →")
+            self._build_mjkp_btn.setToolTip("Save synced .mjkp project from your tapped lyrics and continue in Lyrics Wiping")
+            self._build_btn.setText("Build .kbp (Legacy) →")
+            self._build_btn.setToolTip("Build a legacy .kbp project from your tapped lyrics and open it in Lyrics Wiping")
 
         if locked:
             reason_txt = f" ({self._lock_reason})" if self._lock_reason else ""
@@ -2126,6 +2140,23 @@ class TapSyncView(QWidget):
         if self.audio.vocal_path:
             self.draft.vocal_path = str(self.audio.vocal_path)
 
+    def _sync_existing_unsynced_sibling_kbp(self, mjkp_path: Path) -> None:
+        """If an unsynced LYRICSV2 sibling .kbp already exists, keep it updated with draft lyrics."""
+        if self.draft.has_any_sync:
+            return
+        sibling_kbp = mjkp_path.with_suffix(".kbp")
+        if not sibling_kbp.is_file():
+            return
+        try:
+            raw = read_kbp_text(sibling_kbp)
+        except Exception:
+            return
+        if "LYRICSV2" in raw and "PAGEV2" not in raw:
+            try:
+                self.draft.save_unsynced_kbp(sibling_kbp)
+            except Exception:
+                pass
+
     def save_draft(self) -> bool:
         """
         Save the current Tap Sync project:
@@ -2144,6 +2175,7 @@ class TapSyncView(QWidget):
         if self._draft_file_path is not None:
             self._sync_audio_paths_to_draft()
             self._draft_file_path = self.draft.save_json(self._draft_file_path)
+            self._sync_existing_unsynced_sibling_kbp(self._draft_file_path)
             register_saved_project(self._draft_file_path)
             self._set_dirty(False)
             self.status_message.emit(f"Saved Tap Sync draft: {self._draft_file_path.name}", 4000)
@@ -2185,6 +2217,7 @@ class TapSyncView(QWidget):
             if p.suffix.lower() != ".mjkp":
                 p = p.with_suffix(".mjkp")
             self._draft_file_path = self.draft.save_json(p)
+            self._sync_existing_unsynced_sibling_kbp(self._draft_file_path)
             register_saved_project(self._draft_file_path)
             self._set_dirty(False)
             self.status_message.emit(f"Saved Tap Sync draft: {self._draft_file_path.name}", 4000)
@@ -2228,6 +2261,7 @@ class TapSyncView(QWidget):
         if not path:
             return False
         self._draft_file_path = self.draft.save_json(path)
+        self._sync_existing_unsynced_sibling_kbp(self._draft_file_path)
         register_saved_project(self._draft_file_path)
         self._set_dirty(False)
         self.status_message.emit(f"Saved Tap Sync draft: {self._draft_file_path.name}", 4000)
@@ -3380,12 +3414,12 @@ class TapSyncView(QWidget):
         reply = QMessageBox.question(
             self,
             "Tap Sync Complete",
-            "You've reached the last syllable! Would you like to build the .kbp file now?",
+            "You've reached the last syllable! Would you like to continue in MJKB (.mjkp) now?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self._build_kbp()
+            self._build_mjkp()
 
     def _undo_last_tap(self) -> None:
         if self._locked or (self.draft.duet_mode and self._duet_setup_mode):
@@ -3417,11 +3451,18 @@ class TapSyncView(QWidget):
         self._space_held_coord = None
         self._sync_visuals(timestamps_only=True)
 
+    def _build_mjkp(self) -> None:
+        self._build_project("mjkp")
+
     def _build_kbp(self) -> None:
+        self._build_project("kbp")
+
+    def _build_project(self, target_format: str) -> None:
         if self._locked:
             return
         if not self.draft.pages:
-            QMessageBox.information(self, "No Lyrics", "Paste or load lyrics before building a .kbp project.")
+            target_lbl = ".mjkp" if target_format == "mjkp" else ".kbp"
+            QMessageBox.information(self, "No Lyrics", f"Paste or load lyrics before building a {target_lbl} project.")
             return
         if self._is_syncing:
             self.stop_syncing()
@@ -3433,11 +3474,12 @@ class TapSyncView(QWidget):
         synced = self.draft.synced_syllables()
         total = self.draft.total_syllables()
         if synced < total:
+            target_lbl = ".mjkp" if target_format == "mjkp" else ".kbp"
             reply = QMessageBox.question(
                 self,
                 "Partial Sync",
                 f"{synced} of {total} syllables are synced.\n\n"
-                "Build the .kbp project anyway? (Unsynced syllables will be placed sequentially so you can finish them in Lyrics Wiping.)",
+                f"Continue to the {target_lbl} project anyway? (Unsynced syllables will be placed sequentially so you can finish them in Lyrics Wiping.)",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             )
             if reply != QMessageBox.StandardButton.Yes:
@@ -3446,7 +3488,7 @@ class TapSyncView(QWidget):
         self._autosave()
         proj = self.draft.build_kbp_project()
         self._set_dirty(False)
-        self.project_built.emit(proj, self.draft.vocal_path)
+        self.project_built.emit(proj, self.draft.vocal_path, target_format)
 
     def _toggle_preview_playback(self) -> None:
         if (

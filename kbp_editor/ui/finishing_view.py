@@ -465,6 +465,7 @@ class FinishingView(QWidget):
     ) -> None:
         super().__init__(parent)
         self.project: Optional[KbpProject] = None
+        self._source_mjkp_path: Optional[Path] = None
         self._save_callback: Optional[Callable[[], bool]] = None
         self._last_ass_path: Optional[Path] = None
         self._last_video_path: Optional[Path] = None
@@ -581,7 +582,7 @@ class FinishingView(QWidget):
         self._source_lbl.hide()
         cl.addWidget(self._source_lbl)
 
-        # --- Section 1: Convert .kbp to .ass ---
+        # --- Section 1: Convert Project to .ass ---
         ass_box = QFrame(card)
         ass_box.setObjectName("sectionBox")
         al = QVBoxLayout(ass_box)
@@ -589,7 +590,7 @@ class FinishingView(QWidget):
         al.setSpacing(12)
 
         sec_title = QLabel(
-            "Convert .kbp to .ass "
+            "Convert Project to .ass "
             "<span style='font-size: 12px; font-weight: normal; color: #94a3b8;'>"
             "(leave default if not sure)</span>",
             ass_box,
@@ -686,7 +687,7 @@ class FinishingView(QWidget):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
-        self._convert_btn = QPushButton("Convert .kbp to .ass", ass_box)
+        self._convert_btn = QPushButton("Convert Project to .ass", ass_box)
         self._convert_btn.setMinimumHeight(36)
         self._convert_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._convert_btn.setStyleSheet(
@@ -697,7 +698,7 @@ class FinishingView(QWidget):
             "QPushButton:disabled { background-color: #334155; color: #64748b; }"
         )
         self._convert_btn.setEnabled(False)
-        self._convert_btn.setToolTip("Load or sync a KBP project first")
+        self._convert_btn.setToolTip("Load or sync a project first")
         self._convert_btn.clicked.connect(self._on_convert_to_ass)
         btn_row.addWidget(self._convert_btn, 1)
 
@@ -1280,12 +1281,18 @@ class FinishingView(QWidget):
         if checked:
             self._chk_layers.setChecked(True)
 
+    def _effective_project_path(self) -> Optional[Path]:
+        if self.project is not None and self.project.source_path is not None:
+            return self.project.source_path
+        return self._source_mjkp_path
+
     def _browse_extract_image(self) -> None:
         start_dir = ""
+        eff_path = self._effective_project_path()
         if self._last_ass_path is not None:
             start_dir = str(self._last_ass_path.parent)
-        elif self.project is not None and self.project.source_path is not None:
-            start_dir = str(self.project.source_path.parent)
+        elif eff_path is not None:
+            start_dir = str(eff_path.parent)
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Theme Image",
@@ -1341,8 +1348,9 @@ class FinishingView(QWidget):
                 return cand_vid
         if self._preferred_ass_out is not None and self._preferred_ass_out.is_file():
             return self._preferred_ass_out
-        if self.project is not None and self.project.source_path is not None:
-            cand = self.project.source_path.with_suffix(".ass")
+        eff_path = self._effective_project_path()
+        if eff_path is not None:
+            cand = eff_path.with_suffix(".ass")
             if cand.is_file():
                 return cand
         return None
@@ -1360,11 +1368,8 @@ class FinishingView(QWidget):
         self._preferred_ass_out = Path(ass_out_path) if ass_out_path else None
         self._preferred_video_out = Path(video_out_path) if video_out_path else None
         self._preferred_cover = Path(cover_path) if cover_path else None
-        self._launch_context_project_key = (
-            str(self.project.source_path).lower()
-            if (self.project is not None and self.project.source_path is not None)
-            else None
-        )
+        eff_path = self._effective_project_path()
+        self._launch_context_project_key = str(eff_path).lower() if eff_path is not None else None
         self._apply_preferred_paths()
         self._update_source_banner()
         self._refresh_style_recall_ui(auto_capture=True)
@@ -1441,21 +1446,22 @@ class FinishingView(QWidget):
         if self.project is None:
             self._source_lbl.hide()
             return
-        if self.project.source_path is not None:
+        eff_path = self._effective_project_path()
+        if eff_path is not None:
             auto_ass = (
                 self._preferred_ass_out
                 if self._preferred_ass_out is not None
-                else self.project.source_path.with_suffix(".ass")
+                else eff_path.with_suffix(".ass")
             )
-            self._source_lbl.setText(f"Auto-saves {self.project.source_path.name}  →  {auto_ass}")
+            self._source_lbl.setText(f"Auto-saves {eff_path.name}  →  {auto_ass}")
             self._source_lbl.show()
-            self._convert_btn.setToolTip(f"Save {self.project.source_path.name} and convert to {auto_ass}")
+            self._convert_btn.setToolTip(f"Save {eff_path.name} and convert to {auto_ass}")
         elif self._save_callback is not None:
-            self._source_lbl.setText("Unsaved project (clicking Convert will save your .kbp first)")
+            self._source_lbl.setText("Unsaved project (clicking Convert will save your project first)")
             self._source_lbl.show()
-            self._convert_btn.setToolTip("Save this project as a .kbp file and convert to .ass")
+            self._convert_btn.setToolTip("Save this project and convert to .ass")
         else:
-            self._source_lbl.setText("Unsaved in-memory project (save as .kbp first for automatic same-folder output)")
+            self._source_lbl.setText("Unsaved in-memory project (save first for automatic same-folder output)")
             self._source_lbl.show()
             self._convert_btn.setToolTip("Export the active synced project as an .ass subtitle file")
 
@@ -1491,16 +1497,29 @@ class FinishingView(QWidget):
         self._ass_poll_timer.stop()
         super().hideEvent(event)
 
-    def set_project(self, project: Optional[KbpProject], *, reset_state: bool = True) -> None:
+    def set_project(
+        self,
+        project: Optional[KbpProject],
+        *,
+        reset_state: bool = True,
+        source_mjkp_path: Optional[Path] = None,
+    ) -> None:
         is_new_project = (project is not self.project) and reset_state
-        new_key = (
-            str(project.source_path).lower()
-            if (project is not None and project.source_path is not None)
-            else None
+        effective_mjkp = (
+            source_mjkp_path
+            if (source_mjkp_path is not None or project is None or is_new_project)
+            else self._source_mjkp_path
         )
+        effective_path = (
+            project.source_path
+            if (project is not None and project.source_path is not None)
+            else effective_mjkp
+        )
+        new_key = str(effective_path).lower() if effective_path is not None else None
         if is_new_project and self._launch_context_project_key is not None and new_key != self._launch_context_project_key:
             self._clear_launch_context()
         self.project = project
+        self._source_mjkp_path = effective_mjkp if project is not None else None
         if is_new_project:
             if self.has_active_jobs():
                 self.shutdown()
@@ -1541,7 +1560,7 @@ class FinishingView(QWidget):
             self._style_recall_lbl.hide()
             self._import_style_btn.setEnabled(False)
             self._convert_btn.setEnabled(False)
-            self._convert_btn.setToolTip("Load or sync a KBP project first")
+            self._convert_btn.setToolTip("Load or sync a project first")
             self._update_chromalyric_buttons()
             self._update_video_buttons()
             return
@@ -1550,10 +1569,11 @@ class FinishingView(QWidget):
         self._import_style_btn.setEnabled(True)
         self.set_outline_wipe_checked(bool(project.header.outline_wipe_enabled))
 
+        eff_path = self._effective_project_path()
         name = (
             f"{project.header.artist} - {project.header.title}"
             if (project.header.artist and project.header.title)
-            else (project.header.title or (project.source_path.name if project.source_path else "Untitled Project"))
+            else (project.header.title or (eff_path.name if eff_path else "Untitled Project"))
         )
         total_syls = sum(len(ln.syllables) for p in project.pages for ln in p.lines)
         self._project_lbl.setText(f"Active project: {name}  •  {len(project.pages)} pages  •  {total_syls} syllables")
@@ -1573,8 +1593,9 @@ class FinishingView(QWidget):
             return self._preferred_ass_out
         if self._last_ass_path is not None:
             return self._last_ass_path
-        if self.project is not None and self.project.source_path is not None:
-            return self.project.source_path.with_suffix(".ass")
+        eff_path = self._effective_project_path()
+        if eff_path is not None:
+            return eff_path.with_suffix(".ass")
         return None
 
     def _format_snapshot_summary(self, snap: Dict[str, object]) -> str:
@@ -1634,10 +1655,11 @@ class FinishingView(QWidget):
             return
         start_dir = ""
         target_ass = self._target_ass_path_for_recall()
+        eff_path = self._effective_project_path()
         if target_ass is not None and target_ass.parent.is_dir():
             start_dir = str(target_ass.parent)
-        elif self.project.source_path is not None:
-            start_dir = str(self.project.source_path.parent)
+        elif eff_path is not None:
+            start_dir = str(eff_path.parent)
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Import Styling from .ass",
@@ -1682,16 +1704,17 @@ class FinishingView(QWidget):
 
         self._update_source_banner()
 
+        eff_path = self._effective_project_path()
         if self._preferred_ass_out is not None:
             out_path = self._preferred_ass_out
             out_path.parent.mkdir(parents=True, exist_ok=True)
-        elif self.project.source_path is not None:
-            out_path = self.project.source_path.with_suffix(".ass")
+        elif eff_path is not None:
+            out_path = eff_path.with_suffix(".ass")
         else:
             default_path = suggest_ass_path(self.project)
             out_str, _ = QFileDialog.getSaveFileName(
                 self,
-                "Convert .kbp to .ass",
+                "Convert Project to .ass",
                 str(default_path),
                 "SubStation Alpha Subtitles (*.ass)",
             )
@@ -2114,8 +2137,9 @@ class FinishingView(QWidget):
             return str(Path(ass_txt).parent)
         if self._last_ass_path is not None and self._last_ass_path.parent.exists():
             return str(self._last_ass_path.parent)
-        if self.project is not None and self.project.source_path is not None:
-            return str(self.project.source_path.parent)
+        eff_path = self._effective_project_path()
+        if eff_path is not None:
+            return str(eff_path.parent)
         return ""
 
     def _browse_video_ass(self) -> None:

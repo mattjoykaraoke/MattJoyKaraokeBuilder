@@ -945,7 +945,7 @@ class MainWindow(QMainWindow):
             self._save_vocal_stem_for_project(saved, self.audio.vocal_path, audio_path=self.audio.main_path)
         self.history.mark_saved()
         self._sync_tap_view_from_project(locked=True, reason="Sync saved")
-        self.finishing_view.set_project(self.project, reset_state=False)
+        self.finishing_view.set_project(self.project, reset_state=False, source_mjkp_path=None)
         self._refresh_actions()
         if sidecar_err:
             QMessageBox.warning(
@@ -955,16 +955,23 @@ class MainWindow(QMainWindow):
             )
         return True
 
-    def _on_tap_sync_project_built(self, proj: KbpProject, vocal_path: str) -> None:
+    def _on_tap_sync_project_built(
+        self,
+        proj: KbpProject,
+        vocal_path: str,
+        target_format: str = "kbp",
+    ) -> None:
         existing_source = self.project.source_path if self.project is not None else None
+        existing_mjkp = self._source_mjkp_path
         if existing_source is not None:
             proj.source_path = existing_source
+        existing_target = existing_source or existing_mjkp
 
         self.project = proj
-        if existing_source is not None:
+        if existing_target is not None:
             self.history.push("Update from Tap Sync", proj)
         else:
-            self.history.reset(proj, label="Build KBP from Tap Sync")
+            self.history.reset(proj, label="Build Project from Tap Sync")
             self.history.mark_dirty()
         self.tap_sync_view.set_synced_project_active(True)
         self._bind_project_to_views(preserve_view=False)
@@ -981,11 +988,11 @@ class MainWindow(QMainWindow):
         self._sync_minimap_from_active_tab()
         self._refresh_actions()
 
-        if existing_source is not None:
+        if existing_target is not None and (target_format == "mjkp" or existing_source is not None):
             reply = QMessageBox.question(
                 self,
-                "Save Updated KBP Project",
-                f"Apply and save the updated sync to '{existing_source.name}' now?\n\n"
+                "Save Updated Project",
+                f"Apply and save the updated sync to '{existing_target.name}' now?\n\n"
                 "(Choose No to review it in Lyrics Wiping first and press Ctrl+S when ready.)",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
@@ -994,12 +1001,52 @@ class MainWindow(QMainWindow):
                 self.save_kbp()
             else:
                 self.statusBar().showMessage(
-                    f"Applied Tap Sync changes to {existing_source.name} — unsaved (press Ctrl+S to save)",
+                    f"Applied Tap Sync changes to {existing_target.name} — unsaved (press Ctrl+S to save)",
                     6000,
                 )
             return
 
-        # Prompt to save immediately so the newly built KBP is safely on disk
+        if target_format == "mjkp":
+            draft_path = self.tap_sync_view.draft_file_path
+            if draft_path is not None and not self.tap_sync_view._is_autosave_file(draft_path):
+                self._source_mjkp_path = draft_path
+                if self.save_kbp():
+                    self.statusBar().showMessage(
+                        f"Saved synced {draft_path.name} ({len(proj.pages)} pages) — Tap Sync frozen",
+                        6000,
+                    )
+                return
+
+            if self.tap_sync_view.source_kbp_path is not None:
+                default_target = str(self.tap_sync_view.source_kbp_path.with_suffix(".mjkp"))
+            else:
+                default_dir = self.audio.main_path.parent if self.audio.main_path else None
+                suggested_name = Path(self._suggest_kbp_filename(proj, self.audio.main_path)).with_suffix(".mjkp").name
+                default_target = str(default_dir / suggested_name) if default_dir else suggested_name
+            save_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Save Synced MJKP Project",
+                default_target,
+                "Matt Joy Karaoke Project (*.mjkp)",
+            )
+            if save_path:
+                target = Path(save_path)
+                if target.suffix.lower() != ".mjkp":
+                    target = target.with_suffix(".mjkp")
+                self._source_mjkp_path = target
+                if self.save_kbp():
+                    self.statusBar().showMessage(
+                        f"Saved synced {target.name} ({len(proj.pages)} pages) — Tap Sync frozen",
+                        6000,
+                    )
+            else:
+                self.statusBar().showMessage(
+                    f"Continued in MJKB ({len(proj.pages)} pages) — unsaved (press Ctrl+S to save)",
+                    6000,
+                )
+            return
+
+        # Legacy .kbp path: prompt to save immediately so the newly built KBP is safely on disk
         if self.tap_sync_view.source_kbp_path is not None:
             default_target = str(self.tap_sync_view.source_kbp_path)
         else:
@@ -1455,8 +1502,10 @@ class MainWindow(QMainWindow):
         path: str | Path,
         main_audio_override: Optional[str | Path] = None,
         vocal_stem_override: Optional[str | Path] = None,
+        *,
+        replace_current: bool = False,
     ) -> bool:
-        if self._has_open_project():
+        if not replace_current and self._has_open_project():
             if self._launch_new_window(path):
                 self.statusBar().showMessage(f"Opened {Path(path).name} in a new window", 4000)
             return False
@@ -1464,6 +1513,12 @@ class MainWindow(QMainWindow):
         p = Path(path)
 
         def _fallback_tap_draft() -> bool:
+            if replace_current:
+                if self.tap_sync_view.is_syncing:
+                    self.tap_sync_view.stop_syncing()
+                self.project = None
+                self._source_mjkp_path = None
+                self.finishing_view.set_project(None, source_mjkp_path=None)
             ok = self.tap_sync_view.load_draft_file(p)
             if ok:
                 if main_audio_override and Path(main_audio_override).exists():
@@ -1471,6 +1526,7 @@ class MainWindow(QMainWindow):
                         self._set_main_audio_missing_hint(False)
                 if vocal_stem_override and Path(vocal_stem_override).exists():
                     self.audio.load_vocal_stem(vocal_stem_override)
+                self._watch_project_file(p)
                 self._tabs.setCurrentWidget(self.tap_sync_view)
                 self._refresh_actions()
             return ok
@@ -1484,9 +1540,9 @@ class MainWindow(QMainWindow):
             return _fallback_tap_draft()
 
         sib_kbp = p.with_suffix(".kbp")
-        linked_kbp = sib_kbp if sib_kbp.is_file() else None
+        vocal_lookup_kbp = sib_kbp if sib_kbp.is_file() else None
         try:
-            proj = draft.to_synced_kbp_project(source_path=linked_kbp)
+            proj = draft.to_synced_kbp_project(source_path=None)
         except Exception:
             proj = None
         if proj is None:
@@ -1535,7 +1591,7 @@ class MainWindow(QMainWindow):
                 if vocal_loaded:
                     loaded_vocal_path = resolved_v
         if not vocal_loaded:
-            saved_vocal = self._get_saved_vocal_stem(linked_kbp, self.audio.main_path or proj.header.audio_path)
+            saved_vocal = self._get_saved_vocal_stem(vocal_lookup_kbp, self.audio.main_path or proj.header.audio_path)
             if saved_vocal:
                 vocal_loaded = self.audio.load_vocal_stem(saved_vocal)
                 if vocal_loaded:
@@ -1549,7 +1605,7 @@ class MainWindow(QMainWindow):
 
         self._sync_tap_view_from_project(locked=True, reason="Synced .mjkp opened")
         if not self.tap_sync_view._is_autosave_file(p):
-            register_saved_project(linked_kbp or p)
+            register_saved_project(p)
         if self._tabs.currentWidget() is self.tap_sync_view:
             self._tabs.setCurrentWidget(self.wiping_view)
         if proj.pages:
@@ -1557,7 +1613,7 @@ class MainWindow(QMainWindow):
             self._scrub_to(0.0)
         self._sync_minimap_from_active_tab()
         self._refresh_actions()
-        self._watch_project_file(linked_kbp or p)
+        self._watch_project_file(p)
 
         msg = f"Opened {p.name} ({len(proj.pages)} pages)"
         if vocal_loaded and loaded_vocal_path:
@@ -1572,9 +1628,11 @@ class MainWindow(QMainWindow):
         path: str | Path,
         main_audio_override: Optional[str | Path] = None,
         vocal_stem_override: Optional[str | Path] = None,
+        *,
+        replace_current: bool = False,
     ) -> None:
         # If another project is already open in this window, automatically open the new file in a fresh window
-        if self._has_open_project():
+        if not replace_current and self._has_open_project():
             if self._launch_new_window(path):
                 self.statusBar().showMessage(f"Opened {Path(path).name} in a new window", 4000)
             return
@@ -1943,7 +2001,11 @@ class MainWindow(QMainWindow):
     def _bind_project_to_views(self, preserve_view: bool = False, *, reset_finishing: bool = True) -> None:
         self.display_view.set_project(self.project, preserve_view=preserve_view)
         self.wiping_view.set_project(self.project, preserve_view=preserve_view)
-        self.finishing_view.set_project(self.project, reset_state=reset_finishing)
+        self.finishing_view.set_project(
+            self.project,
+            reset_state=reset_finishing,
+            source_mjkp_path=self._source_mjkp_path,
+        )
         self.preview_win.canvas.set_project(self.project)
         self.preview_win.set_outline_wipe_checked(
             bool(self.project.header.outline_wipe_enabled) if self.project is not None else False
@@ -2026,7 +2088,11 @@ class MainWindow(QMainWindow):
             self.display_view._sync_duet_controls()
             self.display_view.canvas.update()
         self.wiping_view._sync_style_combo()
-        self.finishing_view.set_project(self.project, reset_state=False)
+        self.finishing_view.set_project(
+            self.project,
+            reset_state=False,
+            source_mjkp_path=self._source_mjkp_path,
+        )
         self.wiping_view.canvas.update()
         if self.preview_win.isVisible():
             self.preview_win.canvas.update()
@@ -2245,11 +2311,15 @@ class MainWindow(QMainWindow):
         if self.project is None:
             if self.tap_sync_view.draft.pages:
                 ok = self.tap_sync_view.save_draft()
-                if ok and self.tap_sync_view.source_kbp_path is not None and self.audio.vocal_path:
-                    self._save_vocal_stem_for_project(
-                        self.tap_sync_view.source_kbp_path,
-                        self.audio.vocal_path,
-                        audio_path=self.audio.main_path,
+                if ok:
+                    if self.tap_sync_view.source_kbp_path is not None and self.audio.vocal_path:
+                        self._save_vocal_stem_for_project(
+                            self.tap_sync_view.source_kbp_path,
+                            self.audio.vocal_path,
+                            audio_path=self.audio.main_path,
+                        )
+                    self._watch_project_file(
+                        self.tap_sync_view.draft_file_path or self.tap_sync_view.source_kbp_path
                     )
                 self._refresh_actions()
                 return ok
@@ -2257,16 +2327,32 @@ class MainWindow(QMainWindow):
         if self.project.source_path is None:
             if self._source_mjkp_path is not None:
                 self.project.header.ensure_default_comments()
+                sib_kbp = self._source_mjkp_path.with_suffix(".kbp")
+                sib_existed = sib_kbp.is_file()
                 try:
                     self._write_synced_mjkp(self._source_mjkp_path)
+                    if sib_existed:
+                        self.project.save(sib_kbp)
+                        self.project.source_path = None
+                        if self.audio.vocal_path:
+                            self._save_vocal_stem_for_project(
+                                sib_kbp,
+                                self.audio.vocal_path,
+                                audio_path=self.audio.main_path,
+                            )
                 except OSError as exc:
+                    self.project.source_path = None
                     QMessageBox.critical(self, "Save Failed", f"Could not save project file:\n{exc}")
                     return False
                 self._watch_project_file(self._source_mjkp_path)
                 register_saved_project(self._source_mjkp_path)
                 self.history.mark_saved()
                 self._sync_tap_view_from_project(locked=True, reason="Sync saved")
-                self.finishing_view.set_project(self.project, reset_state=False)
+                self.finishing_view.set_project(
+                    self.project,
+                    reset_state=False,
+                    source_mjkp_path=self._source_mjkp_path,
+                )
                 self._refresh_actions()
                 self.statusBar().showMessage(f"Saved {self._source_mjkp_path.name}", 3500)
                 return True
@@ -2434,17 +2520,20 @@ class MainWindow(QMainWindow):
                 vocal_override = str(self.audio.vocal_path) if self.audio.vocal_path else None
                 # Reset dirty state so open_kbp/open_mjkp does not prompt twice
                 self.history.mark_saved()
+                self.tap_sync_view.mark_clean()
                 if path.suffix.lower() == ".mjkp":
                     self.open_mjkp(
                         path,
                         main_audio_override=main_override,
                         vocal_stem_override=vocal_override,
+                        replace_current=True,
                     )
                 else:
                     self.open_kbp(
                         path,
                         main_audio_override=main_override,
                         vocal_stem_override=vocal_override,
+                        replace_current=True,
                     )
                 self.statusBar().showMessage(f"Reloaded {path.name} from disk", 4500)
         finally:

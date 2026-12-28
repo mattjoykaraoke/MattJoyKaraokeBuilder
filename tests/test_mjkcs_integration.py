@@ -249,3 +249,273 @@ def test_three_way_audio_sources_and_cli_audio_source_flag(tmp_path: Path) -> No
     finally:
         win.finishing_view.shutdown()
         win.close()
+
+
+def test_unsynced_mjkp_watched_and_reloads_in_place_when_externally_synced(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from kbp_editor.tap_sync import TapSyncDraft
+
+    _ensure_qapp()
+    kbp_sample = _make_sample_kbp(tmp_path)
+    synced_kbp_text = kbp_sample.read_text(encoding="utf-8")
+    kbp_sample.unlink()
+
+    mjkp_path = tmp_path / "Artist - Song.mjkp"
+    draft = TapSyncDraft.from_lyrics_text("Hel/lo world")
+    draft.artist = "Artist"
+    draft.title = "Song"
+    draft.save_json(mjkp_path)
+
+    win = MainWindow(initial_file=str(mjkp_path))
+    win._skip_close_confirm = True
+    try:
+        assert win._tabs.currentWidget() is win.tap_sync_view
+        assert win._watched_project_path == mjkp_path
+        assert win.project is None
+
+        # Externally sync the .mjkp (like Matt Joy Lyric Sync does)
+        raw = json.loads(mjkp_path.read_text(encoding="utf-8"))
+        raw["synced_kbp_text"] = synced_kbp_text
+        mjkp_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        st = mjkp_path.stat()
+        os.utime(mjkp_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        launched_new = []
+        monkeypatch.setattr(win, "_launch_new_window", lambda p: launched_new.append(p) or True)
+
+        def _click_reload(self):
+            for btn in self.buttons():
+                if btn.text() == "&Reload":
+                    self._clicked = btn
+                    return 0
+            return 0
+
+        monkeypatch.setattr("kbp_editor.ui.main_window.QMessageBox.exec", _click_reload)
+        monkeypatch.setattr(
+            "kbp_editor.ui.main_window.QMessageBox.clickedButton",
+            lambda self: getattr(self, "_clicked", None),
+        )
+
+        win._check_watched_project_file()
+        assert launched_new == []
+        assert win._tabs.currentWidget() is win.wiping_view
+        assert win.project is not None
+        assert win.project.source_path is None
+        assert win._source_mjkp_path == mjkp_path
+        assert win._watched_project_path == mjkp_path
+    finally:
+        win.tap_sync_view.mark_clean()
+        win.finishing_view.shutdown()
+        win.close()
+
+
+def test_synced_mjkp_with_existing_sibling_kbp_updates_both_and_stays_mjkp_anchored(
+    tmp_path: Path,
+) -> None:
+    from kbp_editor.tap_sync import TapSyncDraft
+
+    _ensure_qapp()
+    kbp_path = _make_sample_kbp(tmp_path)
+    mjkp_path = tmp_path / "Artist - Song.mjkp"
+    orig_proj = KbpProject.load(kbp_path)
+    draft = TapSyncDraft.from_kbp_project(orig_proj)
+    draft.save_json(mjkp_path)
+
+    win = MainWindow(initial_file=str(mjkp_path))
+    win._skip_close_confirm = True
+    try:
+        assert win._source_mjkp_path == mjkp_path
+        assert win.project is not None
+        assert win.project.source_path is None
+        assert win._watched_project_path == mjkp_path
+        assert mjkp_path.name in win.windowTitle()
+
+        # Modify title and save -> must update BOTH .mjkp and existing sibling .kbp
+        win.project.header.set_title("Updated Title")
+        assert win.save_kbp() is True
+        assert win.project.source_path is None
+        assert win._source_mjkp_path == mjkp_path
+        assert mjkp_path.name in win.windowTitle()
+
+        reloaded_kbp = KbpProject.load(kbp_path)
+        reloaded_mjkp = TapSyncDraft.load_json(mjkp_path).to_synced_kbp_project()
+        assert reloaded_kbp.header.title == "Updated Title"
+        assert reloaded_mjkp is not None and reloaded_mjkp.header.title == "Updated Title"
+    finally:
+        win.finishing_view.shutdown()
+        win.close()
+
+
+def test_unsynced_mjkp_draft_save_syncs_existing_lyricsv2_sibling_kbp_only(tmp_path: Path) -> None:
+    from kbp_editor.tap_sync import TapSyncDraft
+
+    _ensure_qapp()
+    # Case A: Existing unsynced LYRICSV2 sibling .kbp gets updated
+    mjkp_a = tmp_path / "WithKbp.mjkp"
+    kbp_a = tmp_path / "WithKbp.kbp"
+    draft_a = TapSyncDraft.from_lyrics_text("Old line")
+    draft_a.save_unsynced_kbp(kbp_a)
+    draft_a.save_json(mjkp_a)
+
+    # Case B: Standalone .mjkp (no sibling .kbp) must NOT create a .kbp
+    mjkp_b = tmp_path / "Standalone.mjkp"
+    kbp_b = tmp_path / "Standalone.kbp"
+    draft_b = TapSyncDraft.from_lyrics_text("Solo line")
+    draft_b.save_json(mjkp_b)
+
+    win = MainWindow()
+    win._skip_close_confirm = True
+    try:
+        assert win.open_mjkp(mjkp_a) is True
+        win.tap_sync_view.draft.pages[0].lines[0].syllables[0].text = "New "
+        assert win.save_kbp() is True
+        assert "New line" in kbp_a.read_text(encoding="utf-8")
+        assert "LYRICSV2" in kbp_a.read_text(encoding="utf-8")
+        assert win._watched_project_path == mjkp_a
+    finally:
+        win.tap_sync_view.mark_clean()
+        win.finishing_view.shutdown()
+        win.close()
+
+    win2 = MainWindow()
+    win2._skip_close_confirm = True
+    try:
+        assert win2.open_mjkp(mjkp_b) is True
+        win2.tap_sync_view.draft.pages[0].lines[0].syllables[0].text = "Solo edited"
+        assert win2.save_kbp() is True
+        assert not kbp_b.exists()
+        assert win2._watched_project_path == mjkp_b
+    finally:
+        win2.tap_sync_view.mark_clean()
+        win2.finishing_view.shutdown()
+        win2.close()
+
+
+def test_finishing_view_shows_mjkp_banner_and_ass_output(tmp_path: Path) -> None:
+    from kbp_editor.tap_sync import TapSyncDraft
+
+    _ensure_qapp()
+    kbp_sample = _make_sample_kbp(tmp_path)
+    proj = KbpProject.load(kbp_sample)
+    kbp_sample.unlink()
+    mjkp_path = tmp_path / "Artist - Song.mjkp"
+    TapSyncDraft.from_kbp_project(proj).save_json(mjkp_path)
+
+    win = MainWindow(initial_file=str(mjkp_path), initial_tab="finishing")
+    win._skip_close_confirm = True
+    try:
+        assert win._tabs.currentWidget() is win.finishing_view
+        assert win.finishing_view._effective_project_path() == mjkp_path
+        expected_ass = mjkp_path.with_suffix(".ass")
+        assert f"Auto-saves {mjkp_path.name}" in win.finishing_view._source_lbl.text()
+        assert str(expected_ass) in win.finishing_view._source_lbl.text()
+        assert win.finishing_view._target_ass_path_for_recall() == expected_ass
+    finally:
+        win.finishing_view.shutdown()
+        win.close()
+
+
+def _make_synced_draft(text: str = "Hel/lo world", artist: str = "Artist", title: str = "Song"):
+    from kbp_editor.tap_sync import TapSyncDraft
+
+    draft = TapSyncDraft.from_lyrics_text(text)
+    draft.artist = artist
+    draft.title = title
+    t = 100
+    for page in draft.pages:
+        for line in page.lines:
+            for syl in line.syllables:
+                syl.start_cs = t
+                syl.end_cs = t + 40
+                t += 45
+    return draft
+
+
+def test_tap_sync_dual_buttons_continue_in_mjkb_and_legacy_kbp(tmp_path: Path, monkeypatch) -> None:
+    from kbp_editor.ass_export import convert_kbp_file_to_ass
+    from kbp_editor.tap_sync import TapSyncDraft
+    from kbp_editor.ui import main_window as mw_mod
+
+    _ensure_qapp()
+
+    # 1) Standalone unsynced .mjkp -> Continue in MJKB saves in place, no .kbp created, .ass exports cleanly
+    mjkp_a = tmp_path / "Solo.mjkp"
+    kbp_a = tmp_path / "Solo.kbp"
+    _make_synced_draft().save_json(mjkp_a)
+
+    dialog_calls = []
+    monkeypatch.setattr(
+        mw_mod.QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *a, **kw: (dialog_calls.append(a), ("", ""))[1]),
+    )
+
+    win = MainWindow(initial_file=str(mjkp_a))
+    win._skip_close_confirm = True
+    try:
+        tsv = win.tap_sync_view
+        assert tsv._build_mjkp_btn.text() == "Continue in MJKB →"
+        assert tsv._build_btn.text() == "Build .kbp (Legacy) →"
+
+        tsv._build_mjkp()
+        assert dialog_calls == []
+        assert win._tabs.currentWidget() is win.wiping_view
+        assert win._source_mjkp_path == mjkp_a
+        assert win.project is not None and win.project.source_path is None
+        assert not kbp_a.exists()
+
+        saved_draft = TapSyncDraft.load_json(mjkp_a)
+        assert saved_draft.synced_kbp_text and "PAGEV2" in saved_draft.synced_kbp_text
+
+        ass_out = tmp_path / "Solo.ass"
+        convert_kbp_file_to_ass(mjkp_a, ass_out)
+        assert ass_out.is_file()
+        assert "[Script Info]" in ass_out.read_text(encoding="utf-8-sig")
+    finally:
+        win.tap_sync_view.mark_clean()
+        win.finishing_view.shutdown()
+        win.close()
+
+    # 2) Existing sibling .kbp -> Continue in MJKB updates BOTH .mjkp and sibling .kbp
+    mjkp_b = tmp_path / "Both.mjkp"
+    kbp_b = tmp_path / "Both.kbp"
+    draft_b = _make_synced_draft("Sin/ging a/long")
+    draft_b.save_unsynced_kbp(kbp_b)
+    draft_b.save_json(mjkp_b)
+
+    win2 = MainWindow(initial_file=str(mjkp_b))
+    win2._skip_close_confirm = True
+    try:
+        win2.tap_sync_view._build_mjkp()
+        assert "PAGEV2" in TapSyncDraft.load_json(mjkp_b).synced_kbp_text
+        assert "PAGEV2" in kbp_b.read_text(encoding="utf-8")
+    finally:
+        win2.tap_sync_view.mark_clean()
+        win2.finishing_view.shutdown()
+        win2.close()
+
+    # 3) Build .kbp (Legacy) still prompts for *.kbp and saves a legacy .kbp
+    mjkp_c = tmp_path / "Legacy.mjkp"
+    kbp_c = tmp_path / "LegacyOut.kbp"
+    _make_synced_draft().save_json(mjkp_c)
+    legacy_calls = []
+
+    def _fake_save(_parent, _title, default_target, flt):
+        legacy_calls.append((default_target, flt))
+        return (str(kbp_c), flt)
+
+    monkeypatch.setattr(mw_mod.QFileDialog, "getSaveFileName", staticmethod(_fake_save))
+
+    win3 = MainWindow(initial_file=str(mjkp_c))
+    win3._skip_close_confirm = True
+    try:
+        win3.tap_sync_view._build_kbp()
+        assert len(legacy_calls) == 1
+        assert "*.kbp" in legacy_calls[0][1]
+        assert kbp_c.is_file()
+        assert "PAGEV2" in kbp_c.read_text(encoding="utf-8")
+    finally:
+        win3.tap_sync_view.mark_clean()
+        win3.finishing_view.shutdown()
+        win3.close()

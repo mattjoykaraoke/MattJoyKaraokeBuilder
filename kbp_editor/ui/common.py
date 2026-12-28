@@ -472,7 +472,9 @@ class WaveformTileCache:
         )
         if need_rebuild:
             tile_w = min(max(width * 3, 1200), max(width, 6000))
-            tile_start = scroll_left_cs - span_cs * 0.75
+            max_left_px = max(0.0, float(tile_w - width) * 0.5)
+            left_pad_px = min(float(width) * 0.75, max_left_px)
+            tile_start = scroll_left_cs - left_pad_px / max(1e-6, px_per_cs)
             pm = QPixmap(max(1, int(round(tile_w * dpr))), max(1, int(round(height * dpr))))
             pm.setDevicePixelRatio(dpr)
             pm.fill(QColor(15, 17, 22))

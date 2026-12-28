@@ -29,7 +29,7 @@ class _PcmStreamDevice(QIODevice):
         self.frame_bytes: int = self.channels * 2
         self.pos_bytes: int = 0
         self.eof: bool = False
-        self.open(QIODevice.OpenModeFlag.ReadOnly)
+        self.open(QIODevice.OpenModeFlag.ReadOnly | QIODevice.OpenModeFlag.Unbuffered)
 
     @property
     def duration_ms(self) -> float:
@@ -243,6 +243,8 @@ class AudioEngine(QObject):
         self._pcm_hw_pos_ms: float = 0.0
         self._pcm_hw_wall: float = 0.0
         self._pcm_duration_ms: float = 0.0
+        self._pcm_play_wall: float = 0.0
+        self._pcm_prefill_ms: Optional[float] = None
 
         # Low-latency scrub audio output
         self.scrub_audio_enabled: bool = False
@@ -457,6 +459,10 @@ class AudioEngine(QObject):
         self.waveform_loaded.emit()
         return True
 
+    def _pause_media_player_if_playing(self) -> None:
+        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.pause()
+
     def set_active_source(self, source: str) -> bool:
         src = source.strip().lower()
         if src not in ("main", "instrumental", "vocal"):
@@ -473,21 +479,22 @@ class AudioEngine(QObject):
             self._ensure_pcm_sink(wf)
         self._reanchor(pos_ms)
         if was_playing:
-            if self._can_use_pcm() and self._start_pcm_at(pos_ms):
-                self._player.pause()
-                if not self._poll_timer.isActive():
-                    self._poll_timer.start()
-            else:
-                self._stop_pcm()
-                target_int = int(round(pos_ms))
-                self._pending_media_seek_ms = target_int
-                self._seek_target_ms = float(target_int)
-                self._seek_guard_until = time.perf_counter() + 0.35
-                self._awaiting_audio_start = True
-                self._play_start_wall = time.perf_counter()
-                self._play_start_pos_ms = pos_ms
-                self._player.setPosition(target_int)
-                self._player.play()
+            if self._can_use_pcm():
+                self._pause_media_player_if_playing()
+                if self._start_pcm_at(pos_ms):
+                    if not self._poll_timer.isActive():
+                        self._poll_timer.start()
+                    return True
+            self._stop_pcm()
+            target_int = int(round(pos_ms))
+            self._pending_media_seek_ms = target_int
+            self._seek_target_ms = float(target_int)
+            self._seek_guard_until = time.perf_counter() + 0.35
+            self._awaiting_audio_start = True
+            self._play_start_wall = time.perf_counter()
+            self._play_start_pos_ms = pos_ms
+            self._player.setPosition(target_int)
+            self._player.play()
         return True
 
     @property
@@ -636,15 +643,12 @@ class AudioEngine(QObject):
         try:
             actual_start_ms = self._pcm_stream.seek_ms(pos_ms)
             self._pcm_sink.setVolume(self._output.volume())
-            # Reset hardware buffer so stale pre-pause/pre-seek audio never bleeds on resume/seek
-            if self._pcm_active or abs(actual_start_ms - self._pcm_hw_pos_ms) > 1.0:
-                self._pcm_sink.reset()
-                self._pcm_sink.start(self._pcm_stream)
-                if self._pcm_sink.error() != _QtAudio.Error.NoError or self._pcm_sink.state() == _QtAudio.State.StoppedState:
-                    self._teardown_pcm()
-                    return False
-            else:
-                self._pcm_sink.resume()
+            # Always reset hardware buffer so stale pre-pause/pre-seek audio never bleeds on resume/seek
+            self._pcm_sink.reset()
+            self._pcm_sink.start(self._pcm_stream)
+            if self._pcm_sink.error() != _QtAudio.Error.NoError or self._pcm_sink.state() == _QtAudio.State.StoppedState:
+                self._teardown_pcm()
+                return False
             self._pcm_base_processed_us = int(self._pcm_sink.processedUSecs())
 
             now = time.perf_counter()
@@ -652,6 +656,8 @@ class AudioEngine(QObject):
             self._pcm_start_ms = actual_start_ms
             self._pcm_hw_pos_ms = actual_start_ms
             self._pcm_hw_wall = now
+            self._pcm_play_wall = now
+            self._pcm_prefill_ms = None
             self._pcm_duration_ms = self._pcm_stream.duration_ms
             self._reanchor(actual_start_ms)
             self._awaiting_audio_start = False
@@ -815,10 +821,11 @@ class AudioEngine(QObject):
         self._player.setPlaybackRate(self._rate)
         if was_playing:
             if self._can_use_pcm():
-                if not self._pcm_active and self._start_pcm_at(cur_ms):
-                    self._player.pause()
-                    if not self._poll_timer.isActive():
-                        self._poll_timer.start()
+                if not self._pcm_active:
+                    self._pause_media_player_if_playing()
+                    if self._start_pcm_at(cur_ms):
+                        if not self._poll_timer.isActive():
+                            self._poll_timer.start()
             elif self._pcm_active:
                 self._stop_pcm()
                 if not self._player.source().isEmpty():
@@ -837,11 +844,12 @@ class AudioEngine(QObject):
         # Ensure any debounced scrub position is committed before play starts
         self._seek_debounce_timer.stop()
         self._pending_seek_ms = None
-        if self._can_use_pcm() and self._start_pcm_at(cur_ms):
-            self._player.pause()
-            self._poll_timer.start()
-            self.state_changed.emit(True)
-            return
+        if self._can_use_pcm():
+            self._pause_media_player_if_playing()
+            if self._start_pcm_at(cur_ms):
+                self._poll_timer.start()
+                self.state_changed.emit(True)
+                return
         self._stop_pcm()
         target_int = int(round(cur_ms))
         self._seek_target_ms = cur_ms
@@ -871,7 +879,7 @@ class AudioEngine(QObject):
         self._awaiting_audio_start = False
         if was_pcm:
             self._stop_pcm()
-        self._player.pause()
+        self._pause_media_player_if_playing()
         self._poll_timer.stop()
         self._reanchor(cur_ms)
         if was_pcm or was_silent_playing:
@@ -891,11 +899,12 @@ class AudioEngine(QObject):
         safe_end = max(safe_start + 1, int(end_cs))
         self._stop_at_cs = float(safe_end)
         pos_ms = float(safe_start * 10)
-        if self._can_use_pcm() and self._start_pcm_at(pos_ms):
-            self._player.pause()
-            self._poll_timer.start()
-            self.state_changed.emit(True)
-            return
+        if self._can_use_pcm():
+            self._pause_media_player_if_playing()
+            if self._start_pcm_at(pos_ms):
+                self._poll_timer.start()
+                self.state_changed.emit(True)
+                return
         self._stop_pcm()
         self._seek_target_ms = pos_ms
         self._seek_guard_until = time.perf_counter() + 0.22
@@ -916,13 +925,22 @@ class AudioEngine(QObject):
         self._last_tick_wall = now
 
         if self._pcm_active and self._pcm_sink is not None:
-            delta_ms = max(0.0, (self._pcm_sink.processedUSecs() - self._pcm_base_processed_us) / 1000.0)
+            raw_delta_ms = max(0.0, (self._pcm_sink.processedUSecs() - self._pcm_base_processed_us) / 1000.0)
+            wall_elapsed_ms = max(0.0, (now - self._pcm_play_wall) * 1000.0)
+            if raw_delta_ms > 0.0:
+                lead_ms = max(0.0, min(60.0, raw_delta_ms - wall_elapsed_ms))
+                if self._pcm_prefill_ms is None:
+                    self._pcm_prefill_ms = lead_ms
+                elif wall_elapsed_ms < 120.0:
+                    self._pcm_prefill_ms = min(self._pcm_prefill_ms, lead_ms)
+            prefill_ms = self._pcm_prefill_ms if self._pcm_prefill_ms is not None else 0.0
+            delta_ms = max(0.0, raw_delta_ms - prefill_ms)
             hw_ms = self._pcm_start_ms + delta_ms
             if hw_ms > self._pcm_hw_pos_ms + 0.05:
                 self._pcm_hw_pos_ms = hw_ms
                 self._pcm_hw_wall = now
             # Smoothly interpolate between ~10 ms hardware audio buffer ticks
-            interp_ms = self._pcm_hw_pos_ms + min(25.0, (now - self._pcm_hw_wall) * 1000.0)
+            interp_ms = self._pcm_hw_pos_ms + min(15.0, (now - self._pcm_hw_wall) * 1000.0)
             self._clock_ms = max(self._clock_ms, min(self._pcm_duration_ms, interp_ms))
             cs = self._clock_ms / 10.0
 

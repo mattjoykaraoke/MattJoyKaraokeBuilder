@@ -66,6 +66,7 @@ class PreviewCanvas(QWidget):
         # Tight bounding-box LRU cache: key -> (unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, outline_pad_w)
         self._line_cache: OrderedDict[Tuple, Tuple[QPixmap, QPixmap, float, float, float, List[float], float]] = OrderedDict()
         self._line_overflow_flags: Dict[Tuple, Tuple[bool, bool, bool]] = {}
+        self._line_wipe_ends: Dict[Tuple, List[float]] = {}
         self._hud_font = QFont("Consolas")
         self._hud_font.setPixelSize(28)
         self._hud_fm = QFontMetricsF(self._hud_font)
@@ -86,12 +87,14 @@ class PreviewCanvas(QWidget):
     def invalidate_cache(self) -> None:
         self._line_cache.clear()
         self._line_overflow_flags.clear()
+        self._line_wipe_ends.clear()
         self.update()
 
     def set_project(self, project: Optional[KbpProject]) -> None:
         self._project = project
         self._line_cache.clear()
         self._line_overflow_flags.clear()
+        self._line_wipe_ends.clear()
         self.update()
 
     def set_static_page(
@@ -109,6 +112,7 @@ class PreviewCanvas(QWidget):
     def resizeEvent(self, event) -> None:
         self._line_cache.clear()
         self._line_overflow_flags.clear()
+        self._line_wipe_ends.clear()
         super().resizeEvent(event)
 
     def set_time_cs(self, cs: float) -> None:
@@ -213,11 +217,13 @@ class PreviewCanvas(QWidget):
         if cached is not None:
             self._line_cache.move_to_end(key)
             self._last_render_flags = self._line_overflow_flags.get(key, (False, False, False))
+            self._last_syl_wipe_ends = self._line_wipe_ends.get(key, cached[5])
             return cached
 
         while len(self._line_cache) >= 64:
             old_key, _ = self._line_cache.popitem(last=False)
             self._line_overflow_flags.pop(old_key, None)
+            self._line_wipe_ends.pop(old_key, None)
 
         margin_l, margin_r, margin_t, _line_spacing = header.margins
         safe_x_left, safe_x_right, usable_w = video_safe_bounds(header)
@@ -299,18 +305,29 @@ class PreviewCanvas(QWidget):
         x_start_w = offset_x + x_start * scale
         # Use cumulative prefix advances so kerning matches the drawn QPainterPath exactly
         syl_end_xs_w: List[float] = []
+        syl_wipe_end_xs_w: List[float] = []
         prefix_len = 0
         for s_txt in syl_texts:
             t_disp = s_txt.upper() if style.uppercase == "U" else s_txt
+            trimmed = t_disp.rstrip()
+            ink_prefix_len = prefix_len + len(trimmed)
             prefix_len += len(t_disp)
-            syl_end_xs_w.append(x_start_w + fm.horizontalAdvance(full_text[:prefix_len]) * scale)
+            end_x_w = x_start_w + fm.horizontalAdvance(full_text[:prefix_len]) * scale
+            syl_end_xs_w.append(end_x_w)
+            if len(trimmed) < len(t_disp):
+                ink_end_x_w = x_start_w + fm.horizontalAdvance(full_text[:ink_prefix_len]) * scale
+                syl_wipe_end_xs_w.append(0.5 * (ink_end_x_w + end_x_w))
+            else:
+                syl_wipe_end_xs_w.append(end_x_w)
 
         outline_pad_w = (outline_w + 2.0) * scale
         result = (unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, outline_pad_w)
         self._line_cache[key] = result
         flags = (is_h_overflow, is_v_top, is_v_bot)
         self._line_overflow_flags[key] = flags
+        self._line_wipe_ends[key] = syl_wipe_end_xs_w
         self._last_render_flags = flags
+        self._last_syl_wipe_ends = syl_wipe_end_xs_w
         return result
 
     def _format_hud_text(self, page_num: Optional[int], any_overflow: bool) -> Tuple[str, bool]:
@@ -355,15 +372,16 @@ class PreviewCanvas(QWidget):
             painter.fillRect(bg_rect, QColor(14, 18, 28))
 
         page_num, active_lines = self._active_lines_at(self._time_cs)
-        rendered_lines: List[Tuple[Line, QPixmap, QPixmap, float, float, float, List[float], float]] = []
+        rendered_lines: List[Tuple[Line, QPixmap, QPixmap, float, float, float, List[float], List[float]]] = []
         any_h_overflow = False
         any_v_overflow_top = False
         any_v_overflow_bottom = False
         if active_proj and active_lines:
             for row_idx, line, page_ignored in active_lines:
-                unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, outline_pad_w = self._get_line_render(
+                unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, _outline_pad_w = self._get_line_render(
                     line, row_idx, w, h, scale, offset_x, offset_y, dpr
                 )
+                syl_wipe_end_xs_w = getattr(self, "_last_syl_wipe_ends", syl_end_xs_w)
                 h_over, v_top, v_bot = getattr(self, "_last_render_flags", (False, False, False))
                 if not page_ignored:
                     if h_over:
@@ -372,7 +390,7 @@ class PreviewCanvas(QWidget):
                         any_v_overflow_top = True
                     if v_bot:
                         any_v_overflow_bottom = True
-                rendered_lines.append((line, unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, outline_pad_w))
+                rendered_lines.append((line, unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, syl_wipe_end_xs_w))
         any_overflow = any_h_overflow or any_v_overflow_top or any_v_overflow_bottom
         any_v_overflow = any_v_overflow_top or any_v_overflow_bottom
 
@@ -415,7 +433,7 @@ class PreviewCanvas(QWidget):
             painter.drawLine(0, int(round(safe_y_bottom)), int(LOGICAL_W), int(round(safe_y_bottom)))
             painter.restore()
 
-        for line, unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, outline_pad_w in rendered_lines:
+        for line, unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, syl_wipe_end_xs_w in rendered_lines:
             painter.drawPixmap(QPoint(int(round(draw_x_w)), int(round(draw_y_w))), unwiped_pm)
 
             # Fixed-text lines (lowercase style in KBP) never wipe
@@ -425,19 +443,17 @@ class PreviewCanvas(QWidget):
             # Compute wipe pixel X in widget space using cumulative prefix advances
             wipe_x_w = x_start_w
             prev_x_w = x_start_w
-            for syl, end_x_w in zip(line.syllables, syl_end_xs_w):
+            for syl, end_x_w, wipe_end_x_w in zip(line.syllables, syl_end_xs_w, syl_wipe_end_xs_w):
                 if self._time_cs >= syl.end:
-                    wipe_x_w = end_x_w
+                    wipe_x_w = max(wipe_x_w, wipe_end_x_w)
                 elif self._time_cs > syl.start and syl.end > syl.start:
                     frac = (self._time_cs - syl.start) / float(syl.end - syl.start)
-                    wipe_x_w = max(wipe_x_w, prev_x_w + (end_x_w - prev_x_w) * frac)
+                    wipe_x_w = max(wipe_x_w, prev_x_w + (wipe_end_x_w - prev_x_w) * frac)
                 prev_x_w = end_x_w
 
             # Fully wiped lines open past the right outline/italic overhang
             if line.syllables and self._time_cs >= line.syllables[-1].end:
                 wipe_x_w = w
-            elif wipe_x_w > x_start_w:
-                wipe_x_w += outline_pad_w
 
             if wipe_x_w > x_start_w:
                 painter.save()
