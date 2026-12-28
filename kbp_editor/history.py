@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import List, Optional
 
-from .model import KbpProject
+from .model import KbpHeader, KbpProject
 
 
 @dataclass
@@ -111,6 +111,11 @@ class HistoryManager:
 
     def mark_dirty(self) -> None:
         self._saved_index = -1
+
+    def update_current_header(self, header: KbpHeader) -> None:
+        """Update the current snapshot's header in place without altering undo index or dirty state."""
+        if 0 <= self._index < len(self._stack):
+            self._stack[self._index].snapshot.header = deepcopy(header)
 
     def undo(self) -> Optional[KbpProject]:
         if not self.can_undo:

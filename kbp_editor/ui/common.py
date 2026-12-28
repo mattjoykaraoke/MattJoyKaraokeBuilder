@@ -186,15 +186,30 @@ def _font_height_to_em_ratio(font_name: str, is_bold: bool, is_italic: bool) -> 
     return ratio
 
 
-def make_video_font(style: KbpStyle, scale: float = 1.0) -> QFont:
+def make_video_font(
+    style: KbpStyle,
+    scale: float = 1.0,
+    *,
+    ass_fontsize_1080: Optional[float] = None,
+    underline: bool = False,
+    strikeout: bool = False,
+) -> QFont:
     """Build a QFont matching the 1080p ASS rendered height (`kbputils.AssConverter`), scaled by `scale`."""
-    ass_h = video_ass_fontsize(style)
+    ass_h = (
+        float(ass_fontsize_1080)
+        if (ass_fontsize_1080 is not None and ass_fontsize_1080 > 0)
+        else video_ass_fontsize(style)
+    )
     ratio = _font_height_to_em_ratio(style.font_name or "Arial", style.is_bold, style.is_italic)
     em_px_1080 = max(20.0, ass_h / ratio)
     font = QFont(style.font_name or "Arial")
     font.setPixelSize(max(10, int(round(em_px_1080 * scale))))
     font.setBold(style.is_bold)
     font.setItalic(style.is_italic)
+    if underline:
+        font.setUnderline(True)
+    if strikeout:
+        font.setStrikeOut(True)
     return font
 
 

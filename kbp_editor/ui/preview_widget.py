@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import math
 from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
@@ -14,11 +15,14 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPainterPathStroker,
     QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import QPushButton, QWidget
 
+from ..ass_outline_wipe import parse_ass_color_rgba
+from ..ass_style_recall import parse_bg_hex_rgba, resolve_snapshot_style_for_letter
 from ..model import KbpProject, Line
 from .common import (
     FALLBACK_PREVIEW_WIPES,
@@ -185,7 +189,94 @@ class PreviewCanvas(QWidget):
             )
             text_alpha = out_alpha = wipe_alpha = wipe_out_alpha = 0
 
+        snap = header.ass_style_snapshot
+        _snap_sname, snap_fields, snap_meta = resolve_snapshot_style_for_letter(
+            snap, st_letter, style.name, header.styles
+        )
+
+        ass_fontsize_1080: Optional[float] = None
+        underline = False
+        strikeout = False
+        outline_w_override: Optional[float] = None
+        shadow_dist = 0.0
+        shadow_rgba: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        shadow_angle = 45.0
+        shadow_3d = False
+        shadow_steps = 10
         outline_wipe_on = bool(getattr(header, "outline_wipe_enabled", False))
+
+        if snap_fields is not None and isinstance(snap, dict):
+            try:
+                play_res_x = max(1, int(snap.get("play_res_x") or 1920))
+            except (TypeError, ValueError):
+                play_res_x = 1920
+            try:
+                play_res_y = max(1, int(snap.get("play_res_y") or 1080))
+            except (TypeError, ValueError):
+                play_res_y = 1080
+            res_scale = min(LOGICAL_W / play_res_x, LOGICAL_H / play_res_y)
+
+            try:
+                raw_fs = float(snap_fields.get("Fontsize", 0) or 0)
+                if raw_fs > 0:
+                    ass_fontsize_1080 = raw_fs * res_scale
+            except (TypeError, ValueError):
+                pass
+            try:
+                underline = int(round(float(snap_fields.get("Underline", 0) or 0))) != 0
+            except (TypeError, ValueError):
+                pass
+            try:
+                strikeout = int(round(float(snap_fields.get("StrikeOut", 0) or 0))) != 0
+            except (TypeError, ValueError):
+                pass
+            try:
+                raw_out = float(snap_fields.get("Outline", 0) or 0)
+                outline_w_override = max(0.0, raw_out * res_scale)
+            except (TypeError, ValueError):
+                pass
+
+            if snap_fields.get("SecondaryColour"):
+                _, _, _, text_alpha = parse_ass_color_rgba(snap_fields.get("SecondaryColour"), (255, 255, 255, text_alpha))
+            if snap_fields.get("OutlineColour"):
+                _, _, _, out_alpha = parse_ass_color_rgba(snap_fields.get("OutlineColour"), (0, 0, 0, out_alpha))
+            if snap_fields.get("PrimaryColour"):
+                _, _, _, wipe_alpha = parse_ass_color_rgba(snap_fields.get("PrimaryColour"), (255, 255, 0, wipe_alpha))
+
+            ow_col_src = (
+                snap_meta.get("outline_wipe_color")
+                if isinstance(snap_meta, dict) and snap_meta.get("outline_wipe_color")
+                else snap_fields.get("OutlineColour")
+            )
+            if ow_col_src:
+                _, _, _, wipe_out_alpha = parse_ass_color_rgba(ow_col_src, (0, 0, 0, wipe_out_alpha))
+
+            if isinstance(snap_meta, dict) and "outline_wipe" in snap_meta:
+                outline_wipe_on = bool(snap_meta["outline_wipe"])
+
+            try:
+                shadow_dist = max(0.0, float(snap_fields.get("Shadow", 0) or 0) * res_scale)
+            except (TypeError, ValueError):
+                shadow_dist = 0.0
+            shadow_rgba = parse_ass_color_rgba(snap_fields.get("BackColour"), (0, 0, 0, 0))
+            if isinstance(snap_meta, dict):
+                try:
+                    shadow_angle = float(snap_meta.get("angle", 45))
+                except (TypeError, ValueError):
+                    shadow_angle = 45.0
+                shadow_3d = bool(snap_meta.get("is_3d", False))
+                try:
+                    shadow_steps = max(1, min(15, int(snap_meta.get("steps", 10))))
+                except (TypeError, ValueError):
+                    shadow_steps = 10
+
+        raw_outline_avg = sum(style.outline_widths) / 4.0
+        outline_w = (
+            outline_w_override
+            if outline_w_override is not None
+            else (0.0 if raw_outline_avg <= 0.0 else max(1.0, raw_outline_avg * VIDEO_ASS_SCALE))
+        )
+
         syl_texts = tuple(s.text.replace("{~}", "/") for s in line.syllables)
         key = (
             syl_texts,
@@ -196,10 +287,18 @@ class PreviewCanvas(QWidget):
             header.margins,
             style.font_name,
             style.font_size,
+            ass_fontsize_1080,
             style.is_bold,
             style.is_italic,
+            underline,
+            strikeout,
             style.uppercase,
-            tuple(style.outline_widths),
+            outline_w,
+            shadow_dist,
+            shadow_rgba,
+            shadow_angle,
+            shadow_3d,
+            shadow_steps,
             text_rgb,
             outline_rgb,
             wipe_rgb,
@@ -229,7 +328,13 @@ class PreviewCanvas(QWidget):
         safe_x_left, safe_x_right, usable_w = video_safe_bounds(header)
         _safe_y_top, safe_y_bottom, _usable_h = video_vertical_safe_bounds(header)
 
-        font = make_video_font(style, scale=1.0)
+        font = make_video_font(
+            style,
+            scale=1.0,
+            ass_fontsize_1080=ass_fontsize_1080,
+            underline=underline,
+            strikeout=strikeout,
+        )
         fm = QFontMetricsF(font)
         raw_full = "".join(syl_texts)
         full_text = raw_full.upper() if style.uppercase == "U" else raw_full
@@ -261,11 +366,22 @@ class PreviewCanvas(QWidget):
 
         text_path = QPainterPath()
         text_path.addText(x_start, baseline_y, font, full_text)
-        raw_outline_avg = sum(style.outline_widths) / 4.0
-        outline_w = 0.0 if raw_outline_avg <= 0.0 else max(1.0, raw_outline_avg * VIDEO_ASS_SCALE)
 
-        # Render tightly around text bounding box (+ outline padding) to cut pixmap RAM >10x
-        pad_logical = outline_w + 4.0
+        shadow_alpha_qt = max(0, min(255, 255 - shadow_rgba[3]))
+        has_shadow = shadow_dist > 0.0 and shadow_alpha_qt > 0
+        shadow_path: Optional[QPainterPath] = None
+        if has_shadow:
+            if outline_w > 0.0:
+                stroker = QPainterPathStroker()
+                stroker.setWidth(outline_w * 2.0)
+                stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+                stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                shadow_path = text_path.united(stroker.createStroke(text_path))
+            else:
+                shadow_path = text_path
+
+        # Render tightly around text bounding box (+ outline & shadow padding) to cut pixmap RAM >10x
+        pad_logical = outline_w + shadow_dist + 4.0
         bbox = text_path.boundingRect().adjusted(-pad_logical, -pad_logical, pad_logical, pad_logical)
         bbox = bbox.intersected(QRectF(0.0, 0.0, LOGICAL_W, LOGICAL_H))
         box_w = max(1.0, bbox.width() * scale)
@@ -283,6 +399,19 @@ class PreviewCanvas(QWidget):
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.scale(scale, scale)
             p.translate(-bbox.left(), -bbox.top())
+            if has_shadow and shadow_path is not None:
+                sh_q = QColor(shadow_rgba[0], shadow_rgba[1], shadow_rgba[2], shadow_alpha_qt)
+                rad = math.radians(shadow_angle)
+                if shadow_3d:
+                    for i in range(shadow_steps, 0, -1):
+                        frac = i / shadow_steps
+                        dx = shadow_dist * frac * math.cos(rad)
+                        dy = shadow_dist * frac * math.sin(rad)
+                        p.fillPath(shadow_path.translated(dx, dy), sh_q)
+                else:
+                    dx = shadow_dist * math.cos(rad)
+                    dy = shadow_dist * math.sin(rad)
+                    p.fillPath(shadow_path.translated(dx, dy), sh_q)
             if outline_w > 0.0 and out_c.alpha() > 0:
                 p.setPen(QPen(out_c, outline_w * 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 p.setBrush(Qt.BrushStyle.NoBrush)
@@ -367,7 +496,29 @@ class PreviewCanvas(QWidget):
         bg_rect = QRectF(offset_x, offset_y, canvas_w, canvas_h)
         if active_proj and self._use_palette_bg:
             bg_rgb = active_proj.header.effective_background_rgb()
-            painter.fillRect(bg_rect, _qcolor(bg_rgb))
+            snap = active_proj.header.ass_style_snapshot
+            bg_hex = str(snap.get("background_hex", "") or "") if isinstance(snap, dict) else ""
+            bg_rgba = parse_bg_hex_rgba(bg_hex)
+            bg_alpha = bg_rgba[3] if bg_rgba is not None else 255
+            if bg_alpha < 255:
+                painter.save()
+                painter.setClipRect(bg_rect)
+                tile = 16
+                c_dark = QColor("#1e232d")
+                c_light = QColor("#28303d")
+                painter.fillRect(bg_rect, c_dark)
+                x0 = int(bg_rect.left())
+                y0 = int(bg_rect.top())
+                x1 = int(math.ceil(bg_rect.right()))
+                y1 = int(math.ceil(bg_rect.bottom()))
+                for ty in range(y0, y1, tile):
+                    row_odd = ((ty - y0) // tile) % 2
+                    for tx in range(x0 + row_odd * tile, x1, tile * 2):
+                        painter.fillRect(tx, ty, tile, tile, c_light)
+                painter.fillRect(bg_rect, QColor(bg_rgb[0], bg_rgb[1], bg_rgb[2], bg_alpha))
+                painter.restore()
+            else:
+                painter.fillRect(bg_rect, _qcolor(bg_rgb))
         else:
             painter.fillRect(bg_rect, QColor(14, 18, 28))
 
@@ -434,10 +585,9 @@ class PreviewCanvas(QWidget):
             painter.restore()
 
         for line, unwiped_pm, wiped_pm, draw_x_w, draw_y_w, x_start_w, syl_end_xs_w, syl_wipe_end_xs_w in rendered_lines:
-            painter.drawPixmap(QPoint(int(round(draw_x_w)), int(round(draw_y_w))), unwiped_pm)
-
             # Fixed-text lines (lowercase style in KBP) never wipe
             if line.is_fixed:
+                painter.drawPixmap(QPoint(int(round(draw_x_w)), int(round(draw_y_w))), unwiped_pm)
                 continue
 
             # Compute wipe pixel X in widget space using cumulative prefix advances
@@ -455,11 +605,19 @@ class PreviewCanvas(QWidget):
             if line.syllables and self._time_cs >= line.syllables[-1].end:
                 wipe_x_w = w
 
+            draw_pt = QPoint(int(round(draw_x_w)), int(round(draw_y_w)))
             if wipe_x_w > x_start_w:
+                if wipe_x_w < w:
+                    painter.save()
+                    painter.setClipRect(QRectF(wipe_x_w, 0.0, max(0.0, w - wipe_x_w), h))
+                    painter.drawPixmap(draw_pt, unwiped_pm)
+                    painter.restore()
                 painter.save()
                 painter.setClipRect(QRectF(0.0, 0.0, wipe_x_w, h))
-                painter.drawPixmap(QPoint(int(round(draw_x_w)), int(round(draw_y_w))), wiped_pm)
+                painter.drawPixmap(draw_pt, wiped_pm)
                 painter.restore()
+            else:
+                painter.drawPixmap(draw_pt, unwiped_pm)
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)

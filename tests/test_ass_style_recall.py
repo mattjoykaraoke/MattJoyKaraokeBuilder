@@ -392,3 +392,375 @@ def test_rebake_invokes_chromalyric_cli_when_needed(tmp_path: Path, monkeypatch)
     assert "--out" in called_cmds[0]
     assert (tmp_path / "rebake.ass.bak").is_file()
     assert "goodbye" in ass_path.read_text(encoding="utf-8-sig")
+
+
+def _simulate_chromalyric_full_edit(
+    ass_path: Path,
+    *,
+    bg_hex: str = "#80112233",
+    font: str = "Impact",
+    fontsize: str = "112",
+    primary: str = "&H008000FF",
+    secondary: str = "&H201E140A",
+    outline: str = "&H003C3228",
+    back: str = "&H805A5046",
+    bold: str = "0",
+    italic: str = "-1",
+    outline_w: str = "4",
+    shadow: str = "6",
+    is_3d: bool = True,
+    steps: int = 8,
+    angle: int = 135,
+    outline_wipe: bool = True,
+    outline_wipe_color: str = "&H0000FF00",
+) -> str:
+    text = ass_path.read_text(encoding="utf-8-sig")
+    lines = text.replace("\r\n", "\n").split("\n")
+    section = ""
+    fmt_cols: list[str] = []
+    meta_dict: dict[str, dict[str, object]] = {}
+    out_lines: list[str] = []
+
+    for ln in lines:
+        s = ln.strip()
+        low = s.lower()
+        if low.startswith("; kbputils_background_1.0 color:") or low.startswith("; chromalyric_style_meta:"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip().lower()
+            out_lines.append(ln)
+            continue
+        if section in ("v4+ styles", "v4 styles"):
+            if low.startswith("format:"):
+                fmt_cols = [c.strip() for c in s.split(":", 1)[1].split(",") if c.strip()]
+                out_lines.append(ln)
+                continue
+            if low.startswith("style:") and fmt_cols:
+                vals = [v.strip() for v in s.split(":", 1)[1].lstrip().split(",")]
+                row = dict(zip(fmt_cols, vals))
+                row["Fontname"] = font
+                row["Fontsize"] = fontsize
+                row["PrimaryColour"] = primary
+                row["SecondaryColour"] = secondary
+                row["OutlineColour"] = outline
+                row["BackColour"] = back
+                row["Bold"] = bold
+                row["Italic"] = italic
+                row["Outline"] = outline_w
+                row["Shadow"] = shadow
+                name = row.get("Name", "")
+                if name and not name.endswith("_fixed"):
+                    meta_dict[name] = {
+                        "angle": angle,
+                        "is_3d": is_3d,
+                        "steps": steps,
+                        "outline_wipe": outline_wipe,
+                        "outline_wipe_color": outline_wipe_color,
+                    }
+                out_lines.append("Style: " + ",".join(row.get(c, "") for c in fmt_cols))
+                continue
+        out_lines.append(ln)
+
+    if meta_dict:
+        out_lines.append(f"; chromalyric_style_meta: {json.dumps(meta_dict, separators=(',', ':'))}")
+    out_lines.append(f"; kbputils_background_1.0 color: {bg_hex}")
+    final_text = "\n".join(out_lines)
+    ass_path.write_text(final_text, encoding="utf-8")
+    return final_text
+
+
+def test_8digit_bg_and_full_typography_outline_shadow_sync(tmp_path: Path) -> None:
+    proj = _make_sample_project(word="alpha")
+    ass_path = tmp_path / "full.ass"
+    convert_project_to_ass(proj, ass_path)
+
+    _simulate_chromalyric_full_edit(ass_path, bg_hex="#80112233")
+    snap = extract_ass_style_snapshot(ass_path)
+    assert snap is not None
+    assert snap["background_hex"] == "#80112233"
+    assert snap["play_res_x"] == 1920
+    assert snap["play_res_y"] == 1080
+
+    sync_snapshot_into_kbp_header(proj.header, snap)
+    assert proj.header.extended_palette.enabled is True
+    assert proj.header.extended_palette.background_rgb == (0x11, 0x22, 0x33)
+    assert proj.header.outline_wipe_enabled is True
+
+    st_a = proj.header.get_style("A")
+    assert st_a.font_name == "Impact"
+    assert st_a.font_size == 16  # round(112 / (5.0 * 1.4)) == 16
+    assert st_a.font_style == "I"
+    assert st_a.outline_widths == (1, 1, 1, 1)  # round(4 / 5.0) == 1
+    assert st_a.shadow_offset == (1, 1)  # round(abs(6 * cos/sin(135°)) / 5.0) == 1
+
+    # Verify raw_lines were updated with the recalled font/outline/shadow
+    raw_joined = "\n".join(proj.header.raw_lines)
+    assert "Impact,16,I," in raw_joined
+    assert "1,1,1,1,1,1," in raw_joined
+
+    # Transplant keeps 8-digit #AARRGGBB verbatim
+    fresh_path = tmp_path / "fresh.ass"
+    convert_project_to_ass(_make_sample_project(word="beta"), fresh_path)
+    transplanted, ok = transplant_ass_style_snapshot_to_text(fresh_path.read_text(encoding="utf-8-sig"), snap)
+    assert ok is True
+    assert "; kbputils_background_1.0 color: #80112233" in transplanted
+
+    # Also verify fully transparent #00000000 background round-trips cleanly
+    _simulate_chromalyric_full_edit(ass_path, bg_hex="#00000000")
+    snap_zero = extract_ass_style_snapshot(ass_path)
+    assert snap_zero is not None
+    assert snap_zero["background_hex"] == "#00000000"
+    transplanted_zero, ok_zero = transplant_ass_style_snapshot_to_text(
+        fresh_path.read_text(encoding="utf-8-sig"), snap_zero
+    )
+    assert ok_zero is True
+    assert "; kbputils_background_1.0 color: #00000000" in transplanted_zero
+
+
+def test_non_stylenn_style_names_fallback(tmp_path: Path) -> None:
+    proj = _make_sample_project(style_name_a="Vocalist")
+    ass_path = tmp_path / "custom_names.ass"
+    ass_path.write_text(
+        "\n".join(
+            [
+                "[Script Info]",
+                "ScriptType: v4.00+",
+                "PlayResX: 1920",
+                "PlayResY: 1080",
+                "; kbputils_background_1.0 color: #102030",
+                "",
+                "[V4+ Styles]",
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+                "Style: Lead,Georgia,98,&H0000AAFF,&H00F0F0F0,&H00111111,&H00000000,0,-1,0,0,100,100,0,0,1,5,0,2,10,10,10,1",
+                "Style: Harmony,Tahoma,84,&H00FF00AA,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,0,2,10,10,10,1",
+                "",
+                "[Events]",
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+                "Dialogue: 0,0:00:01.00,0:00:03.00,Lead,,0,0,0,,Hello world",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    snap = extract_ass_style_snapshot(ass_path)
+    assert snap is not None
+    sync_snapshot_into_kbp_header(proj.header, snap)
+    assert proj.header.extended_palette.enabled is True
+    assert proj.header.extended_palette.background_rgb == (0x10, 0x20, 0x30)
+    assert proj.header.effective_style_colors("A")[2] == (0xFF, 0xAA, 0x00)
+    st_a = proj.header.get_style("A")
+    assert st_a.font_name == "Georgia"
+    assert st_a.font_size == 14
+    assert st_a.font_style == "I"
+    assert st_a.outline_widths == (1, 1, 1, 1)
+
+
+def test_import_from_edited_ass_survives_reexport_and_updates_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from PySide6.QtWidgets import QFileDialog
+    from kbp_editor.ui.project_settings_dialog import ProjectSettingsDialog
+
+    app = _ensure_qapp()
+    settings_ini = str(tmp_path / "mw_import_settings.ini")
+    reg_path = tmp_path / "saved_projects.json"
+    monkeypatch.setattr(mw_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(tsv_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(
+        mw_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: ts_mod.register_saved_project(p, registry_path=reg_path),
+    )
+    monkeypatch.setattr(
+        tsv_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: ts_mod.register_saved_project(p, registry_path=reg_path),
+    )
+
+    proj = _make_sample_project(word="orig")
+    kbp_path = tmp_path / "Demo.kbp"
+    ass_path = tmp_path / "Demo.ass"
+    edited_ass = tmp_path / "Demo_edited.ass"
+    proj.save(kbp_path)
+
+    win = mw_mod.MainWindow(initial_file=str(kbp_path))
+    win._skip_close_confirm = True
+    try:
+        win.finishing_view._on_convert_to_ass()
+        assert ass_path.is_file()
+
+        # Copy to Demo_edited.ass (ChromaLyric Save As) and style it heavily
+        edited_ass.write_bytes(ass_path.read_bytes())
+        _simulate_chromalyric_full_edit(
+            edited_ass,
+            bg_hex="#80123456",
+            font="Verdana",
+            fontsize="98",
+            primary="&H0000AAFF",
+            secondary="&H00EFEFEF",
+            outline="&H00222222",
+            back="&H40000000",
+            bold="0",
+            italic="-1",
+            outline_w="5",
+            shadow="4",
+        )
+        st = edited_ass.stat()
+        os.utime(edited_ass, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+        # Import Styling from Demo_edited.ass
+        monkeypatch.setattr(
+            QFileDialog,
+            "getOpenFileName",
+            lambda *a, **kw: (str(edited_ass), "ASS (*.ass)"),
+        )
+        win.finishing_view._on_import_styling_from_ass()
+        app.processEvents()
+
+        assert win.project is not None
+        st_a = win.project.header.get_style("A")
+        assert st_a.font_name == "Verdana"
+        assert st_a.font_size == 14
+        assert st_a.font_style == "I"
+        assert st_a.outline_widths == (1, 1, 1, 1)
+        assert win.project.header.extended_palette.background_rgb == (0x12, 0x34, 0x56)
+        assert win.project.header.ass_style_snapshot is not None
+        assert win.project.header.ass_style_snapshot["background_hex"] == "#80123456"
+
+        # ProjectSettingsDialog displays the imported font & colors
+        dlg = ProjectSettingsDialog(win.project.header)
+        try:
+            assert "Verdana" in dlg._style_font_btns["A"].text()
+            assert "#123456" in dlg._bg_hex_lbl.text().upper()
+        finally:
+            dlg.close()
+
+        # Re-exporting Demo.ass must preserve Demo_edited.ass styling (NOT overwrite with old Demo.ass)
+        win.project.pages[0].lines[0].syllables[2].text = "updated"
+        win.finishing_view._settings.setValue("chromalyric_exe", str(tmp_path / "missing_cl.exe"))
+        win.finishing_view._on_convert_to_ass()
+
+        rebuilt = ass_path.read_text(encoding="utf-8-sig")
+        assert "updated" in rebuilt
+        assert "Verdana,98,&H0000AAFF,&H00EFEFEF,&H00222222,&H40000000,0,-1," in rebuilt
+        assert "; kbputils_background_1.0 color: #80123456" in rebuilt
+    finally:
+        win.finishing_view.shutdown()
+        win.close()
+        app.processEvents()
+
+
+def test_preview_canvas_renders_snapshot_shadow_alpha_and_transparent_bg(tmp_path: Path) -> None:
+    from kbp_editor.ui.preview_widget import PreviewCanvas
+
+    _ensure_qapp()
+    proj = _make_sample_project(word="glow")
+    ass_path = tmp_path / "preview.ass"
+    convert_project_to_ass(proj, ass_path)
+    _simulate_chromalyric_full_edit(
+        ass_path,
+        bg_hex="#80112233",
+        font="Arial",
+        fontsize="96",
+        primary="&H2000FF88",
+        secondary="&H20FFFFFF",
+        outline="&H00111111",
+        back="&H60000000",
+        outline_w="4",
+        shadow="8",
+        is_3d=True,
+        steps=6,
+        angle=135,
+    )
+    snap = extract_ass_style_snapshot(ass_path)
+    assert snap is not None
+    sync_snapshot_into_kbp_header(proj.header, snap)
+
+    canvas = PreviewCanvas()
+    canvas.resize(480, 270)
+    canvas.set_project(proj)
+    canvas.set_time_cs(210.0)
+    pm = canvas.grab()
+    assert not pm.isNull()
+    assert pm.width() > 0 and pm.height() > 0
+
+    # Also test #00000000 fully transparent background
+    proj.header.ass_style_snapshot["background_hex"] = "#00000000"  # type: ignore[index]
+    canvas.invalidate_cache()
+    pm2 = canvas.grab()
+    assert not pm2.isNull()
+
+
+def test_project_settings_edit_syncs_snapshot_and_reopen_kbp_restores_typography(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from kbp_editor.ass_style_recall import sync_kbp_header_into_snapshot
+    from kbp_editor.ui.project_settings_dialog import ProjectSettingsDialog
+
+    app = _ensure_qapp()
+    settings_ini = str(tmp_path / "mw_reopen_settings.ini")
+    reg_path = tmp_path / "saved_projects.json"
+    monkeypatch.setattr(mw_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(tsv_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(
+        mw_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: ts_mod.register_saved_project(p, registry_path=reg_path),
+    )
+    monkeypatch.setattr(
+        tsv_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: ts_mod.register_saved_project(p, registry_path=reg_path),
+    )
+
+    proj = _make_sample_project(word="save")
+    kbp_path = tmp_path / "Reopen.kbp"
+    ass_path = tmp_path / "Reopen.ass"
+    proj.save(kbp_path)
+    convert_project_to_ass(proj, ass_path)
+    _simulate_chromalyric_full_edit(
+        ass_path,
+        bg_hex="#224466",
+        font="Impact",
+        fontsize="110",  # round(110 / 7.0) == 16; changing ONLY bg color should keep "110"
+        outline_w="4",
+        shadow="6",
+        outline_wipe=True,
+    )
+    snap = extract_ass_style_snapshot(ass_path)
+    assert snap is not None
+    sync_snapshot_into_kbp_header(proj.header, snap)
+
+    # Editing ONLY background color via ProjectSettingsDialog updates snapshot bg without quantizing Fontsize
+    dlg = ProjectSettingsDialog(proj.header)
+    try:
+        dlg._header.set_background_rgb((0xAA, 0xBB, 0xCC))
+        changed = dlg.apply_appearance_to(proj.header)
+        assert changed is True
+        assert proj.header.ass_style_snapshot is not None
+        assert proj.header.ass_style_snapshot["background_hex"] == "#AABBCC"
+        assert proj.header.ass_style_snapshot["styles"]["Style01_Default"]["Fontsize"] == "110"
+    finally:
+        dlg.close()
+
+    # Toggle outline wipe off -> sync_kbp_header_into_snapshot updates style_meta
+    proj.header.outline_wipe_enabled = False
+    sync_kbp_header_into_snapshot(proj.header, sync_outline_wipe=True)
+    assert proj.header.ass_style_snapshot["style_meta"]["Style01_Default"]["outline_wipe"] is False
+
+    # Persist via TapSyncDraft sibling .mjkp & reopen .kbp in fresh MainWindow
+    TapSyncDraft.from_kbp_project(proj, include_synced_kbp=True).save_json(kbp_path.with_suffix(".mjkp"))
+    win = mw_mod.MainWindow(initial_file=str(kbp_path))
+    win._skip_close_confirm = True
+    try:
+        assert win.history.is_dirty is False
+        assert win.project is not None
+        st_a = win.project.header.get_style("A")
+        assert st_a.font_name == "Impact"
+        assert st_a.font_size == 16
+        assert st_a.outline_widths == (1, 1, 1, 1)
+        assert win.project.header.extended_palette.background_rgb == (0xAA, 0xBB, 0xCC)
+    finally:
+        win.finishing_view.shutdown()
+        win.close()
+        app.processEvents()

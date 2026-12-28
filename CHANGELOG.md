@@ -5,6 +5,14 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.5] - 2026-12-27
+
+### Fixed
+- **ChromaLyric `.ass` Style Reflection & Import (`Finishing`, `16:9 Live Preview` & `Project Settings`):**
+  - Fixed automatic `.ass` style recall and **Import Styling from .ass…** so ChromaLyric typography (`Fontname`, `Fontsize`, `Bold`/`Italic`), outline thickness, shadows (2D & Pseudo-3D), 8-digit `#AARRGGBB` transparent backgrounds, non-`StyleNN_` style names, and KBS palette/`raw_lines` all sync back into MJKB (`Project Settings`, `16:9 Live Preview`, `Lyrics Wiping` border overflow checks, `Tap Sync` header cache, and Undo history without dirtying `.kbp`).
+  - Enhanced **16:9 Live Preview** to render recalled ChromaLyric 2D/3D shadows, exact ASS font sizes/outlines, color alpha/transparency, per-style outline wipe, and checkerboard transparency for `#AARRGGBB` backgrounds, while keeping **Project Settings** and **Outline Wipe** edits synced back into `ass_style_snapshot`.
+  - Fixed `.ass` re-export and auto-recall so explicitly imported styling (e.g. from ChromaLyric's `*_edited.ass`) is no longer overwritten by an older `.ass` on disk, and triggered immediate watched-`.ass` checks on tab switches, window focus (`WindowActivate`), `Finishing` tab show, and ChromaLyric CLI completion (as well as restoring recalled typography when reopening `.kbp` files with a sibling `.mjkp`).
+
 ## [1.5.4] - 2026-12-27
 
 > **Note on `.kbp` vs. `.mjkp`:** Full `.kbp` support isn't going anywhere—you can keep opening, editing, syncing, and saving native `.kbp` files for Karaoke Builder Studio compatibility anytime. That said, development is shifting toward **`.mjkp`** as the primary project format to unlock richer features that pure `.kbp` can't store (24-bit color palettes, outline wipe settings, linked vocal stems, ChromaLyric `.ass` style recall, and lossless project state).

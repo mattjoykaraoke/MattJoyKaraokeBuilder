@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QFileSystemWatcher, QProcess, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QFileSystemWatcher, QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME
-from ..ass_style_recall import sync_snapshot_into_kbp_header
+from ..ass_style_recall import sync_kbp_header_into_snapshot, sync_snapshot_into_kbp_header
 from ..audio import AudioEngine
 from ..history import HistoryManager
 from ..model import KbpExtendedPalette, KbpProject, suggest_project_filename
@@ -333,6 +333,8 @@ class MainWindow(QMainWindow):
             self.tap_sync_view.setFocus()
 
     def _sync_minimap_from_active_tab(self) -> None:
+        if hasattr(self, "finishing_view"):
+            self.finishing_view._check_watched_ass_changed()
         cs = self.audio.smooth_position_cs
         cur_tab = self._tabs.currentWidget()
         if hasattr(self, "_act_play"):
@@ -1300,11 +1302,21 @@ class MainWindow(QMainWindow):
             else None
         )
         self.tap_sync_view.draft.outline_wipe_enabled = bool(self.project.header.outline_wipe_enabled)
+        self.tap_sync_view.draft.raw_header_lines = list(self.project.header.raw_lines)
+        self.tap_sync_view._invalidate_header_cache()
+        self.tap_sync_view._teleprompter.invalidate_cache()
+        self.history.update_current_header(self.project.header)
 
         self.preview_win.set_outline_wipe_checked(bool(self.project.header.outline_wipe_enabled))
         self.finishing_view.set_outline_wipe_checked(bool(self.project.header.outline_wipe_enabled))
         self.preview_win.canvas.invalidate_cache()
         self.preview_win.canvas.update()
+        if self._tabs.currentWidget() is self.tap_sync_view:
+            self._update_tap_sync_preview()
+        self.wiping_view.canvas.invalidate_layout_cache()
+        self.wiping_view._rebuild_tree(preserve_view=True)
+        self.wiping_view.canvas.update()
+        self.display_view.canvas.update()
 
         # Persist silently to .mjkp sidecar WITHOUT touching .kbp or marking undo history dirty
         try:
@@ -1688,6 +1700,8 @@ class MainWindow(QMainWindow):
             proj.header.extended_palette = saved_ext
         proj.header.outline_wipe_enabled = self._get_saved_outline_wipe(Path(path))
         proj.header.ass_style_snapshot = self._get_saved_ass_style_snapshot(Path(path))
+        if isinstance(proj.header.ass_style_snapshot, dict):
+            sync_snapshot_into_kbp_header(proj.header, proj.header.ass_style_snapshot)
 
         self._source_mjkp_path = None
         self.project = proj
@@ -2027,6 +2041,8 @@ class MainWindow(QMainWindow):
         self.tap_sync_view.draft.outline_wipe_enabled = state
         if self.project is not None:
             self.project.header.outline_wipe_enabled = state
+            if isinstance(self.project.header.ass_style_snapshot, dict):
+                sync_kbp_header_into_snapshot(self.project.header, sync_outline_wipe=True)
         self.preview_win.set_outline_wipe_checked(state)
         self.finishing_view.set_outline_wipe_checked(state)
         self.preview_win.canvas.invalidate_cache()
@@ -2153,6 +2169,11 @@ class MainWindow(QMainWindow):
         self._preview_btn.blockSignals(True)
         self._preview_btn.setChecked(visible)
         self._preview_btn.blockSignals(False)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowActivate and hasattr(self, "finishing_view"):
+            self.finishing_view._check_watched_ass_changed()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

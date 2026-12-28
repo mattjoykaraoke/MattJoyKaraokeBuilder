@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..ass_style_recall import sync_kbp_header_into_snapshot
 from ..model import (
     DEFAULT_KBP_MARGINS,
     DEFAULT_KBP_STYLE_NAMES,
@@ -843,6 +844,8 @@ class ProjectSettingsDialog(QDialog):
         self._update_margins_state(notify_live=True)
 
     def _notify_live_header(self) -> None:
+        if isinstance(self._header.ass_style_snapshot, dict):
+            sync_kbp_header_into_snapshot(self._header)
         if self._on_live_header_changed is not None:
             self._on_live_header_changed(self._header)
 
@@ -1584,6 +1587,8 @@ class ProjectSettingsDialog(QDialog):
             bg_rgb=self._header.effective_background_rgb(),
             style_rgbs=style_rgbs,
         )
+        if changed and isinstance(target_header.ass_style_snapshot, dict):
+            sync_kbp_header_into_snapshot(target_header)
         return changed
 
     def _reset_styles_to_default(self) -> None:

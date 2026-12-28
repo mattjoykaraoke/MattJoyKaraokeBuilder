@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -11,31 +12,48 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .ass_outline_wipe import parse_ass_color_rgba
+from .ass_outline_wipe import format_ass_color_rgba, parse_ass_color_rgba
 from .chromalyric import find_chromalyric_exe
 from .model import (
     KbpExtendedPalette,
     KbpHeader,
+    KbpStyle,
     KbpStyleExtendedColors,
     atomic_write_text,
     read_kbp_text,
     style_index_to_letter,
+    style_letter_to_index,
 )
 
-_HEX6_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_BG_HEX_RE = re.compile(r"^#?(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _STYLE_SLOT_RE = re.compile(r"^Style(\d+)_(.*?)(_fixed)?$", re.IGNORECASE)
 _BG_COMMENT_PREFIX = "; kbputils_background_1.0 color:"
 _META_COMMENT_PREFIX = "; chromalyric_style_meta:"
 _BAKED_EFFECT_PREFIXES = ("ChromaShadow", "ChromaShadow2D", "ChromaOutlineWipe")
 
 
-def _normalize_hex6(raw: str) -> str:
+def _normalize_bg_hex(raw: str) -> str:
     cleaned = str(raw or "").strip()
-    if not cleaned:
+    if not cleaned or not _BG_HEX_RE.match(cleaned):
         return ""
-    if _HEX6_RE.match(cleaned):
-        return "#" + cleaned.lstrip("#").upper()
-    return ""
+    h = cleaned.lstrip("#").upper()
+    if len(h) == 8 and h.startswith("FF"):
+        return "#" + h[2:]
+    return "#" + h
+
+
+def parse_bg_hex_rgba(hex_str: str) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Parse a background hex string (`#RRGGBB` or `#AARRGGBB`, Qt/ChromaLyric alpha convention
+    where `FF` is opaque and `00` is transparent) into `(r, g, b, alpha_qt)`.
+    """
+    norm = _normalize_bg_hex(hex_str)
+    if not norm:
+        return None
+    h = norm[1:]
+    if len(h) == 8:
+        return (int(h[2:4], 16), int(h[4:6], 16), int(h[6:8], 16), int(h[0:2], 16))
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255)
 
 
 def _parse_style_slot_key(name: str) -> Optional[Tuple[int, bool]]:
@@ -96,14 +114,16 @@ def extract_ass_style_snapshot(ass_path: str | Path) -> Optional[Dict[str, Any]]
     styles: Dict[str, Dict[str, str]] = {}
     style_meta: Dict[str, Dict[str, Any]] = {}
     background_hex = ""
+    play_res_x = 1920
+    play_res_y = 1080
     has_baked_effects = False
 
     for line in lines:
         stripped = line.strip()
         lower = stripped.lower()
         if lower.startswith("; kbputils_background_1.0 color:"):
-            val = stripped.split("color:", 1)[1].strip()
-            norm = _normalize_hex6(val)
+            val = re.split(r"color:", stripped, maxsplit=1, flags=re.IGNORECASE)[1].strip()
+            norm = _normalize_bg_hex(val)
             if norm:
                 background_hex = norm
             continue
@@ -125,7 +145,22 @@ def extract_ass_style_snapshot(ass_path: str | Path) -> Optional[Dict[str, Any]]
             section = stripped[1:-1].strip().lower()
             continue
 
-        if section in ("v4+ styles", "v4 styles"):
+        if section in ("", "script info"):
+            if lower.startswith("playresx:"):
+                try:
+                    rx = int(round(float(stripped.split(":", 1)[1].strip())))
+                    if rx > 0:
+                        play_res_x = rx
+                except ValueError:
+                    pass
+            elif lower.startswith("playresy:"):
+                try:
+                    ry = int(round(float(stripped.split(":", 1)[1].strip())))
+                    if ry > 0:
+                        play_res_y = ry
+                except ValueError:
+                    pass
+        elif section in ("v4+ styles", "v4 styles"):
             if lower.startswith("format:"):
                 fmt_payload = stripped.split(":", 1)[1]
                 format_cols = [c.strip() for c in fmt_payload.split(",") if c.strip()]
@@ -135,7 +170,7 @@ def extract_ass_style_snapshot(ass_path: str | Path) -> Optional[Dict[str, Any]]
                 name = fields.get("Name", "").strip()
                 if name:
                     styles[name] = fields
-        elif section == "events" and stripped.startswith("Dialogue:"):
+        elif section == "events" and lower.startswith("dialogue:"):
             d_parts = stripped.split(":", 1)[1].split(",", 9)
             if len(d_parts) == 10:
                 effect = d_parts[8].strip()
@@ -166,6 +201,8 @@ def extract_ass_style_snapshot(ass_path: str | Path) -> Optional[Dict[str, Any]]
         "version": 1,
         "source_ass_path": str(p),
         "source_mtime_ns": int(st.st_mtime_ns),
+        "play_res_x": int(play_res_x),
+        "play_res_y": int(play_res_y),
         "style_format": format_cols,
         "styles": styles,
         "style_meta": style_meta,
@@ -223,7 +260,7 @@ def transplant_ass_style_snapshot_to_text(
         if isinstance(snap_meta_raw, dict)
         else {}
     )
-    bg_hex = _normalize_hex6(str(snapshot.get("background_hex", "") or ""))
+    bg_hex = _normalize_bg_hex(str(snapshot.get("background_hex", "") or ""))
 
     slot_lookup: Dict[Tuple[int, bool], Tuple[str, Dict[str, str]]] = {}
     for sname, sfields in snap_styles.items():
@@ -320,10 +357,10 @@ def transplant_ass_style_snapshot_to_text(
 
 
 def _parse_hex24_rgb(hex_str: str) -> Optional[Tuple[int, int, int]]:
-    norm = _normalize_hex6(hex_str)
-    if not norm:
+    rgba = parse_bg_hex_rgba(hex_str)
+    if rgba is None:
         return None
-    return (int(norm[1:3], 16), int(norm[3:5], 16), int(norm[5:7], 16))
+    return (rgba[0], rgba[1], rgba[2])
 
 
 def _ass_col_to_rgb(val: Any, fallback: Tuple[int, int, int]) -> Tuple[int, int, int]:
@@ -331,9 +368,146 @@ def _ass_col_to_rgb(val: Any, fallback: Tuple[int, int, int]) -> Tuple[int, int,
     return (r, g, b)
 
 
+def _replace_ass_col_rgb(existing_val: Any, rgb: Tuple[int, int, int]) -> str:
+    _r, _g, _b, cur_a = parse_ass_color_rgba(existing_val, (rgb[0], rgb[1], rgb[2], 0))
+    return format_ass_color_rgba((rgb[0], rgb[1], rgb[2], cur_a)).rstrip("&")
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return float(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _snapshot_scale(snapshot: Dict[str, Any]) -> float:
+    try:
+        rx = max(1, int(snapshot.get("play_res_x") or 1920))
+    except (TypeError, ValueError):
+        rx = 1920
+    try:
+        ry = max(1, int(snapshot.get("play_res_y") or 1080))
+    except (TypeError, ValueError):
+        ry = 1080
+    return max(1e-6, min(rx / 300.0, ry / 216.0))
+
+
+def map_snapshot_styles_to_letters(
+    snapshot: Dict[str, Any],
+    header_styles: Optional[Dict[str, KbpStyle]] = None,
+) -> Dict[str, Tuple[str, Dict[str, str]]]:
+    """
+    Map KBP style letters (`"A"`..`"T"`) to `(ass_style_name, fields_dict)` for non-`_fixed`
+    styles in `snapshot`. Matches `StyleNN_*` slot keys first, then case-insensitive style
+    name matches, and finally falls back to positional mapping if zero styles matched.
+    """
+    snap_styles = snapshot.get("styles") if isinstance(snapshot, dict) else None
+    if not isinstance(snap_styles, dict):
+        return {}
+
+    mapped: Dict[str, Tuple[str, Dict[str, str]]] = {}
+    used_names: set[str] = set()
+
+    # Pass 1: StyleNN_* slot keys
+    for sname, fields in snap_styles.items():
+        if not isinstance(fields, dict):
+            continue
+        sk = _parse_style_slot_key(sname)
+        if sk is None:
+            continue
+        num, is_fixed = sk
+        if is_fixed:
+            continue
+        s_idx = num - 1
+        if 0 <= s_idx < 20:
+            letter = style_index_to_letter(s_idx)
+            if letter not in mapped:
+                mapped[letter] = (str(sname), fields)
+                used_names.add(str(sname))
+
+    # Pass 2: case-insensitive name match against header_styles
+    if header_styles:
+        unmapped_by_name: Dict[str, str] = {}
+        for lt, st in sorted(header_styles.items(), key=lambda kv: style_letter_to_index(kv[0])):
+            lt_u = str(lt).strip().upper()
+            if lt_u in mapped:
+                continue
+            st_name = str(getattr(st, "name", "") or "").strip().lower()
+            if st_name and st_name not in unmapped_by_name:
+                unmapped_by_name[st_name] = lt_u
+        for sname, fields in snap_styles.items():
+            sname_s = str(sname)
+            if sname_s in used_names or not isinstance(fields, dict):
+                continue
+            if sname_s.lower().endswith("_fixed"):
+                continue
+            hit_letter = unmapped_by_name.get(sname_s.strip().lower())
+            if hit_letter and hit_letter not in mapped:
+                mapped[hit_letter] = (sname_s, fields)
+                used_names.add(sname_s)
+
+    # Pass 3: positional fallback when zero styles matched passes 1-2
+    if not mapped:
+        remaining = [
+            (str(sname), fields)
+            for sname, fields in snap_styles.items()
+            if isinstance(fields, dict) and not str(sname).lower().endswith("_fixed")
+        ]
+        if header_styles:
+            target_letters = [
+                str(lt).strip().upper()
+                for lt in sorted(header_styles.keys(), key=style_letter_to_index)
+            ]
+        else:
+            target_letters = [style_index_to_letter(i) for i in range(min(20, len(remaining)))]
+        for lt, (sname_s, fields) in zip(target_letters, remaining):
+            if lt not in mapped:
+                mapped[lt] = (sname_s, fields)
+
+    return mapped
+
+
+def resolve_snapshot_style_for_letter(
+    snapshot: Optional[Dict[str, Any]],
+    letter: str,
+    style_name: str = "",
+    header_styles: Optional[Dict[str, KbpStyle]] = None,
+) -> Tuple[Optional[str], Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
+    """
+    Resolve `(ass_style_name, fields_dict, meta_dict)` from `snapshot` for KBP style `letter`.
+    Returns `(None, None, None)` if no match exists.
+    """
+    if not isinstance(snapshot, dict):
+        return None, None, None
+    lt_u = (letter or "").strip().upper()
+    if not lt_u:
+        return None, None, None
+
+    eff_header_styles = header_styles
+    if not eff_header_styles and style_name:
+        eff_header_styles = {lt_u: KbpStyle(index=max(0, style_letter_to_index(lt_u)), name=style_name)}
+
+    mapped = map_snapshot_styles_to_letters(snapshot, eff_header_styles)
+    hit = mapped.get(lt_u)
+    if hit is None:
+        return None, None, None
+    sname, fields = hit
+    snap_meta = snapshot.get("style_meta")
+    meta_entry = (
+        snap_meta.get(sname)
+        if isinstance(snap_meta, dict) and isinstance(snap_meta.get(sname), dict)
+        else None
+    )
+    return sname, fields, meta_entry
+
+
 def apply_snapshot_to_extended_palette(
     ext_pal: KbpExtendedPalette,
     snapshot: Dict[str, Any],
+    *,
+    header_styles: Optional[Dict[str, KbpStyle]] = None,
 ) -> Tuple[bool, Optional[bool]]:
     """
     Populate a `KbpExtendedPalette` from an ASS style snapshot.
@@ -347,49 +521,36 @@ def apply_snapshot_to_extended_palette(
             ext_pal.enabled = True
             changed = True
 
-    snap_styles = snapshot.get("styles")
     snap_meta = snapshot.get("style_meta") if isinstance(snapshot.get("style_meta"), dict) else {}
+    mapped = map_snapshot_styles_to_letters(snapshot, header_styles)
 
-    if isinstance(snap_styles, dict):
-        for sname, fields in snap_styles.items():
-            if not isinstance(fields, dict):
-                continue
-            sk = _parse_style_slot_key(sname)
-            if sk is None:
-                continue
-            num, is_fixed = sk
-            if is_fixed:
-                continue
-            s_idx = num - 1
-            if not (0 <= s_idx < 20):
-                continue
-            letter = style_index_to_letter(s_idx)
-            existing = ext_pal.styles.get(letter) or KbpStyleExtendedColors(
-                text_rgb=(255, 255, 255),
-                outline_rgb=(0, 0, 0),
-                wipe_rgb=(255, 255, 0),
-                wipe_outline_rgb=(0, 0, 0),
-            )
-            text_rgb = _ass_col_to_rgb(fields.get("SecondaryColour"), existing.text_rgb)
-            wipe_rgb = _ass_col_to_rgb(fields.get("PrimaryColour"), existing.wipe_rgb)
-            out_rgb = _ass_col_to_rgb(fields.get("OutlineColour"), existing.outline_rgb)
-            meta_entry = snap_meta.get(sname) if isinstance(snap_meta, dict) else None
-            wo_source = (
-                meta_entry.get("outline_wipe_color")
-                if isinstance(meta_entry, dict) and meta_entry.get("outline_wipe_color")
-                else fields.get("BackColour")
-            )
-            wo_rgb = _ass_col_to_rgb(wo_source, existing.wipe_outline_rgb)
-            updated = KbpStyleExtendedColors(
-                text_rgb=text_rgb,
-                outline_rgb=out_rgb,
-                wipe_rgb=wipe_rgb,
-                wipe_outline_rgb=wo_rgb,
-            )
-            if ext_pal.styles.get(letter) != updated or not ext_pal.enabled:
-                ext_pal.styles[letter] = updated
-                ext_pal.enabled = True
-                changed = True
+    for letter, (sname, fields) in mapped.items():
+        existing = ext_pal.styles.get(letter) or KbpStyleExtendedColors(
+            text_rgb=(255, 255, 255),
+            outline_rgb=(0, 0, 0),
+            wipe_rgb=(255, 255, 0),
+            wipe_outline_rgb=(0, 0, 0),
+        )
+        text_rgb = _ass_col_to_rgb(fields.get("SecondaryColour"), existing.text_rgb)
+        wipe_rgb = _ass_col_to_rgb(fields.get("PrimaryColour"), existing.wipe_rgb)
+        out_rgb = _ass_col_to_rgb(fields.get("OutlineColour"), existing.outline_rgb)
+        meta_entry = snap_meta.get(sname) if isinstance(snap_meta, dict) else None
+        wo_source = (
+            meta_entry.get("outline_wipe_color")
+            if isinstance(meta_entry, dict) and meta_entry.get("outline_wipe_color")
+            else fields.get("BackColour")
+        )
+        wo_rgb = _ass_col_to_rgb(wo_source, existing.wipe_outline_rgb)
+        updated = KbpStyleExtendedColors(
+            text_rgb=text_rgb,
+            outline_rgb=out_rgb,
+            wipe_rgb=wipe_rgb,
+            wipe_outline_rgb=wo_rgb,
+        )
+        if ext_pal.styles.get(letter) != updated or not ext_pal.enabled:
+            ext_pal.styles[letter] = updated
+            ext_pal.enabled = True
+            changed = True
 
     outline_wipe_val: Optional[bool] = None
     if isinstance(snap_meta, dict):
@@ -409,20 +570,174 @@ def apply_snapshot_to_extended_palette(
 def sync_snapshot_into_kbp_header(header: KbpHeader, snapshot: Dict[str, Any]) -> bool:
     """
     Store a deep copy of `snapshot` on `header.ass_style_snapshot` and mirror
-    background hex, 24-bit style colors, and outline-wipe toggle into `header`.
+    background hex, 24-bit style colors, typography, outline/shadow metrics,
+    KBS 12-bit palette/`raw_lines`, and outline-wipe toggle into `header`.
     Returns True if any header styling field changed.
     """
     snap_copy = copy.deepcopy(snapshot)
     changed = header.ass_style_snapshot != snap_copy
     header.ass_style_snapshot = snap_copy
 
-    pal_changed, ow_val = apply_snapshot_to_extended_palette(header.extended_palette, snap_copy)
+    pal_changed, ow_val = apply_snapshot_to_extended_palette(
+        header.extended_palette,
+        snap_copy,
+        header_styles=header.styles,
+    )
     if pal_changed:
         changed = True
+
+    scale = _snapshot_scale(snap_copy)
+    snap_meta = snap_copy.get("style_meta") if isinstance(snap_copy.get("style_meta"), dict) else {}
+    mapped = map_snapshot_styles_to_letters(snap_copy, header.styles)
+
+    for letter, (sname, fields) in mapped.items():
+        st = header.styles.get(letter)
+        if st is None:
+            continue
+
+        raw_font = str(fields.get("Fontname", "") or "").strip()
+        font_name = raw_font if raw_font else None
+
+        ass_fs = _safe_float(fields.get("Fontsize"))
+        font_size = max(6, min(96, int(round(ass_fs / (scale * 1.4))))) if (ass_fs is not None and ass_fs > 0) else None
+
+        raw_bold = _safe_float(fields.get("Bold"))
+        raw_italic = _safe_float(fields.get("Italic"))
+        font_style: Optional[str] = None
+        if raw_bold is not None or raw_italic is not None:
+            is_bold = (raw_bold != 0) if raw_bold is not None else st.is_bold
+            is_italic = (raw_italic != 0) if raw_italic is not None else st.is_italic
+            if is_bold and is_italic:
+                font_style = "BI"
+            elif is_bold:
+                font_style = "B"
+            elif is_italic:
+                font_style = "I"
+            else:
+                font_style = "R"
+
+        if header.set_style_font(letter, font_name=font_name, font_size=font_size, font_style=font_style):
+            changed = True
+
+        ass_outline = _safe_float(fields.get("Outline"))
+        if ass_outline is not None and ass_outline >= 0:
+            o_cdg = max(0, min(15, int(round(ass_outline / scale))))
+            new_ow = (o_cdg, o_cdg, o_cdg, o_cdg)
+            if st.outline_widths != new_ow:
+                st.outline_widths = new_ow
+                changed = True
+
+        ass_shadow = _safe_float(fields.get("Shadow"))
+        if ass_shadow is not None and ass_shadow >= 0:
+            if ass_shadow > 0:
+                meta_entry = snap_meta.get(sname) if isinstance(snap_meta, dict) else None
+                angle_val = _safe_float(meta_entry.get("angle")) if isinstance(meta_entry, dict) else None
+                angle_deg = angle_val if angle_val is not None else 45.0
+                rad = math.radians(angle_deg)
+                sh_x = max(0, min(15, int(round(abs(ass_shadow * math.cos(rad)) / scale))))
+                sh_y = max(0, min(15, int(round(abs(ass_shadow * math.sin(rad)) / scale))))
+                new_sh = (sh_x, sh_y)
+            else:
+                new_sh = (0, 0)
+            if st.shadow_offset != new_sh:
+                st.shadow_offset = new_sh
+                changed = True
+
+    style_rgbs = {lt: header.effective_style_colors(lt) for lt in header.styles}
+    header.rebuild_kbs_palette_and_raw_lines(
+        bg_rgb=header.effective_background_rgb(),
+        style_rgbs=style_rgbs,
+    )
+
     if ow_val is not None and header.outline_wipe_enabled != ow_val:
         header.outline_wipe_enabled = ow_val
         changed = True
     return changed
+
+
+def sync_kbp_header_into_snapshot(header: KbpHeader, *, sync_outline_wipe: bool = False) -> None:
+    """
+    Propagate edits made in MJKB (Project Settings or Outline Wipe toggle) back into
+    `header.ass_style_snapshot` without losing untouched ASS alpha values or ChromaLyric metadata.
+    """
+    snap = header.ass_style_snapshot
+    if not isinstance(snap, dict):
+        return
+
+    bg_r, bg_g, bg_b = header.effective_background_rgb()
+    existing_bg = _normalize_bg_hex(str(snap.get("background_hex", "") or ""))
+    if len(existing_bg) == 9 and existing_bg[1:3] != "FF":
+        snap["background_hex"] = f"#{existing_bg[1:3]}{bg_r:02X}{bg_g:02X}{bg_b:02X}"
+    else:
+        snap["background_hex"] = f"#{bg_r:02X}{bg_g:02X}{bg_b:02X}"
+
+    scale = _snapshot_scale(snap)
+    raw_meta = snap.get("style_meta")
+    snap_meta: Dict[str, Dict[str, Any]] = raw_meta if isinstance(raw_meta, dict) else {}
+    snap["style_meta"] = snap_meta
+
+    mapped = map_snapshot_styles_to_letters(snap, header.styles)
+    for letter, (sname, fields) in mapped.items():
+        st = header.styles.get(letter)
+        if st is None:
+            continue
+
+        fields["Fontname"] = st.font_name
+
+        cur_ass_fs = _safe_float(fields.get("Fontsize"))
+        cur_kbp_fs = (
+            max(6, min(96, int(round(cur_ass_fs / (scale * 1.4)))))
+            if (cur_ass_fs is not None and cur_ass_fs > 0)
+            else None
+        )
+        if cur_kbp_fs != st.font_size:
+            fields["Fontsize"] = f"{st.font_size * scale * 1.4:g}"
+
+        fields["Bold"] = "-1" if st.is_bold else "0"
+        fields["Italic"] = "-1" if st.is_italic else "0"
+
+        t_rgb, o_rgb, w_rgb, wo_rgb = header.effective_style_colors(letter)
+        fields["SecondaryColour"] = _replace_ass_col_rgb(fields.get("SecondaryColour"), t_rgb)
+        fields["PrimaryColour"] = _replace_ass_col_rgb(fields.get("PrimaryColour"), w_rgb)
+        fields["OutlineColour"] = _replace_ass_col_rgb(fields.get("OutlineColour"), o_rgb)
+
+        existing_meta = snap_meta.get(sname)
+        if isinstance(existing_meta, dict):
+            ow_src = existing_meta.get("outline_wipe_color") or fields.get("BackColour")
+            existing_meta["outline_wipe_color"] = _replace_ass_col_rgb(ow_src, wo_rgb)
+        else:
+            back_rgb = parse_ass_color_rgba(fields.get("BackColour"), (wo_rgb[0], wo_rgb[1], wo_rgb[2], 0))[:3]
+            if back_rgb != wo_rgb or sync_outline_wipe:
+                snap_meta[sname] = {
+                    "outline_wipe_color": _replace_ass_col_rgb(fields.get("BackColour"), wo_rgb)
+                }
+
+    if sync_outline_wipe:
+        snap_styles = snap.get("styles")
+        if isinstance(snap_styles, dict):
+            for sname in snap_styles:
+                if str(sname).lower().endswith("_fixed"):
+                    continue
+                meta_entry = snap_meta.get(sname)
+                if not isinstance(meta_entry, dict):
+                    meta_entry = {}
+                    snap_meta[sname] = meta_entry
+                meta_entry["outline_wipe"] = bool(header.outline_wipe_enabled)
+
+        needs_rebake = False
+        if isinstance(snap_styles, dict):
+            for sname, meta_entry in snap_meta.items():
+                if not isinstance(meta_entry, dict):
+                    continue
+                if meta_entry.get("is_3d") is True or meta_entry.get("outline_wipe") is True:
+                    needs_rebake = True
+                    break
+                if "angle" in meta_entry and sname in snap_styles:
+                    sh_val = _safe_float(snap_styles[sname].get("Shadow"))
+                    if sh_val is not None and sh_val > 0:
+                        needs_rebake = True
+                        break
+        snap["has_baked_chromalyric_effects"] = needs_rebake
 
 
 def backup_existing_ass(ass_path: str | Path) -> Optional[Path]:

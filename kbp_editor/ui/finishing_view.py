@@ -1490,8 +1490,10 @@ class FinishingView(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._watched_ass_path is not None and not self._ass_poll_timer.isActive():
-            self._ass_poll_timer.start()
+        if self._watched_ass_path is not None:
+            self._check_watched_ass_changed()
+            if not self._ass_poll_timer.isActive():
+                self._ass_poll_timer.start()
 
     def hideEvent(self, event) -> None:
         self._ass_poll_timer.stop()
@@ -1626,11 +1628,7 @@ class FinishingView(QWidget):
             except OSError:
                 ass_mtime = -1
             snap_mtime = int(snap.get("source_mtime_ns", -1)) if isinstance(snap, dict) else -1
-            same_source = (
-                isinstance(snap, dict)
-                and str(snap.get("source_ass_path", "") or "").lower() == str(target_ass).lower()
-            )
-            if snap is None or not same_source or (ass_mtime > snap_mtime):
+            if snap is None or (ass_mtime > snap_mtime):
                 captured = extract_ass_style_snapshot(target_ass)
                 if captured is not None:
                     snap = captured
@@ -1672,17 +1670,33 @@ class FinishingView(QWidget):
         if snap is None:
             _set_status(self._status_lbl, "Could not find any [V4+ Styles] definitions in that .ass file.", "error")
             return
+        chosen_path = Path(chosen)
+        vid_ass_txt = self._vid_ass_edit.text().strip()
+        if vid_ass_txt:
+            try:
+                if Path(vid_ass_txt).resolve() == chosen_path.resolve():
+                    self._sync_video_metadata_from_ass(
+                        chosen_path,
+                        preserve_custom_out=True,
+                        only_if_transparency_changed=True,
+                    )
+                    if chosen_path.is_file():
+                        st = chosen_path.stat()
+                        self._last_ass_stat = (str(chosen_path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
         self.ass_styling_captured.emit(snap, chosen)
+        summary = self._format_snapshot_summary(snap)
         self._preserve_style_cb.setEnabled(True)
         self._preserve_style_cb.setChecked(True)
-        self._style_recall_lbl.setText(f"✓ {self._format_snapshot_summary(snap)}")
+        self._style_recall_lbl.setText(f"✓ {summary}")
         self._style_recall_lbl.show()
         _set_status(
             self._status_lbl,
-            f"✓ Imported styling from {Path(chosen).name} into this project (.mjkp)",
+            f"✓ Imported styling from {chosen_path.name} into this project (.mjkp)\n{summary}",
             "ok",
         )
-        self.status_message.emit(f"Imported styling from {Path(chosen).name}", 5000)
+        self.status_message.emit(f"Imported styling from {chosen_path.name}", 5000)
 
     def _on_convert_to_ass(self) -> None:
         if self.project is None:
@@ -1726,7 +1740,27 @@ class FinishingView(QWidget):
 
         preserve_on = self._preserve_style_cb.isEnabled() and self._preserve_style_cb.isChecked()
         had_existing_out = out_path.is_file()
-        donor_ass: Optional[Path] = out_path if (preserve_on and had_existing_out) else None
+        existing_snap = self.project.header.ass_style_snapshot
+        use_disk_out = False
+        if preserve_on and had_existing_out:
+            if not isinstance(existing_snap, dict):
+                use_disk_out = True
+            else:
+                src_raw = str(existing_snap.get("source_ass_path", "") or "")
+                try:
+                    same_source = bool(src_raw) and Path(src_raw).resolve() == out_path.resolve()
+                except OSError:
+                    same_source = bool(src_raw) and src_raw.lower() == str(out_path).lower()
+                if same_source:
+                    try:
+                        disk_mtime = int(out_path.stat().st_mtime_ns)
+                    except OSError:
+                        disk_mtime = -1
+                    snap_mtime = int(existing_snap.get("source_mtime_ns", -1))
+                    if disk_mtime > snap_mtime:
+                        use_disk_out = True
+
+        donor_ass: Optional[Path] = out_path if use_disk_out else None
         donor_snap = None
         if preserve_on:
             if donor_ass is not None:
@@ -1734,7 +1768,7 @@ class FinishingView(QWidget):
                 if donor_snap is not None:
                     self.ass_styling_captured.emit(donor_snap, str(donor_ass))
             if donor_snap is None:
-                donor_snap = self.project.header.ass_style_snapshot
+                donor_snap = existing_snap
 
         saved_cl_path = self._settings.value(self._CL_SETTINGS_KEY, "", type=str)
         cl_exe = find_chromalyric_exe(configured_path=saved_cl_path) if preserve_on else None
@@ -1873,6 +1907,7 @@ class FinishingView(QWidget):
         self._update_chromalyric_buttons()
 
     def _on_chromalyric_succeeded(self, msg: str) -> None:
+        self._check_watched_ass_changed()
         _set_status(self._cl_status_lbl, f"✓ {msg}", "ok")
         self.status_message.emit(msg, 6000)
 
