@@ -910,13 +910,17 @@ class _RollingTeleprompterWidget(QWidget):
                 painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, f"[{st_upper}]")
 
             line_style = header.get_style(st_upper)
+            from ..ass_style_recall import resolve_snapshot_spacing_1080
+            ass_spacing_1080 = resolve_snapshot_spacing_1080(
+                header.ass_style_snapshot, st_upper, line_style.name, header.styles
+            )
             if is_active_line:
                 # Active line uses the exact KBP style font scaled 1:1 with the 16:9 vertical borders
-                font = make_video_font(line_style, scale=guide_scale)
+                font = make_video_font(line_style, scale=guide_scale, letter_spacing_1080=ass_spacing_1080)
             else:
                 # Upcoming/previous lines scale down for visual hierarchy while keeping style family
                 rel_scale = guide_scale * (0.68 if rel == 1 else 0.58)
-                font = make_video_font(line_style, scale=rel_scale)
+                font = make_video_font(line_style, scale=rel_scale, letter_spacing_1080=ass_spacing_1080)
             painter.setFont(font)
             fm = QFontMetricsF(font)
 

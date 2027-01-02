@@ -764,3 +764,145 @@ def test_project_settings_edit_syncs_snapshot_and_reopen_kbp_restores_typography
         win.finishing_view.shutdown()
         win.close()
         app.processEvents()
+
+
+def _set_ass_spacing(
+    ass_path: Path,
+    spacing: str,
+    *,
+    meta_spacing: Optional[float] = None,
+) -> str:
+    text = ass_path.read_text(encoding="utf-8-sig")
+    lines = text.replace("\r\n", "\n").split("\n")
+    section = ""
+    fmt_cols: list[str] = []
+    out_lines: list[str] = []
+    meta_dict: dict[str, dict[str, object]] = {}
+
+    for ln in lines:
+        s = ln.strip()
+        low = s.lower()
+        if low.startswith("; chromalyric_style_meta:"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip().lower()
+            out_lines.append(ln)
+            continue
+        if section in ("v4+ styles", "v4 styles"):
+            if low.startswith("format:"):
+                fmt_cols = [c.strip() for c in s.split(":", 1)[1].split(",") if c.strip()]
+                out_lines.append(ln)
+                continue
+            if low.startswith("style:") and fmt_cols:
+                vals = [v.strip() for v in s.split(":", 1)[1].lstrip().split(",")]
+                row = dict(zip(fmt_cols, vals))
+                row["Spacing"] = spacing
+                name = row.get("Name", "")
+                if name and not name.endswith("_fixed") and meta_spacing is not None:
+                    meta_dict[name] = {"spacing": meta_spacing}
+                out_lines.append("Style: " + ",".join(row.get(c, "") for c in fmt_cols))
+                continue
+        out_lines.append(ln)
+
+    if meta_dict:
+        out_lines.append(f"; chromalyric_style_meta: {json.dumps(meta_dict, separators=(',', ':'))}")
+    final_text = "\n".join(out_lines)
+    ass_path.write_text(final_text, encoding="utf-8")
+    return final_text
+
+
+def test_kerning_extract_transplant_measure_preview_and_watcher(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from kbp_editor.ass_style_recall import resolve_snapshot_spacing_1080
+    from kbp_editor.ui.common import measure_line_16_9
+    from kbp_editor.ui.preview_widget import PreviewCanvas
+
+    app = _ensure_qapp()
+    settings_ini = str(tmp_path / "mw_kern_settings.ini")
+    reg_path = tmp_path / "saved_projects.json"
+    monkeypatch.setattr(mw_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(tsv_mod, "make_app_settings", lambda *a, **kw: QSettings(settings_ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(
+        mw_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: ts_mod.register_saved_project(p, registry_path=reg_path),
+    )
+    monkeypatch.setattr(
+        tsv_mod,
+        "register_saved_project",
+        lambda p, registry_path=None: ts_mod.register_saved_project(p, registry_path=reg_path),
+    )
+
+    proj = _make_sample_project(word="world")
+    kbp_path = tmp_path / "KernSong.kbp"
+    ass_path = tmp_path / "KernSong.ass"
+    proj.save(kbp_path)
+    convert_project_to_ass(proj, ass_path)
+
+    base_w, _, _ = measure_line_16_9("Hello world", proj.header, "A")
+
+    # Positive Spacing extract, measure, and transplant
+    _set_ass_spacing(ass_path, "8")
+    snap_pos = extract_ass_style_snapshot(ass_path)
+    assert snap_pos is not None
+    assert snap_pos["styles"]["Style01_Default"]["Spacing"] == "8"
+    sync_snapshot_into_kbp_header(proj.header, snap_pos)
+    assert resolve_snapshot_spacing_1080(proj.header.ass_style_snapshot, "A") == 8.0
+    pos_w, _, _ = measure_line_16_9("Hello world", proj.header, "A")
+    assert pos_w > base_w
+
+    # Negative Spacing extract (with meta fallback when column is 0), measure, and \fsp transplant
+    _set_ass_spacing(ass_path, "0", meta_spacing=-5.5)
+    snap_neg = extract_ass_style_snapshot(ass_path)
+    assert snap_neg is not None
+    assert snap_neg["styles"]["Style01_Default"]["Spacing"] == "-5.5"
+    sync_snapshot_into_kbp_header(proj.header, snap_neg)
+    assert resolve_snapshot_spacing_1080(proj.header.ass_style_snapshot, "A") == -5.5
+    neg_w, _, _ = measure_line_16_9("Hello world", proj.header, "A")
+    assert neg_w < base_w
+
+    fresh_ass = tmp_path / "fresh_kern.ass"
+    convert_project_to_ass(_make_sample_project(word="again"), fresh_ass)
+    transplanted, ok = transplant_ass_style_snapshot_to_text(fresh_ass.read_text(encoding="utf-8-sig"), snap_neg)
+    assert ok is True
+    assert r"{\fsp-5.5}" in transplanted
+    for ln in transplanted.splitlines():
+        if ln.startswith("Dialogue:") and ",Style01_Default," in ln:
+            assert ln.count(r"\fsp-5.5") == 1
+
+    # PreviewCanvas cache key includes spacing and renders cleanly
+    canvas = PreviewCanvas()
+    canvas.resize(480, 270)
+    canvas.set_project(proj)
+    canvas.set_time_cs(210.0)
+    pm_neg = canvas.grab()
+    assert not pm_neg.isNull()
+
+    # Switch to positive spacing & verify cache produces a wider render entry
+    sync_snapshot_into_kbp_header(proj.header, snap_pos)
+    canvas.set_project(proj)
+    pm_pos = canvas.grab()
+    assert not pm_pos.isNull()
+    assert pm_pos.toImage() != pm_neg.toImage()
+
+    # End-to-end watcher test: editing .ass Spacing refreshes snapshot & summary without dirtying .kbp
+    win = mw_mod.MainWindow(initial_file=str(kbp_path))
+    win._skip_close_confirm = True
+    try:
+        win.finishing_view._on_convert_to_ass()
+        time.sleep(0.02)
+        _set_ass_spacing(ass_path, "-4", meta_spacing=-4.0)
+        st = ass_path.stat()
+        os.utime(ass_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        win.finishing_view._check_watched_ass_changed()
+        app.processEvents()
+
+        assert win.history.is_dirty is False
+        assert win.project is not None
+        assert resolve_snapshot_spacing_1080(win.project.header.ass_style_snapshot, "A") == -4.0
+        assert "kerning -4px" in win.finishing_view._style_recall_lbl.text()
+    finally:
+        win.finishing_view.shutdown()
+        win.close()
+        app.processEvents()

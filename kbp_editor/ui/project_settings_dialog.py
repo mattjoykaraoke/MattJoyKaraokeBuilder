@@ -275,6 +275,7 @@ class _StyleSampleBanner(QWidget):
         self._outline_rgb: Tuple[int, int, int] = (0, 0, 0)
         self._wipe_rgb: Tuple[int, int, int] = (238, 119, 0)
         self._wipe_outline_rgb: Tuple[int, int, int] = (153, 68, 0)
+        self._letter_spacing_1080: float = 0.0
 
     def set_state(
         self,
@@ -284,6 +285,7 @@ class _StyleSampleBanner(QWidget):
         outline_rgb: Tuple[int, int, int],
         wipe_rgb: Tuple[int, int, int],
         wipe_outline_rgb: Tuple[int, int, int],
+        letter_spacing_1080: float = 0.0,
     ) -> None:
         self._bg_rgb = bg_rgb
         self._style = deepcopy(style)
@@ -291,6 +293,7 @@ class _StyleSampleBanner(QWidget):
         self._outline_rgb = outline_rgb
         self._wipe_rgb = wipe_rgb
         self._wipe_outline_rgb = wipe_outline_rgb
+        self._letter_spacing_1080 = float(letter_spacing_1080)
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -307,7 +310,7 @@ class _StyleSampleBanner(QWidget):
             sample = sample.upper()
 
         scale = min(0.45, max(0.24, (h - 24.0) / 110.0))
-        font = make_video_font(self._style, scale=scale)
+        font = make_video_font(self._style, scale=scale, letter_spacing_1080=self._letter_spacing_1080)
         fm = QFontMetricsF(font)
         max_w = max(40.0, w - 32.0)
         adv = fm.horizontalAdvance(sample)
@@ -624,6 +627,13 @@ class StyleEditorDialog(QDialog):
             uppercase=self.uppercase(),
         )
         cur_st = scratch.get_style(self._letter)
+        from ..ass_style_recall import resolve_snapshot_spacing_1080
+        sp_1080 = resolve_snapshot_spacing_1080(
+            self._header_ref.ass_style_snapshot,
+            self._letter,
+            cur_st.name,
+            self._header_ref.styles,
+        )
         self._banner.set_state(
             self._bg_rgb,
             cur_st,
@@ -631,6 +641,7 @@ class StyleEditorDialog(QDialog):
             self._outline_rgb,
             self._wipe_rgb,
             self._wipe_outline_rgb,
+            letter_spacing_1080=sp_1080,
         )
 
         max_fit = max_lines_per_page_16_9(scratch, self._letter)

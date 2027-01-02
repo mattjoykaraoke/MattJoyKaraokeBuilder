@@ -2,7 +2,7 @@
 
 **A modern, dark-mode karaoke lyric tap-syncing, syllable wiping, display-window, and video-finishing studio for Karaoke Builder Studio (`.kbp`) projects.**
 
-> **Status:** `v1.5.4` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
+> **Status:** `v1.5.6` — Created by **Matt Joy** ([GitHub](https://github.com/MattJoyKaraoke))
 >
 > **Tutorials:** Watch video walkthroughs in the **[Tutorials](#tutorials)** section at the bottom.
 

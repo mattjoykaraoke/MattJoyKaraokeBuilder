@@ -195,6 +195,7 @@ class PreviewCanvas(QWidget):
         )
 
         ass_fontsize_1080: Optional[float] = None
+        ass_spacing_1080: float = 0.0
         underline = False
         strikeout = False
         outline_w_override: Optional[float] = None
@@ -220,6 +221,14 @@ class PreviewCanvas(QWidget):
                 raw_fs = float(snap_fields.get("Fontsize", 0) or 0)
                 if raw_fs > 0:
                     ass_fontsize_1080 = raw_fs * res_scale
+            except (TypeError, ValueError):
+                pass
+            try:
+                raw_sp = float(snap_fields.get("Spacing", 0) or 0)
+                if abs(raw_sp) < 1e-6 and isinstance(snap_meta, dict) and "spacing" in snap_meta:
+                    raw_sp = float(snap_meta.get("spacing", 0) or 0)
+                if abs(raw_sp) > 1e-6:
+                    ass_spacing_1080 = raw_sp * res_scale
             except (TypeError, ValueError):
                 pass
             try:
@@ -288,6 +297,7 @@ class PreviewCanvas(QWidget):
             style.font_name,
             style.font_size,
             ass_fontsize_1080,
+            ass_spacing_1080,
             style.is_bold,
             style.is_italic,
             underline,
@@ -332,13 +342,20 @@ class PreviewCanvas(QWidget):
             style,
             scale=1.0,
             ass_fontsize_1080=ass_fontsize_1080,
+            letter_spacing_1080=ass_spacing_1080,
             underline=underline,
             strikeout=strikeout,
         )
         fm = QFontMetricsF(font)
         raw_full = "".join(syl_texts)
         full_text = raw_full.upper() if style.uppercase == "U" else raw_full
-        total_text_w = fm.horizontalAdvance(full_text)
+        adv_w = fm.horizontalAdvance(full_text)
+        if ass_spacing_1080 < 0 and full_text:
+            lp = QPainterPath()
+            lp.addText(0.0, 0.0, font, full_text)
+            total_text_w = max(adv_w, lp.boundingRect().width())
+        else:
+            total_text_w = adv_w
 
         if line.align == "L":
             x_start = safe_x_left
@@ -366,6 +383,10 @@ class PreviewCanvas(QWidget):
 
         text_path = QPainterPath()
         text_path.addText(x_start, baseline_y, font, full_text)
+        if ass_spacing_1080 < 0 and not text_path.isEmpty():
+            tp_rect = text_path.boundingRect()
+            if tp_rect.width() > usable_w or tp_rect.left() < safe_x_left - 0.5 or tp_rect.right() > safe_x_right + 0.5:
+                is_h_overflow = True
 
         shadow_alpha_qt = max(0, min(255, 255 - shadow_rgba[3]))
         has_shadow = shadow_dist > 0.0 and shadow_alpha_qt > 0

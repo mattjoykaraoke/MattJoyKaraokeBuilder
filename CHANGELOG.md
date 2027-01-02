@@ -5,6 +5,14 @@ All notable changes to **Matt Joy Karaoke Builder** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.6] - 2027-01-01
+
+### Added
+- **ChromaLyric `.ass` Kerning / Letter Spacing Recall & Preservation (`Finishing`, `16:9 Live Preview`, `Lyrics Wiping`, `Tap Sync` & `Project Settings`):**
+  - Added extraction, preservation, and live watcher recall of ChromaLyric `.ass` `Spacing` (positive and negative kerning, including `; chromalyric_style_meta:` `spacing` fallback when the `[V4+ Styles]` `Spacing` column is `0`), surfacing active kerning values (e.g., `kerning -4px`) in the `Finishing` recalled-style summary.
+  - Updated `.ass` style transplant on re-export to preserve `Spacing` and inject `{\fsp<value>}` override tags on `[Events]` `Dialogue:` lines for negative kerning (stripping prior `\fsp` tags first) so negative kerning survives round-trip exports cleanly.
+  - Applied resolution-scaled (`1920x1080`) recalled letter spacing across **16:9 Live Preview** (including pixmap cache invalidation and bounding-box horizontal overflow checks for negative spacing), **Lyrics Wiping** / `16:9` line-width measurement (`measure_line_16_9`), the **Tap Sync** rolling teleprompter, and the **Project Settings** style sample banner.
+
 ## [1.5.5] - 2026-12-27
 
 ### Fixed

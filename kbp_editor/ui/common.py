@@ -191,6 +191,7 @@ def make_video_font(
     scale: float = 1.0,
     *,
     ass_fontsize_1080: Optional[float] = None,
+    letter_spacing_1080: float = 0.0,
     underline: bool = False,
     strikeout: bool = False,
 ) -> QFont:
@@ -206,6 +207,8 @@ def make_video_font(
     font.setPixelSize(max(10, int(round(em_px_1080 * scale))))
     font.setBold(style.is_bold)
     font.setItalic(style.is_italic)
+    if abs(letter_spacing_1080) > 1e-6:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(letter_spacing_1080) * scale)
     if underline:
         font.setUnderline(True)
     if strikeout:
@@ -218,12 +221,27 @@ def measure_line_16_9(text: str, header: KbpHeader, style_letter: str = "A") -> 
     Measure `text` in 1920x1080 16:9 logical pixels using `header`'s style for `style_letter`.
     Returns `(line_width_px, usable_width_px, style)`.
     """
+    from ..ass_style_recall import resolve_snapshot_spacing_1080
+
     usable_w = video_usable_width(header)
-    style = header.get_style((style_letter or "A").upper())
-    font = make_video_font(style, scale=1.0)
+    st_letter = (style_letter or "A").upper()
+    style = header.get_style(st_letter)
+    sp_1080 = resolve_snapshot_spacing_1080(
+        header.ass_style_snapshot, st_letter, style.name, header.styles
+    )
+    font = make_video_font(style, scale=1.0, letter_spacing_1080=sp_1080)
     fm = QFontMetricsF(font)
     disp = text.upper() if style.uppercase == "U" else text
-    return fm.horizontalAdvance(disp), usable_w, style
+    adv = fm.horizontalAdvance(disp)
+    if sp_1080 < 0 and disp:
+        from PySide6.QtGui import QPainterPath
+
+        lp = QPainterPath()
+        lp.addText(0.0, 0.0, font, disp)
+        width = max(adv, lp.boundingRect().width())
+    else:
+        width = adv
+    return width, usable_w, style
 
 
 def line_vertical_bounds_16_9(

@@ -180,6 +180,16 @@ def extract_ass_style_snapshot(ass_path: str | Path) -> Optional[Dict[str, Any]]
     if not styles:
         return None
 
+    for sname, sfields in styles.items():
+        meta_entry = style_meta.get(sname)
+        if not isinstance(meta_entry, dict) or "spacing" not in meta_entry:
+            continue
+        cur_sp = _safe_float(sfields.get("Spacing"))
+        if cur_sp is None or abs(cur_sp) < 1e-6:
+            meta_sp = _safe_float(meta_entry.get("spacing"))
+            if meta_sp is not None and abs(meta_sp) > 1e-6:
+                sfields["Spacing"] = f"{meta_sp:g}"
+
     # Also treat style_meta flags that require ChromaLyric baking as baked effects
     if not has_baked_effects:
         for sname, meta in style_meta.items():
@@ -276,7 +286,9 @@ def transplant_ass_style_snapshot_to_text(
 
     section = ""
     fresh_format_cols: List[str] = []
+    events_format_cols: List[str] = []
     name_remap: Dict[str, str] = {}
+    neg_spacing_by_style: Dict[str, float] = {}
     transplanted_any = False
 
     new_lines: List[str] = []
@@ -307,10 +319,43 @@ def transplant_ass_style_snapshot_to_text(
                             merged[col] = fresh_name
                         elif col in matched_fields:
                             merged[col] = matched_fields[col]
+                    sp_val = _safe_float(merged.get("Spacing"))
+                    if (sp_val is None or abs(sp_val) < 1e-6) and matched_name in snap_meta:
+                        sp_val = _safe_float(snap_meta[matched_name].get("spacing"))
+                        if sp_val is not None and abs(sp_val) > 1e-6:
+                            merged["Spacing"] = f"{sp_val:g}"
+                    if sp_val is not None and sp_val < -1e-6:
+                        neg_spacing_by_style[fresh_name] = float(sp_val)
                     name_remap[matched_name] = fresh_name
                     new_lines.append(_format_style_line(merged, fresh_format_cols))
                     transplanted_any = True
                     continue
+
+        elif section == "events" and neg_spacing_by_style:
+            if lower.startswith("format:"):
+                fmt_payload = stripped.split(":", 1)[1]
+                events_format_cols = [c.strip() for c in fmt_payload.split(",") if c.strip()]
+                new_lines.append(line)
+                continue
+            if lower.startswith("dialogue:") and events_format_cols:
+                prefix, payload = line.split(":", 1)
+                raw_parts = payload.split(",", len(events_format_cols) - 1)
+                if len(raw_parts) == len(events_format_cols):
+                    style_idx = next(
+                        (i for i, c in enumerate(events_format_cols) if c.lower() == "style"),
+                        -1,
+                    )
+                    text_idx = len(events_format_cols) - 1
+                    if style_idx >= 0:
+                        d_style = raw_parts[style_idx].strip()
+                        neg_sp = neg_spacing_by_style.get(d_style)
+                        if neg_sp is not None:
+                            d_text = raw_parts[text_idx]
+                            cleaned_txt = re.sub(r"\\fsp-?[0-9.]+", "", d_text).replace("{}", "")
+                            fsp_str = f"{neg_sp:g}"
+                            raw_parts[text_idx] = f"{{\\fsp{fsp_str}}}{cleaned_txt}"
+                            new_lines.append(f"{prefix}:" + ",".join(raw_parts))
+                            continue
 
         new_lines.append(line)
 
@@ -501,6 +546,42 @@ def resolve_snapshot_style_for_letter(
         else None
     )
     return sname, fields, meta_entry
+
+
+def resolve_snapshot_spacing_1080(
+    snapshot: Optional[Dict[str, Any]],
+    letter: str,
+    style_name: str = "",
+    header_styles: Optional[Dict[str, KbpStyle]] = None,
+) -> float:
+    """
+    Resolve the ASS `Spacing` (kerning) for KBP style `letter` scaled to 1920x1080 logical pixels.
+    Returns `0.0` if no snapshot or style match exists.
+    """
+    if not isinstance(snapshot, dict):
+        return 0.0
+    _sname, fields, meta_entry = resolve_snapshot_style_for_letter(
+        snapshot, letter, style_name, header_styles
+    )
+    if fields is None and meta_entry is None:
+        return 0.0
+    raw_sp = _safe_float(fields.get("Spacing")) if isinstance(fields, dict) else None
+    if (raw_sp is None or abs(raw_sp) < 1e-6) and isinstance(meta_entry, dict):
+        meta_sp = _safe_float(meta_entry.get("spacing"))
+        if meta_sp is not None and abs(meta_sp) > 1e-6:
+            raw_sp = meta_sp
+    if raw_sp is None or abs(raw_sp) < 1e-6:
+        return 0.0
+    try:
+        play_res_x = max(1, int(snapshot.get("play_res_x") or 1920))
+    except (TypeError, ValueError):
+        play_res_x = 1920
+    try:
+        play_res_y = max(1, int(snapshot.get("play_res_y") or 1080))
+    except (TypeError, ValueError):
+        play_res_y = 1080
+    res_scale = min(1920.0 / play_res_x, 1080.0 / play_res_y)
+    return float(raw_sp) * res_scale
 
 
 def apply_snapshot_to_extended_palette(

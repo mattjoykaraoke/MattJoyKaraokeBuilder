@@ -1607,6 +1607,33 @@ class FinishingView(QWidget):
         bg = str(snap.get("background_hex", "") or "").strip()
         if bg:
             details.append(f"bg {bg}")
+        snap_styles = snap.get("styles")
+        snap_meta = snap.get("style_meta")
+        if isinstance(snap_styles, dict):
+            seen_sp: List[str] = []
+            for sname, sfields in snap_styles.items():
+                if str(sname).lower().endswith("_fixed") or not isinstance(sfields, dict):
+                    continue
+                raw_sp = sfields.get("Spacing")
+                sp_val = 0.0
+                try:
+                    if raw_sp is not None and str(raw_sp).strip() != "":
+                        sp_val = float(str(raw_sp).strip())
+                except ValueError:
+                    sp_val = 0.0
+                if abs(sp_val) < 1e-6 and isinstance(snap_meta, dict):
+                    m_entry = snap_meta.get(sname)
+                    if isinstance(m_entry, dict) and "spacing" in m_entry:
+                        try:
+                            sp_val = float(m_entry["spacing"])
+                        except (TypeError, ValueError):
+                            sp_val = 0.0
+                if abs(sp_val) > 1e-6:
+                    tag = f"{sp_val:+g}px"
+                    if tag not in seen_sp:
+                        seen_sp.append(tag)
+            if seen_sp:
+                details.append(f"kerning {', '.join(seen_sp[:2])}")
         if snapshot_needs_chromalyric_rebake(snap):
             details.append("ChromaLyric effects")
         detail_txt = f" ({', '.join(details)})" if details else ""
