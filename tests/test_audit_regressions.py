@@ -162,26 +162,17 @@ def test_updater_prerelease_sort_and_truncated_download(tmp_path: Path, monkeypa
     assert "incomplete" in errors[0].lower() or "size" in errors[0].lower() or "truncat" in errors[0].lower() or errors[0]
 
 
-def test_ass_export_offset_false_style_comma_and_alpha(tmp_path: Path, monkeypatch):
-    import kbputils
-
-    seen_kwargs = {}
-    orig_converter = kbputils.AssConverter
-
-    class _SpyConverter(orig_converter):
-        def __init__(self, *args, **kwargs):
-            seen_kwargs.update(kwargs)
-            super().__init__(*args, **kwargs)
-
-    monkeypatch.setattr(kbputils, "AssConverter", _SpyConverter)
-
+def test_ass_export_offset_false_style_comma_and_alpha(tmp_path: Path):
     proj = _make_sample_project()
     proj.header.set_style_names({"A": "Lead, Singer"})
+    proj.pages[0].lines[0].display_start = 123
+    proj.pages[0].lines[0].display_end = 345
     out = tmp_path / "out.ass"
     convert_project_to_ass(proj, out)
-    assert seen_kwargs.get("offset") is False
-    ass_text = out.read_text(encoding="utf-8")
-    assert "Lead, Singer" not in ass_text.splitlines()[0]
+    ass_text = out.read_text(encoding="utf_8_sig")
+    assert "Lead, Singer" not in ass_text
+    assert "Style: Style01_Lead Singer," in ass_text
+    assert "Dialogue: 0,0:00:01.23,0:00:03.45,Style01_Lead Singer," in ass_text
 
     # Verify index-0 alpha preservation in _apply_extended_palette_to_ass_doc
     fake_style = SimpleNamespace(

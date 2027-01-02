@@ -448,7 +448,7 @@ class _ToolPathsDialog(QDialog):
 class FinishingView(QWidget):
     """
     'Finishing' tab for post-sync finalization and export tools:
-    - Standalone .kbp -> .ass conversion via kbputils
+    - Standalone .kbp/.mjkp -> .ass conversion (built-in native converter)
     - Direct launch in ChromaLyric (with optional collapsible CLI styling options)
     """
 
@@ -601,7 +601,7 @@ class FinishingView(QWidget):
 
         sec_desc = QLabel(
             "Generates an Advanced SubStation Alpha (.ass) karaoke subtitle file directly "
-            "from the active project using kbputils.",
+            "from the active project.",
             ass_box,
         )
         sec_desc.setWordWrap(True)

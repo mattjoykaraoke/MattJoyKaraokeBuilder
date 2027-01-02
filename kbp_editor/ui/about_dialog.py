@@ -177,7 +177,8 @@ class AboutDialog(QDialog):
             f"<b>GitHub:</b> <a href='{APP_GITHUB_URL}' style='color: #60a5fa;'>{APP_GITHUB_URL}</a><br>"
             f"<b>Contact:</b> <a href='mailto:{APP_EMAIL}' style='color: #60a5fa;'>{APP_EMAIL}</a><br>"
             f"<b>License:</b> Proprietary — All Rights Reserved © 2026 {APP_AUTHOR}<br>"
-            "<span style='color: #94a3b8;'>Uses LGPL / BSD / MIT open-source libraries (see Attribution)</span>",
+            "<span style='color: #94a3b8;'>Uses LGPL / BSD / MIT open-source libraries (see Attribution)</span><br>"
+            "<span style='color: #94a3b8;'>Special thanks to <a href='https://github.com/ItMightBeKaraoke/kbputils' style='color: #60a5fa;'>ItMightBeKaraoke</a> for original KBP→ASS workflow conventions</span>",
             self,
         )
         info_lbl.setOpenExternalLinks(True)

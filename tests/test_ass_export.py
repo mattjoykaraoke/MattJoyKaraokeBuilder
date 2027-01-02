@@ -228,3 +228,133 @@ def test_ass_export_strips_mid_syllable_underscores_and_preserves_progress_bars(
     assert "he llo " in proj_text
     assert "he_llo" not in proj_text
 
+
+def test_native_ass_export_does_not_import_kbputils_or_ass(tmp_path: Path, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "kbputils", None)
+    monkeypatch.setitem(sys.modules, "ass", None)
+
+    proj = _make_valid_kbp_project("Native Band", "Zero Deps")
+    out_ass = tmp_path / "native_only.ass"
+    convert_project_to_ass(proj, out_ass)
+    text = out_ass.read_text(encoding="utf_8_sig")
+    assert "Title: Native Band - Zero Deps" in text
+    assert "Style: Style01_Default,Arial,84," in text
+    assert "Dialogue: 0,0:00:01.00,0:00:03.50,Style01_Default," in text
+
+
+def test_native_ass_core_features_and_metadata(tmp_path: Path):
+    proj = _make_valid_kbp_project("The Artists", "Great Song")
+    proj.source_path = tmp_path / "song.kbp"
+    proj.header.set_audio_path("backing.mp3")
+    # Default detail_level is 2 (progressive); add an instant syllable (flag=5) and default (flag=0)
+    proj.pages = [
+        Page(lines=[
+            Line("C", "A", 100, 350, syllables=[
+                Syllable("  Go{~}now", 120, 160, flag="0"),
+                Syllable(" ", 161, 170, flag="5"),  # 1 cs gap after 160 -> merged into Go/now
+                Syllable(r"a\Nb\nc\hd", 180, 220, flag="5"),
+            ]),
+            Line("C", "A", 0, 0, syllables=[]),  # spacer row advances vertical grid
+            Line("L", "A", 400, 600, extra_fields=["0", "0", "15"], syllables=[
+                Syllable("Turned", 410, 500, flag="2"),
+            ]),
+            Line("R", "A", 650, 800, syllables=[
+                Syllable("Right", 660, 740, flag="2"),
+            ]),
+        ])
+    ]
+    out_ass = tmp_path / "features.ass"
+    convert_project_to_ass(proj, out_ass)
+    text = out_ass.read_text(encoding="utf_8_sig")
+
+    assert "Title: The Artists - Great Song" in text
+    assert f"; kbputils_audio_1.0 {tmp_path / 'backing.mp3'}" in text
+    assert "; kbputils_background_1.0 color: #005555" in text
+
+    dialogues = [ln for ln in text.splitlines() if ln.startswith("Dialogue:")]
+    assert len(dialogues) == 3
+
+    # Majority alignment for A is C (2 vs 1 L vs 1 R), so \an omitted on C, present on L/R
+    assert r"{\pos(960,95)}{\fad(0,0)}{\k20}{\kf41}\h Go/now{\k9} " in dialogues[0]
+    assert "\\\u200bN" in dialogues[0]
+    assert "\\\u200bn" in dialogues[0]
+    assert "\\\u200bh" in dialogues[0]
+    assert r"{\k10}{\k40}a" in dialogues[0]
+
+    # Spacer row 1 skipped, so row_idx=2 -> y = (7 + 2*31 + 12)*5 = 405
+    assert r"{\an7\frz15\pos(51,405)}" in dialogues[1]
+    assert r"{\an9\pos(1869,560)}" in dialogues[2]
+
+
+def test_native_ass_bugfixes_braces_fixed_uppercase_and_fades(tmp_path: Path):
+    proj = _make_valid_kbp_project("Fix", "Suite")
+    proj.header.styles["A"].uppercase = "U"
+    proj.pages = [
+        Page(lines=[
+            Line("C", "A", 100, 150, syllables=[
+                Syllable("he{l}lo {~} ", 100, 125),
+                Syllable("world", 125, 150),
+            ]),
+            Line("L", "a", 200, 260, syllables=[
+                Syllable(r"  {fixed} {~} line\Nok", 200, 260),
+            ]),
+        ])
+    ]
+    out_ass = tmp_path / "fixes.ass"
+    convert_project_to_ass(proj, out_ass, options=AssExportOptions(fade_in=400, fade_out=400))
+    text = out_ass.read_text(encoding="utf_8_sig")
+    dialogues = [ln for ln in text.splitlines() if ln.startswith("Dialogue:")]
+    assert len(dialogues) == 2
+
+    # Timed line: uppercase, {~} -> /, { } -> ( ), no \1 corruption, clamped fades (500ms -> 250,250)
+    assert r"\fad(250,250)" in dialogues[0]
+    assert "HE(L)LO / " in dialogues[0]
+    assert "WORLD" in dialogues[0]
+    assert r"\1" not in dialogues[0]
+
+    # Fixed line: escapes leading space, braces, {~}, \N, uppercases, clamped fades (600ms -> 300,300)
+    assert r"\fad(300,300)" in dialogues[1]
+    assert r"\h (FIXED) / LINE" in dialogues[1]
+    assert "\\\u200bN" in dialogues[1]
+    assert "{FIXED}" not in dialogues[1]
+
+
+def test_native_ass_real_2d_shadows_and_outline_wipe_layers(tmp_path: Path):
+    proj = _make_valid_kbp_project("Shadow", "Test")
+    proj.header.styles["A"].shadow_offset = (2, 2)
+    out_diag = tmp_path / "diag.ass"
+    convert_project_to_ass(proj, out_diag)
+    diag_txt = out_diag.read_text(encoding="utf_8_sig")
+    assert "Style: Style01_Default,Arial,84," in diag_txt
+    assert ",10,10,8,0,0,0,0" in diag_txt
+    assert r"\xshad" not in diag_txt
+
+    # Vertical-only shadow (0, 3) -> \xshad0\yshad15
+    proj.header.styles["A"].shadow_offset = (0, 3)
+    out_vert = tmp_path / "vert.ass"
+    convert_project_to_ass(proj, out_vert)
+    vert_txt = out_vert.read_text(encoding="utf_8_sig")
+    assert r"\xshad0\yshad15" in vert_txt
+
+    # Negative/opposite-sign shadow (-2, 2) -> \xshad-10\yshad10 (never averages to 0!)
+    proj.header.styles["A"].shadow_offset = (-2, 2)
+    proj.header.outline_wipe_enabled = True
+    out_neg = tmp_path / "neg_wipe.ass"
+    convert_project_to_ass(proj, out_neg)
+    neg_txt = out_neg.read_text(encoding="utf_8_sig")
+    dialogues = [ln for ln in neg_txt.splitlines() if ln.startswith("Dialogue:")]
+    assert len(dialogues) == 3
+
+    shad_ev, base_ev, wipe_ev = dialogues
+    assert "ChromaShadow2D" in shad_ev
+    assert r"\xshad-10\yshad10" in shad_ev
+    assert "ChromaOutlineWipe" in wipe_ev
+    assert r"\xshad0\yshad0" in base_ev
+    assert r"\xshad-10" not in base_ev
+    assert r"\yshad10" not in base_ev
+    assert r"\xshad0\yshad0" in wipe_ev
+    assert r"\xshad-10" not in wipe_ev
+    assert r"\yshad10" not in wipe_ev
+

@@ -69,23 +69,19 @@ version_info = VSVersionInfo(
 )
 
 sf_datas, sf_binaries, sf_hidden = collect_all("_soundfile_data")
-kbp_datas, kbp_binaries, kbp_hidden = collect_all("kbputils")
 
 datas = [
     (str(PROJECT_ROOT / "assets"), "assets"),
     (str(PROJECT_ROOT / "LICENSE"), "."),
     (str(PROJECT_ROOT / "THIRD_PARTY_LICENSES.md"), "."),
-] + sf_datas + kbp_datas
+] + sf_datas
 
-binaries = list(sf_binaries) + list(kbp_binaries)
+binaries = list(sf_binaries)
 
 hiddenimports = [
-    "kbputils",
-    "ass",
-    "charset_normalizer",
     "soundfile",
     "_soundfile_data",
-] + sf_hidden + kbp_hidden
+] + sf_hidden
 
 excludes = [
     "PySide6.QtWebEngineCore",

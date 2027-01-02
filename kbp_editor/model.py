@@ -1196,6 +1196,16 @@ class Line:
             self.extra_fields.append("0")
         self.extra_fields[1] = str(int(val))
 
+    @property
+    def rotation(self) -> int:
+        """KBP line rotation angle (`extra_fields[2]`) in degrees."""
+        if len(self.extra_fields) >= 3:
+            try:
+                return int(self.extra_fields[2])
+            except ValueError:
+                return 0
+        return 0
+
     def refresh_leading_glyph(self) -> None:
         """Mark a leading non-alphanumeric syllable on a timed line as a lead-in glyph."""
         if self.is_spacer or self.is_fixed or not self.syllables:

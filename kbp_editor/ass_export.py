@@ -1,12 +1,18 @@
 from __future__ import annotations
 
-import io
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from .ass_converter import (
+    OVERFLOW_BOTTOM_SPLIT,
+    OVERFLOW_EVEN_SPLIT,
+    OVERFLOW_NO_WRAP,
+    OVERFLOW_TOP_SPLIT,
+    project_to_ass_document,
+)
 from .ass_outline_wipe import (
     bake_outline_wipe_into_ass_doc,
     format_ass_color_rgba,
@@ -26,18 +32,11 @@ from .model import (
     KbpExtendedPalette,
     KbpProject,
     atomic_write_text,
-    normalize_syllable_underscores,
     read_kbp_text,
     rgb_to_hex24,
-    sanitize_style_name,
     style_index_to_letter,
     suggest_project_filename,
 )
-
-OVERFLOW_NO_WRAP = "no_wrap"
-OVERFLOW_EVEN_SPLIT = "even_split"
-OVERFLOW_TOP_SPLIT = "top_split"
-OVERFLOW_BOTTOM_SPLIT = "bottom_split"
 
 OVERFLOW_CHOICES = (
     (OVERFLOW_NO_WRAP, "No Wrap"),
@@ -65,28 +64,6 @@ class AssExportOptions:
     outline_wipe: Optional[bool] = None
 
 
-def _import_kbputils():
-    try:
-        import kbputils  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise RuntimeError(
-            "kbputils is not installed in this Python environment. "
-            "Install it with: pip install kbputils"
-        ) from exc
-    return kbputils
-
-
-def _resolve_overflow(kbputils_mod, overflow_key: str):
-    ass_overflow = kbputils_mod.AssOverflow
-    mapping = {
-        OVERFLOW_NO_WRAP: ass_overflow.NO_WRAP,
-        OVERFLOW_EVEN_SPLIT: ass_overflow.EVEN_SPLIT,
-        OVERFLOW_TOP_SPLIT: ass_overflow.TOP_SPLIT,
-        OVERFLOW_BOTTOM_SPLIT: ass_overflow.BOTTOM_SPLIT,
-    }
-    return mapping.get(overflow_key, ass_overflow.NO_WRAP)
-
-
 def suggest_ass_path(project: KbpProject, fallback_dir: Optional[Path] = None) -> Path:
     """
     Build a sensible default `.ass` output path for `project`.
@@ -106,17 +83,8 @@ def suggest_ass_path(project: KbpProject, fallback_dir: Optional[Path] = None) -
     return Path(filename)
 
 
-def _kbp_text_to_kbpfile(content: str, filename_hint: str):
-    kbputils = _import_kbputils()
-    buf = io.StringIO(content)
-    buf.filename = filename_hint  # type: ignore[attr-defined]
-    kbp_file = kbputils.KBPFile(buf)
-    kbp_file.filename = filename_hint
-    return kbp_file
-
-
-def load_kbp_for_ass(kbp_path: str | Path):
-    """Load a `.kbp` (UTF-8 with CP1252 fallback) or synced `.mjkp` file from disk."""
+def _load_project_for_ass(kbp_path: str | Path) -> KbpProject:
+    """Load a `.kbp` (UTF-8 with CP1252 fallback) or synced `.mjkp` file into a `KbpProject`."""
     path = Path(kbp_path)
     if path.suffix.lower() == ".mjkp":
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -125,16 +93,9 @@ def load_kbp_for_ass(kbp_path: str | Path):
             raise ValueError(
                 f"'{path.name}' is an unsynced .mjkp draft and does not contain synced KBP data."
             )
-        return _kbp_text_to_kbpfile(synced_text, str(path))
+        return KbpProject.from_text(synced_text, source_path=path, auto_repair=False)
     content = read_kbp_text(path)
-    return _kbp_text_to_kbpfile(content, str(path))
-
-
-def project_to_kbpfile(project: KbpProject):
-    """Serialize an in-memory `KbpProject` into a `kbputils.KBPFile`."""
-    content = project.to_bytes().decode("utf-8")
-    hint = str(project.source_path) if project.source_path is not None else "project.kbp"
-    return _kbp_text_to_kbpfile(content, hint)
+    return KbpProject.from_text(content, source_path=path, auto_repair=False)
 
 
 def _rgb_to_ass_color(rgb: Tuple[int, int, int], alpha: int = 0) -> str:
@@ -212,7 +173,7 @@ def _load_sibling_mjkp_style_snapshot(kbp_path: Path) -> Optional[Dict[str, Any]
 
 
 def _write_ass_document(
-    kbp_file,
+    project: KbpProject,
     output_path: str | Path,
     options: AssExportOptions,
     *,
@@ -243,32 +204,15 @@ def _write_ass_document(
     if needs_rebake:
         resolved_cl_exe = find_chromalyric_exe(str(chromalyric_exe) if chromalyric_exe else "")
 
-    kbputils = _import_kbputils()
-    for st in getattr(kbp_file, "styles", ()):
-        raw_name = getattr(st, "name", "")
-        if raw_name and ("," in raw_name or "\n" in raw_name or "\r" in raw_name):
-            st.name = sanitize_style_name(raw_name)
-    for page in getattr(kbp_file, "pages", ()):
-        for line in getattr(page, "lines", ()):
-            for idx, syl in enumerate(line.syllables):
-                cleaned = normalize_syllable_underscores(syl.syllable)
-                if getattr(line, "is_fixed", False):
-                    cleaned = cleaned.replace("{", "(").replace("}", ")")
-                if cleaned != syl.syllable:
-                    line.syllables[idx] = syl._replace(syllable=cleaned)
-    overflow_val = _resolve_overflow(kbputils, options.overflow)
-    converter = kbputils.AssConverter(
-        kbp_file,
+    doc = project_to_ass_document(
+        project,
         target_x=int(options.target_x),
         target_y=int(options.target_y),
         fade_in=int(options.fade_in),
         fade_out=int(options.fade_out),
-        overflow=overflow_val,
-        offset=False,
+        overflow=options.overflow,
+        extended_palette=extended_palette,
     )
-    doc = converter.ass_document()
-    if extended_palette is not None and extended_palette.enabled:
-        _apply_extended_palette_to_ass_doc(doc, extended_palette)
 
     # If ChromaLyric will rebake shadows/outline wipe in one clean pass, skip MJKB's pre-bake
     bake_ow_here = bool(outline_wipe) and not (needs_rebake and resolved_cl_exe is not None)
@@ -280,9 +224,7 @@ def _write_ass_document(
         style_wipe_outline_rgbas[name] = parse_ass_color_rgba(getattr(st, "back_color", None), (0, 0, 0, 0))
     bake_outline_wipe_into_ass_doc(doc, style_wipe_outline_rgbas, enabled=bake_ow_here)
 
-    buf = io.StringIO()
-    doc.dump_file(buf)
-    ass_text = buf.getvalue()
+    ass_text = doc.dump_text()
 
     if eff_snapshot is not None:
         ass_text, _transplanted = transplant_ass_style_snapshot_to_text(ass_text, eff_snapshot)
@@ -311,7 +253,6 @@ def convert_project_to_ass(
 ) -> Path:
     """Convert an in-memory `KbpProject` directly to an `.ass` subtitle file."""
     opts = options if options is not None else AssExportOptions()
-    kbp_file = project_to_kbpfile(project)
     eff_outline_wipe = (
         bool(project.header.outline_wipe_enabled)
         if opts.outline_wipe is None
@@ -323,7 +264,7 @@ def convert_project_to_ass(
         else project.header.ass_style_snapshot
     )
     return _write_ass_document(
-        kbp_file,
+        project,
         output_path,
         opts,
         extended_palette=project.header.extended_palette,
@@ -351,7 +292,7 @@ def convert_kbp_file_to_ass(
     """Convert a `.kbp` file on disk to an `.ass` subtitle file."""
     opts = options if options is not None else AssExportOptions()
     path = Path(kbp_path)
-    kbp_file = load_kbp_for_ass(path)
+    project = _load_project_for_ass(path)
     ext_sib, ow_sib = _load_sibling_mjkp_options(path)
     ext = extended_palette if extended_palette is not None else ext_sib
     eff_outline_wipe = ow_sib if opts.outline_wipe is None else bool(opts.outline_wipe)
@@ -361,7 +302,7 @@ def convert_kbp_file_to_ass(
         else _load_sibling_mjkp_style_snapshot(path)
     )
     return _write_ass_document(
-        kbp_file,
+        project,
         output_path,
         opts,
         extended_palette=ext,

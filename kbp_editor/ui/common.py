@@ -11,6 +11,14 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QIcon, QPainter, QPen, Q
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from .. import APP_SETTINGS_APP, APP_SETTINGS_ORG
+from ..ass_converter import (
+    ASS_FONT_HEIGHT_FACTOR,
+    CDG_BORDER_X,
+    CDG_BORDER_Y,
+    CDG_DEFAULT_LINE_HEIGHT,
+    CDG_RES_WITH_BORDER,
+    rescale_scalar,
+)
 from ..audio import WaveformData
 from ..model import KbpHeader, KbpStyle
 
@@ -118,13 +126,13 @@ def repaint_playhead_strip(
 
 VIDEO_LOGICAL_W = 1920.0
 VIDEO_LOGICAL_H = 1080.0
-VIDEO_CDG_SCALE_X = VIDEO_LOGICAL_W / 300.0
-VIDEO_CDG_SCALE_Y = VIDEO_LOGICAL_H / 216.0
-VIDEO_CDG_BORDER_X = 6.0
-VIDEO_CDG_BORDER_Y = 12.0
-VIDEO_CDG_LINE_HEIGHT = 19.0
+VIDEO_CDG_SCALE_X = VIDEO_LOGICAL_W / CDG_RES_WITH_BORDER[0]
+VIDEO_CDG_SCALE_Y = VIDEO_LOGICAL_H / CDG_RES_WITH_BORDER[1]
+VIDEO_CDG_BORDER_X = float(CDG_BORDER_X)
+VIDEO_CDG_BORDER_Y = float(CDG_BORDER_Y)
+VIDEO_CDG_LINE_HEIGHT = float(CDG_DEFAULT_LINE_HEIGHT)
 VIDEO_ASS_SCALE = min(VIDEO_CDG_SCALE_X, VIDEO_CDG_SCALE_Y)
-VIDEO_ASS_FONT_FACTOR = 1.4
+VIDEO_ASS_FONT_FACTOR = ASS_FONT_HEIGHT_FACTOR
 BORDER_NEAR_RATIO = 0.95
 BORDER_OVERFLOW_RATIO = 1.00
 
@@ -141,7 +149,7 @@ def video_safe_bounds(header: KbpHeader) -> Tuple[float, float, float]:
 
 
 def video_usable_width(header: KbpHeader) -> float:
-    """Return the usable 16:9 (1920x1080) horizontal safe width matching `kbputils` margins."""
+    """Return the usable 16:9 (1920x1080) horizontal safe width matching `ass_converter` margins."""
     return video_safe_bounds(header)[2]
 
 
@@ -161,13 +169,35 @@ def video_row_pitch(header: KbpHeader) -> float:
 
 
 def video_ass_fontsize(style: KbpStyle) -> float:
-    """Return the 1080p ASS Fontsize matching `kbputils.AssConverter.rescale_scalar(..., font=True, border=True)`."""
-    return float(style.font_size) * VIDEO_ASS_SCALE * VIDEO_ASS_FONT_FACTOR
+    """Return the 1080p ASS Fontsize matching `ass_converter.rescale_scalar(..., font=True, border=True)`."""
+    return float(
+        rescale_scalar(
+            float(style.font_size),
+            int(VIDEO_LOGICAL_W),
+            int(VIDEO_LOGICAL_H),
+            allow_float=True,
+            border=True,
+            font=True,
+        )
+    )
 
 
 def video_ass_outline(style: KbpStyle) -> float:
-    """Return the 1080p ASS outline thickness matching `kbputils.AssConverter`."""
-    return max(1.0, (sum(style.outline_widths) / 4.0) * VIDEO_ASS_SCALE)
+    """Return the 1080p ASS outline thickness matching `ass_converter`."""
+    return max(
+        1.0,
+        float(
+            rescale_scalar(
+                sum(style.outline_widths),
+                int(VIDEO_LOGICAL_W),
+                int(VIDEO_LOGICAL_H),
+                allow_float=True,
+                border=True,
+                font=False,
+            )
+        )
+        / 4.0,
+    )
 
 
 def _font_height_to_em_ratio(font_name: str, is_bold: bool, is_italic: bool) -> float:
@@ -195,7 +225,7 @@ def make_video_font(
     underline: bool = False,
     strikeout: bool = False,
 ) -> QFont:
-    """Build a QFont matching the 1080p ASS rendered height (`kbputils.AssConverter`), scaled by `scale`."""
+    """Build a QFont matching the 1080p ASS rendered height (`ass_converter`), scaled by `scale`."""
     ass_h = (
         float(ass_fontsize_1080)
         if (ass_fontsize_1080 is not None and ass_fontsize_1080 > 0)
@@ -252,7 +282,7 @@ def line_vertical_bounds_16_9(
 ) -> Tuple[float, float, bool]:
     """
     Compute `(line_top, line_bottom, is_v_overflow)` in 1920x1080 16:9 logical pixels
-    matching `kbputils.AssConverter.get_pos(..., border=True)`.
+    matching `ass_converter` vertical grid positioning (`border=True`).
     """
     _margin_l, _margin_r, margin_t, _line_spacing = header.margins
     _safe_y_top, safe_y_bottom, _usable_h = video_vertical_safe_bounds(header)

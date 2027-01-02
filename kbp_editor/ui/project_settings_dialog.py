@@ -782,7 +782,7 @@ class ProjectSettingsDialog(QDialog):
     def _build_margins_section(self) -> QFrame:
         card, layout = self._make_section_card(
             "<b>Top Margin &amp; Line Spacing</b>",
-            "Adjust vertical Top margin and Line Spacing (CDG units). Reflected live in the 16:9 preview and exported to .ass via kbputils.",
+            "Adjust vertical Top margin and Line Spacing (CDG units). Reflected live in the 16:9 preview and exported to .ass.",
         )
 
         m = self._header.margins if len(self._header.margins) >= 4 else DEFAULT_KBP_MARGINS

@@ -40,9 +40,7 @@ def test_third_party_licenses_completeness_and_user_facing():
         "cffi",
         "MIT No Attribution",
         "pycparser",
-        "kbputils",
-        "ass_imbk",
-        "charset-normalizer",
+        "ItMightBeKaraoke",
         "GNU LESSER GENERAL PUBLIC LICENSE",
         "Version 2.1",
         "Version 3",
@@ -79,7 +77,7 @@ def test_licenses_dialog_renders_markdown_without_raw_fences(monkeypatch):
 
     tp_plain = dlg._third_party_view.toPlainText()
     assert "```" not in tp_plain
-    assert "charset-normalizer" in tp_plain
+    assert "libsndfile" in tp_plain
     assert "MIT No Attribution" in tp_plain
     assert "GNU LESSER GENERAL PUBLIC LICENSE" in tp_plain
     assert "GCC RUNTIME LIBRARY EXCEPTION" in tp_plain
@@ -88,7 +86,7 @@ def test_licenses_dialog_renders_markdown_without_raw_fences(monkeypatch):
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: opened_urls.append(u.toString()) or True)
 
     dlg._open_external_url(QUrl("https://www.qt.io/qt-for-python"))
-    dlg._open_external_url(QUrl("http://github.com/itmightbekaraoke/python-ass"))
+    dlg._open_external_url(QUrl("http://ffmpeg.org"))
     dlg._open_external_url(QUrl("mailto:mattjoykaraoke@gmail.com"))
     dlg._open_external_url(QUrl("file:///C:/Windows/System32/calc.exe"))
     dlg._open_external_url(QUrl("LICENSE"))
@@ -96,7 +94,7 @@ def test_licenses_dialog_renders_markdown_without_raw_fences(monkeypatch):
 
     assert opened_urls == [
         "https://www.qt.io/qt-for-python",
-        "http://github.com/itmightbekaraoke/python-ass",
+        "http://ffmpeg.org",
         "mailto:mattjoykaraoke@gmail.com",
     ]
 

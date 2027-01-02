@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 _KARAOKE_TAG_RE = re.compile(r"\\(kt|kf|ko|K|k)(-?\d+)")
 _STRIP_KARAOKE_TAG_RE = re.compile(r"\\(?:kt|kf|ko|K|k)-?\d+")
+_STRIP_SHADOW_TAG_RE = re.compile(r"\\(?:xshad|yshad|shad)[-+]?\d+(?:\.\d+)?")
 _AN_TAG_RE = re.compile(r"\\an([1-9])(?![0-9])")
 _POS_TAG_RE = re.compile(r"\\pos\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)")
 _FRZ_TAG_RE = re.compile(r"\\frz\s*([-+]?\d+(?:\.\d+)?)")
@@ -165,6 +166,16 @@ def strip_karaoke_tags(text: str) -> str:
 
     def _clean_block(m: re.Match[str]) -> str:
         inner = _STRIP_KARAOKE_TAG_RE.sub("", m.group(1))
+        return f"{{{inner}}}" if inner else ""
+
+    return re.sub(r"\{([^}]*)\}", _clean_block, text)
+
+
+def strip_shadow_tags(text: str) -> str:
+    """Remove ASS shadow override tags (`\\xshad`, `\\yshad`, `\\shad`) and empty `{}` blocks."""
+
+    def _clean_block(m: re.Match[str]) -> str:
+        inner = _STRIP_SHADOW_TAG_RE.sub("", m.group(1))
         return f"{{{inner}}}" if inner else ""
 
     return re.sub(r"\{([^}]*)\}", _clean_block, text)
@@ -489,9 +500,12 @@ def bake_outline_wipe_into_ass_doc(
         orig_effect = str(getattr(ev, "effect", "") or "")
         wipe_effect = f"ChromaOutlineWipe;{orig_effect}" if orig_effect else "ChromaOutlineWipe"
         shadow_dist = float(getattr(st, "shadow", 0) or 0)
+        shadow_x = float(getattr(st, "shadow_x", 0) or 0)
+        shadow_y = float(getattr(st, "shadow_y", 0) or 0)
+        has_shadow = (shadow_dist > 0.0) or (abs(shadow_x) > 1e-6) or (abs(shadow_y) > 1e-6)
         stripped_text = strip_karaoke_tags(text)
 
-        if shadow_dist > 0.0:
+        if has_shadow:
             shad_ev = copy.deepcopy(ev)
             shad_ev.layer = base_layer
             shad_ev.effect = f"ChromaShadow2D;{orig_effect}" if orig_effect else "ChromaShadow2D"
@@ -502,13 +516,13 @@ def bake_outline_wipe_into_ass_doc(
             base_ev = copy.deepcopy(ev)
             base_ev.layer = base_layer + 1
             base_ev.effect = orig_effect
-            base_ev.text = f"{{\\xshad0\\yshad0{base_fill_tag}{iclip_tags}}}{text}"
+            base_ev.text = f"{{\\xshad0\\yshad0{base_fill_tag}{iclip_tags}}}{strip_shadow_tags(text)}"
             new_events.append(base_ev)
 
             wipe_ev = copy.deepcopy(ev)
             wipe_ev.layer = base_layer + 2
             wipe_ev.effect = wipe_effect
-            wipe_ev.text = f"{{\\xshad0\\yshad0{wipe_out_tag}{clip_tags}}}{stripped_text}"
+            wipe_ev.text = f"{{\\xshad0\\yshad0{wipe_out_tag}{clip_tags}}}{strip_shadow_tags(stripped_text)}"
             new_events.append(wipe_ev)
         else:
             base_ev = copy.deepcopy(ev)

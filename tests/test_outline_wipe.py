@@ -276,7 +276,7 @@ def test_ffmpeg_libass_renders_distinct_outline_wipe_colors(tmp_path: Path):
     convert_project_to_ass(proj_on, ass_on)
     img_on = _render_frame(ass_on, tmp_path / "frame_on.png")
 
-    left_on = _count_colors(img_on, 500, 900)
+    left_on = _count_colors(img_on, 500, 820)
     right_on = _count_colors(img_on, 1020, 1420)
     assert left_on["red"] > 20
     assert left_on["yellow"] > 20
@@ -293,7 +293,7 @@ def test_ffmpeg_libass_renders_distinct_outline_wipe_colors(tmp_path: Path):
     convert_project_to_ass(proj_off, ass_off)
     img_off = _render_frame(ass_off, tmp_path / "frame_off.png")
 
-    left_off = _count_colors(img_off, 500, 900)
+    left_off = _count_colors(img_off, 500, 820)
     right_off = _count_colors(img_off, 1020, 1420)
     assert left_off["red"] == 0
     assert right_off["red"] == 0

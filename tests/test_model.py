@@ -1097,7 +1097,7 @@ def test_header_set_margins_round_trip_and_ass_export(tmp_path):
     reloaded = KbpProject.load(saved_kbp)
     assert reloaded.header.margins == (4, 5, 1, 0)
 
-    # Export to .ass with custom margins vs defaults and verify kbputils respects them
+    # Export to .ass with custom margins vs defaults and verify ASS export respects them
     custom_ass = tmp_path / "custom.ass"
     convert_project_to_ass(reloaded, custom_ass)
     custom_txt = custom_ass.read_text(encoding="utf_8_sig")
